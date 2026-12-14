@@ -20,6 +20,12 @@ Implements [fcraft.md](fcraft.md), approved by the owner on 14 December 2026. No
   - Each `.fcraft` open extracts its assets to a new private temporary folder (`fashioncraft-open-<random>`); these are not cleaned up on exit.
   - The Library's empty Garments shelf still says "(.json)": changing that string needs its Spanish and Chinese translations.
   - Assets are stored byte for byte, so metadata inside imported files (photo EXIF, exporter headers) travels with the archive.
+- **Verification (14 December 2026, macOS arm64, CPU only, shared target with this worktree's own crate hash, `-j 2`, two test threads):**
+  - `cargo fmt --all -- --check` and `cargo build --locked -j 2` pass.
+  - CPU suite `cargo test --locked --no-default-features --no-fail-fast -j 2 -- --test-threads=2`: `216` test suites, `1329` passed, `0` failed, `4` ignored. This is the no-GPU feature set, so the count differs from the default-feature totals above.
+  - `cargo clippy --locked --all-targets -j 2 -- -D warnings` passes with and without `--no-default-features`.
+  - `cloth-template validate` passes for `two-panel`, `local-ease`, `tshirt`, `dress`, `curved-panels` and `partial-chain`.
+  - Found and fixed by this run: a `///` comment on a `Command` variant field broke `agent_edit`'s source-reading schema parser (it is now a plain comment), and the measurements carried for fabric provenance made `BasePending` too large for clippy (now boxed).
 
 ## v0.2.8 release candidate composition (`t3/v028-rc3`) — 13 December 2026
 

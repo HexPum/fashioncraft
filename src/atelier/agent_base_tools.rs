@@ -24,7 +24,7 @@ pub(super) enum BasePending {
         name: String,
         pieces: Vec<String>,
         /// What was measured, for the fabric's provenance.
-        measurements: fashioncraft::fabric_kit::Measurements,
+        measurements: Box<fashioncraft::fabric_kit::Measurements>,
     },
     /// A picture of the 3D view once the camera has moved: frames waited, and the text that
     /// goes with it.
@@ -1614,7 +1614,7 @@ impl Atelier {
             .and_then(Value::as_str)
             .unwrap_or("Measured fabric")
             .to_owned();
-        let measurements = m.clone();
+        let measurements = Box::new(m.clone());
         let thread = std::thread::spawn(move || {
             fabric_kit::fit(
                 &m,

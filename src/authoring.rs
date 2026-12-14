@@ -748,11 +748,11 @@ pub enum Command {
         name: String,
         properties: FabricProperties,
         all_panels: bool,
-        /// Where `properties` came from when the app knows: a library preset or a measured
-        /// fit. `None` keeps the fabric's own provenance (`edited` is derived on save). A fabric
-        /// of unknown source becomes `custom` only when its values change. Set by the app and
-        /// never read from a command's JSON. (No commas here: `agent_edit` reads this source
-        /// and splits fields at top-level commas.)
+        // Where `properties` came from, when the app knows: a library preset or a measured fit.
+        // `None` keeps the fabric's own provenance (`edited` is derived on save); a fabric of
+        // unknown source becomes `custom` only when its values change. Set by the app, never
+        // read from a command's JSON. A plain comment, not a doc comment: `agent_edit` parses
+        // this enum's source and does not read doc comments on the fields of a variant.
         #[serde(skip)]
         provenance: Option<FabricProvenance>,
     },
