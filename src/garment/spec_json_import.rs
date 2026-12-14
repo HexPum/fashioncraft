@@ -210,6 +210,7 @@ pub fn from_slice_with_options(
             id: options.default_fabric_id.clone(),
             name: "Uncalibrated woven reference".into(),
             properties: FabricProperties::default(),
+            provenance: None,
         }],
         fabric_appearance: BTreeMap::new(),
         graphics: vec![],

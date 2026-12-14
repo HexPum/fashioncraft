@@ -162,7 +162,7 @@ fn fitting_cache_roundtrip_includes_holds_and_preserves_empty_legacy_fields() {
     let dir = tempfile::tempdir().unwrap();
     let avatar = dir.path().join("avatar.obj");
     std::fs::write(&avatar, "v 10 0 -10\nv 11 0 -10\nv 10 1 -10\nf 1 2 3\n").unwrap();
-    let file = dir.path().join("sample.clothcraft");
+    let file = dir.path().join("sample.fashioncraft");
     let mut project = FittingProject::basic(GarmentKind::Tshirt, 0, avatar);
     project.template = editable();
     let g = project.template.compile().unwrap();

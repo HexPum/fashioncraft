@@ -423,7 +423,7 @@ mod tests {
         let mut saved = c.project.clone();
         saved.template = edit.template.clone();
         saved.state = Some(next);
-        let path = dir.path().join("imported.clothcraft");
+        let path = dir.path().join("imported.fashioncraft");
         saved.save(&path).unwrap();
         let reopened = FittingProject::load(&path).unwrap();
         let compiled = reopened.compile().unwrap();

@@ -11,7 +11,7 @@ use crate::{
             BoundaryRef, SeamSpec,
             rewrite::{self, Piece},
         },
-        template::{Fabric, FabricProperties, Panel, Placement},
+        template::{Fabric, FabricProperties, FabricProvenance, Panel, Placement},
     },
     model::{Pattern, State},
 };
@@ -748,6 +748,13 @@ pub enum Command {
         name: String,
         properties: FabricProperties,
         all_panels: bool,
+        /// Where `properties` came from when the app knows: a library preset or a measured
+        /// fit. `None` keeps the fabric's own provenance (`edited` is derived on save). A fabric
+        /// of unknown source becomes `custom` only when its values change. Set by the app and
+        /// never read from a command's JSON. (No commas here: `agent_edit` reads this source
+        /// and splits fields at top-level commas.)
+        #[serde(skip)]
+        provenance: Option<FabricProvenance>,
     },
     /// Add a copy of a fabric (its physics and its look) under a new id, cut from no piece
     /// yet.
@@ -2020,6 +2027,7 @@ fn canonicalize_nonphysical_panel_metadata(t: &mut GarmentTemplate) {
                 id,
                 name: String::new(),
                 properties,
+                provenance: None,
             });
         }
         t.fabrics = canonical_fabrics;
@@ -4174,6 +4182,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                         id: new_id.clone(),
                         name: format!("{} ({})", original.name, first_panel_name),
                         properties: original.properties,
+                        provenance: original.provenance,
                     });
                     for p in &mut template.panels {
                         if p.fabric == old_id && target_panels.contains(&p.id) {
@@ -4217,6 +4226,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             name,
             properties,
             all_panels,
+            provenance,
         } => {
             properties.bind(0.).validate()?;
             if name.trim().is_empty() {
@@ -4234,6 +4244,16 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 .filter(|p| p.fabric == old_id)
                 .count()
                 > 1;
+            let before = template.fabrics.iter().find(|f| f.id == old_id);
+            // A source given with the command wins. Otherwise the fabric keeps its own (`edited`
+            // is derived on save), and values typed into a fabric of unknown source become
+            // `custom`. A rename alone infers nothing.
+            let provenance = provenance.or_else(|| {
+                let before = before?;
+                before.provenance.clone().or_else(|| {
+                    (before.properties != properties).then_some(FabricProvenance::Custom)
+                })
+            });
             let id = if shared && !all_panels {
                 let id = unused_id("fabric", template.fabrics.iter().map(|f| f.id.clone()));
                 if let Some(optics) = template.fabric_appearance.get(&old_id).cloned() {
@@ -4243,6 +4263,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     id: id.clone(),
                     name,
                     properties,
+                    provenance,
                 });
                 id
             } else {
@@ -4253,6 +4274,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     .ok_or("Fabric not found")?;
                 f.name = name;
                 f.properties = properties;
+                f.provenance = provenance;
                 old_id
             };
             for (i, p) in template.panels.iter_mut().enumerate() {
@@ -4277,6 +4299,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 id,
                 name: format!("{} copy", original.name),
                 properties: original.properties,
+                provenance: original.provenance,
             });
         }
         Command::AssignFabric { panels, fabric } => {

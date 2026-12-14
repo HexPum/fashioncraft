@@ -383,6 +383,7 @@ impl Atelier {
                                             .unwrap_or_default();
                                         let name = name
                                             .strip_suffix(".json")
+                                            .or(name.strip_suffix(".fcraft"))
                                             .and_then(|n| {
                                                 n.strip_suffix(".clothcraft")
                                                     .or(n.strip_suffix(".fashioncraft"))

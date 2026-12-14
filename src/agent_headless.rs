@@ -30,6 +30,7 @@ use crate::authoring::{self, Command, Edit, History};
 use crate::fitting::{AvatarPose, FittingProject, FittingScene};
 use crate::garment::GarmentTemplate;
 use crate::garment::presets::{self, GarmentKind};
+use crate::garment::template::FabricProvenance;
 use crate::vbd::{VbdSettings, VbdSolver};
 use crate::{agent_base, agent_check, agent_edit, garment_spec};
 use glam::{DVec2, DVec3};
@@ -2440,6 +2441,7 @@ impl HeadlessSession {
                 name: name.clone(),
                 properties: preset.properties(),
                 all_panels: every,
+                provenance: Some(FabricProvenance::preset(preset.id)),
             })?;
         }
         Ok(ToolResult::text(format!(
@@ -3122,6 +3124,7 @@ impl HeadlessSession {
                 name: name.clone(),
                 properties: report.properties.clone(),
                 all_panels: every,
+                provenance: Some(FabricProvenance::measured(&m, &report.properties)),
             })?;
         }
         let friction_before = self.settings.friction;

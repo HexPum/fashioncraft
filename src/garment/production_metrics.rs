@@ -123,7 +123,7 @@ pub fn report(template: &GarmentTemplate) -> Result<ProductionMetrics, String> {
         });
     }
     Ok(ProductionMetrics {
-        format: "clothcraft-net-material-metrics",
+        format: "fashioncraft-net-material-metrics",
         version: 1,
         geometry_basis: "compiled_material_rest_mesh",
         panel_count: panels.len(),

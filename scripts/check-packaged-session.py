@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import threading
 
-PROTOCOL = "clothcraft.authoring"
+PROTOCOL = "fashioncraft.authoring"
 MAX_REPLY = 16 * 1024 * 1024
 
 
@@ -129,7 +129,7 @@ def edit(c, snapshot, command):
 def check_package(package):
     package = Path(package).resolve(strict=True)
     require(package.is_dir(), "Expected the staged artifact directory")
-    with tempfile.TemporaryDirectory(prefix="ClothCraft session check ") as temporary:
+    with tempfile.TemporaryDirectory(prefix="FashionCraft session check ") as temporary:
         root = Path(temporary) / "Extracted Package"
         shutil.copytree(package, root)
         executable = root / ("cloth-session.exe" if os.name == "nt" else "cloth-session")

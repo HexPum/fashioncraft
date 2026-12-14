@@ -445,7 +445,7 @@ impl Atelier {
                         }
                         ui.separator();
                         ui.strong(i18n::tr(ui_lang, "Final accepted state"));
-                        let pending_id = egui::Id::new("clothcraft.final-diagnostics-pending");
+                        let pending_id = egui::Id::new("fashioncraft.final-diagnostics-pending");
                         let requested = ui
                             .ctx()
                             .data(|d| d.get_temp::<worker::FinalDiagnosticsRequest>(pending_id));

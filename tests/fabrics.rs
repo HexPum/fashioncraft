@@ -65,6 +65,7 @@ fn material_edit_updates_mass_and_only_selected_binding_while_preserving_drape()
         name: "Denim test".into(),
         properties: p.clone(),
         all_panels,
+        provenance: None,
     };
     let edit = apply(&t, command(false)).unwrap();
     assert!(edit.reset_simulation);
@@ -105,7 +106,8 @@ fn material_edit_updates_mass_and_only_selected_binding_while_preserving_drape()
                 panel: t.panels[0].id.clone(),
                 name: "bad".into(),
                 properties: bad,
-                all_panels: true
+                all_panels: true,
+                provenance: None,
             }
         )
         .is_err()

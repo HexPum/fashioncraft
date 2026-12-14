@@ -303,7 +303,13 @@ impl Atelier {
     /// Cuts the selected piece from the measured fabric in `path`.
     pub(super) fn apply_fabric_file(&mut self, path: &Path) {
         match FabricFile::load(path) {
-            Ok(file) => self.apply_measured_fabric(file.name, file.properties),
+            Ok(file) => {
+                let provenance = fashioncraft::garment::template::FabricProvenance::measured(
+                    &file.measurements,
+                    &file.properties,
+                );
+                self.apply_measured_fabric(file.name, file.properties, provenance)
+            }
             Err(e) => self.status = format!("{}: {e}", path.display()),
         }
     }
@@ -312,6 +318,7 @@ impl Atelier {
         &mut self,
         name: String,
         properties: fashioncraft::garment::template::FabricProperties,
+        provenance: fashioncraft::garment::template::FabricProvenance,
     ) {
         let lang = self.prefs.language;
         let Some(panel) = self.authoring.selected.clone() else {
@@ -324,6 +331,7 @@ impl Atelier {
             name,
             properties,
             all_panels: false,
+            provenance: Some(provenance),
         }) {
             self.status =
                 i18n::tr(lang, "Measured fabric applied · simulate to see it drape").into();
@@ -558,7 +566,11 @@ impl Atelier {
                 if let Some(report) = &kit.report {
                     let (name, properties) =
                         (kit.name.trim().to_owned(), report.properties.clone());
-                    self.apply_measured_fabric(name, properties);
+                    let provenance = fashioncraft::garment::template::FabricProvenance::measured(
+                        &kit.measurements,
+                        &properties,
+                    );
+                    self.apply_measured_fabric(name, properties, provenance);
                 }
             }
             Action::UseFriction(mu) => {

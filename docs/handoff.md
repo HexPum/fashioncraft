@@ -1,5 +1,26 @@
 # Repository handoff
 
+## `.fcraft` archive and FashionCraft file identifiers (`claude/epic-dhawan-8bd163`) — 14 December 2026
+
+Implements [fcraft.md](fcraft.md), approved by the owner on 14 December 2026. Not in v0.2.8.
+
+- **Everything written now uses FashionCraft identifiers.** `fashioncraft-template`, `fashioncraft-pattern-clipboard`, `fashioncraft-pose`, `fashioncraft-directional-v2`, `fashioncraft-net-material-metrics`, `fashioncraft-sewing-audit`, `fashioncraft-issue-report` and the `fashioncraft.authoring` session protocol. Earlier tags are read-only aliases in one list next to each constant (`LEGACY_TEMPLATE_FORMATS`, `clipboard::LEGACY_FORMATS`, `LEGACY_POSE_FILE_FORMATS`, `LEGACY_LIGHTING_V2`, `session_protocol::LEGACY_PROTOCOLS`). The original upstream ClothCraft template tag is still readable in loose JSON; its literal appears only in `LEGACY_TEMPLATE_FORMATS` and in tests.
+- **Older-builds consequence.** A project saved by this build no longer opens in FashionCraft 0.2.8 or earlier, or in ClothCraft: their template deserializer only knows their own tags. Opening an old file says so in the status line, and the first in-place save repeats it. Pose files and clipboard text are affected the same way. External session-protocol clients that check the reply's `protocol` must accept `fashioncraft.authoring`.
+- **Saved drapes survive the rename.** `mesh_signature` hashes the template including its tag, so `fitting::signature_matches` also tries each legacy tag for loose JSON. `.fcraft` accepts only the current tag. Files with the original upstream tag previously failed this check ("Stale fitting cache"); they now keep their drape.
+- **`.fcraft`** (`src/fcraft.rs`): a deterministic ZIP with `mimetype`, `manifest.json`, `project.json`, `cache/` (state as raw little-endian f64/u32), `assets/` and a CPU-drawn 2D `preview.png`. Every entry is checked by size and SHA-256; unsafe names, links, duplicates, encryption, oversize declarations, newer `min_reader_version` and legacy identifiers are refused. A bad or mismatched cache is dropped with a warning. Desktop: Save As "FashionCraft archive", Open and the Library accept it, Ctrl+S keeps the format. Agent: `save_project` with a name ending `.fcraft`. JSON stays the default.
+- **Fabric provenance**: `preset`, `measured` (SHA-256 of the measurements and of the fitted values, not the measurements themselves) or `custom`, with `edited` derived on save. Excluded from the drape signature. Commands from agents and the session protocol cannot set it (`#[serde(skip)]`).
+- **New crates**: `zip` 8.6 (MIT, deflate only) and `sha2` 0.10.9 (MIT OR Apache-2.0); see `THIRD_PARTY_NOTICES.md`. One shared line changed because of them: `garment/svg_import.rs` `e.as_ref().iter()` → `e.iter()` (same bytes; the call became ambiguous).
+- **Fixtures**: `tests/fixtures/legacy-projects/` holds projects written by `v0.2.8` and by upstream ClothCraft `6e5bab1`, generated with each build's own `cloth-fit` (README there). Historical fixtures were not rewritten.
+- **Limitations**:
+  - `.fcraft` always bundles the avatar file; there is no bundled-only writer option yet (the reader accepts `avatar.bundled`).
+  - No operating-system file association for `.fcraft` (macOS UTI, Windows registry) yet.
+  - `CLOTHCRAFT_*` environment variables are unchanged.
+  - A `measured` fabric keeps only hashes, so the measurements cannot be recovered from the project.
+  - The preview shows outer outlines on the 2D board only, no drape.
+  - Each `.fcraft` open extracts its assets to a new private temporary folder (`fashioncraft-open-<random>`); these are not cleaned up on exit.
+  - The Library's empty Garments shelf still says "(.json)": changing that string needs its Spanish and Chinese translations.
+  - Assets are stored byte for byte, so metadata inside imported files (photo EXIF, exporter headers) travels with the archive.
+
 ## v0.2.8 release candidate composition (`t3/v028-rc3`) — 13 December 2026
 
 `t3/v028-rc3` is `t3/v028-rc` (`0688339`) with three changes:

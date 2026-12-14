@@ -10,6 +10,8 @@ Save stores the pattern model, materials, placements, sewing and the currently d
 
 The JSON references a content-addressed OBJ in `<project filename>.assets/`. Move or copy **both** together. Save As creates its own adjacent asset directory. Open offers an OBJ picker if the avatar is missing. An invalid project or cancelled relink leaves the current garment intact.
 
+Save As can instead write a single `.fcraft` file (choose "FashionCraft archive"): a ZIP holding the project, its assets and the saved drape, every part checked by SHA-256 on open. JSON stays the default; Ctrl+S keeps the format of the file the document is tied to. Everything saved now uses FashionCraft identifiers (`fashioncraft-template`). Files from earlier builds and from ClothCraft still open, saved drape included, and the status line says that saving converts them, after which FashionCraft 0.2.8 and earlier no longer open them. See [fcraft.md](fcraft.md).
+
 Writes synchronize a temporary file in the destination directory before replacing the destination through `tempfile::NamedTempFile::persist`. Avatar assets are written first and are never overwritten with different content. A failed save preserves the previously saved document. This is not a guarantee against every filesystem or hardware failure. Source references: [tempfile persistence](https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html#method.persist), [native file dialogs](https://docs.rs/rfd/latest/rfd/struct.FileDialog.html).
 
 Save / Discard / Cancel appears before opening, creating or closing with unsaved changes. Every 60 seconds, a dirty session writes a separate `recovery-<process id>.json` in its output folder. On startup the latest snapshot can be opened; File → Recover snapshot can choose another. Recovery opens as untitled until explicitly saved. The current session removes its recovery JSON after a successful save or confirmed close; asset directories may remain and are not automatically garbage-collected. Recovery is local to the output folder, not a global project browser.
@@ -36,7 +38,8 @@ Imported notches are preserved when editing ranges/chains and apply over the ent
 ## Implementation
 
 - `document.rs`: atomic replacement and portable avatars, independent of UI.
-- `fitting.rs`: v1 loading, state validation and saving.
+- `fitting.rs`: v1 loading, state validation and saving; `.fcraft` paths go to `fcraft.rs`.
+- `fcraft.rs`: the `.fcraft` archive reader and writer ([fcraft.md](fcraft.md)).
 - `atelier/documents_ui.rs`: path, dirty state, dialogs and recovery.
 - `garment/seam.rs`: optional `BoundaryRef.reversed` and `SeamSpec.a_tail` / `b_tail`. A/B remain the first segment; tails are ordered continuations. Defaults are omitted, preserving legacy single-edge JSON and physical signatures.
 - `BoundaryCurve::concatenate`: cumulative-length paths compiled to existing seam energy terms; no new solver.

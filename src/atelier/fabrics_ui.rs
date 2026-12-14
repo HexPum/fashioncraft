@@ -16,6 +16,9 @@ pub(super) struct FabricDraft {
     properties: FabricProperties,
     extension: [f64; 2],
     preset: Option<usize>,
+    /// The preset the person chose in this draft, kept while its values are untouched. Only this
+    /// records `preset` provenance: values that merely equal a preset say nothing of their source.
+    picked_preset: Option<usize>,
     all_panels: bool,
     this_piece_only: bool,
     pub(super) appearance: Option<fashioncraft::garment::appearance::FabricAppearance>,
@@ -41,6 +44,7 @@ impl FabricDraft {
             preset: PRESETS
                 .iter()
                 .position(|p| p.properties() == fabric.properties),
+            picked_preset: None,
             all_panels: false,
             this_piece_only: true,
             appearance: template.fabric_appearance.get(&fabric.id).cloned(),
@@ -300,6 +304,7 @@ impl Atelier {
                     d.name = format!("{} (approx.)", preset.name);
                     d.properties = preset.properties();
                     d.extension = preset.extension;
+                    d.picked_preset = Some(i);
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.small(i18n::tr(ui_lang, "Indicative presets. Elasticity and bending must be calibrated on your fabric."));
@@ -383,7 +388,7 @@ impl Atelier {
                     ui.small(i18n::tr(ui_lang, "Without its own collision distance a fabric uses the scene's, in Simulation."));
                     ui.small(i18n::tr(ui_lang, "Without its own friction a fabric uses the scene's, in Simulation."));
                 });
-                if d.properties != before_properties { d.preset = None; }
+                if d.properties != before_properties { d.preset = None; d.picked_preset = None; }
                 let all = ui.checkbox(&mut d.all_panels, i18n::tr(ui_lang, "Apply to all panels"));
                 targets.push(("fabric_all".into(), all.rect.center()));
                 let button = ui.button(i18n::tr(ui_lang, "Apply fabric"));
@@ -402,6 +407,9 @@ impl Atelier {
                 name: d.name.clone(),
                 properties: d.properties.clone(),
                 all_panels: d.all_panels,
+                provenance: d.picked_preset.map(|i| {
+                    fashioncraft::garment::template::FabricProvenance::preset(PRESETS[i].id)
+                }),
             });
         } else if discard {
             self.authoring.fabric_draft = None;
@@ -1183,7 +1191,7 @@ mod appearance_tests {
         assert!(*transition.playing && *transition.pending);
 
         // 3. Saving and reopening preserves the isolated fabrics, colors, and draped state.
-        let path = dir.path().join("isolated-appearance.clothcraft.json");
+        let path = dir.path().join("isolated-appearance.fashioncraft.json");
         let mut to_save = transition.project.clone();
         to_save.state = Some(transition.scene.state.clone());
         to_save.save(&path).unwrap();

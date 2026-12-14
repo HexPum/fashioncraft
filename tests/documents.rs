@@ -57,21 +57,25 @@ fn failed_save_preserves_previous_document() {
 }
 
 #[test]
-fn templates_saved_with_the_earlier_tag_still_open() {
+fn templates_saved_with_the_earlier_tags_still_open() {
+    // The historical fixture carries the ClothCraft-era tag; it is never rewritten.
     let current = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/templates/two-panel.json"),
     )
     .unwrap();
     assert!(current.contains("\"clothcraft-template\""));
-    let legacy = current.replace("\"clothcraft-template\"", "\"marvelous-cloth-template\"");
-    let template: GarmentTemplate = serde_json::from_str(&legacy).unwrap();
-    assert_eq!(
-        template.format,
-        fashioncraft::garment::template::TEMPLATE_FORMAT
-    );
-    template.compile().unwrap();
-    let saved = serde_json::to_string(&template).unwrap();
-    assert!(saved.contains("\"clothcraft-template\"") && !saved.contains("marvelous"));
+    for tag in fashioncraft::garment::template::LEGACY_TEMPLATE_FORMATS {
+        let legacy = current.replace("\"clothcraft-template\"", &format!("\"{tag}\""));
+        let template: GarmentTemplate = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(
+            template.format,
+            fashioncraft::garment::template::TEMPLATE_FORMAT
+        );
+        template.compile().unwrap();
+        let saved = serde_json::to_string(&template).unwrap();
+        assert!(saved.contains("\"fashioncraft-template\""));
+        assert!(!saved.contains("clothcraft") && !saved.contains("marvelous"));
+    }
     let unknown = current.replace("\"clothcraft-template\"", "\"other-template\"");
     let template: GarmentTemplate = serde_json::from_str(&unknown).unwrap();
     assert!(template.compile().is_err());

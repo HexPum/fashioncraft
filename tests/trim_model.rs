@@ -437,7 +437,7 @@ fn standalone_mirror_reflects_all_trims_and_preserves_history() {
             let mut project = FittingProject::basic(GarmentKind::Tshirt, 0, avatar.clone());
             project.template = edit.template.clone();
             project.state = None;
-            let file = directory.path().join("mirrored.clothcraft");
+            let file = directory.path().join("mirrored.fashioncraft");
             project.save(&file).unwrap();
             let reopened = FittingProject::load(&file).unwrap();
             assert_eq!(reopened.template.trims, edit.template.trims);
@@ -462,7 +462,7 @@ fn trim_history_and_project_save_preserve_drape() {
     let dir = tempfile::tempdir().unwrap();
     let avatar = dir.path().join("avatar.obj");
     std::fs::write(&avatar, "v 10 0 -10\nv 11 0 -10\nv 10 1 -10\nf 1 2 3\n").unwrap();
-    let file = dir.path().join("trim.clothcraft");
+    let file = dir.path().join("trim.fashioncraft");
     let mut project = FittingProject::basic(GarmentKind::Tshirt, 0, avatar);
     let mut state = project.template.compile().unwrap().initial_state;
     state.time = 3.;

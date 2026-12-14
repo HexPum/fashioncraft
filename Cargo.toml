@@ -64,6 +64,10 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 # image's tree.
 png = "0.18.1"
 miniz_oxide = "0.8.9"
+# `.fcraft` project archives (src/fcraft.rs): the ZIP container (MIT) with only its deflate
+# codec, on the flate2 already in png's tree, and SHA-256 entry hashes (MIT OR Apache-2.0).
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
+sha2 = "0.10.9"
 # The Assistant panel's calls to Claude and OpenAI-compatible APIs (rustls, Mozilla's roots).
 ureq = { version = "3", optional = true, features = ["json"] }
 

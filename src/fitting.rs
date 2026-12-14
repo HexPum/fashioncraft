@@ -15,6 +15,11 @@ use std::{
     sync::Arc,
 };
 
+/// What [`FittingProject::load_with_warnings`] says about a document saved by an earlier build
+/// or by upstream ClothCraft.
+pub const LEGACY_DOCUMENT_WARNING: &str = "Saved by an earlier version: saving converts it to \
+     FashionCraft identifiers, which FashionCraft 0.2.8 and earlier, and ClothCraft, cannot open.";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FittingProject {
@@ -672,13 +677,40 @@ impl FittingProject {
             assistant_notes: Vec::new(),
         }
     }
+    /// The project at `path`: a `.fcraft` archive or a loose JSON document, by extension.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let mut project: Self =
+        Self::load_with_warnings(path).map(|(project, _)| project)
+    }
+
+    /// [`Self::load`], with what was set aside while opening (a `.fcraft` cache that no longer
+    /// matches its pattern, for instance), one sentence each.
+    pub fn load_with_warnings(path: &Path) -> Result<(Self, Vec<String>), String> {
+        if crate::fcraft::is_archive_path(path) {
+            let opened = crate::fcraft::open(path)?;
+            return Ok((opened.project, opened.warnings));
+        }
+        let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+        let legacy = value
+            .pointer("/template/format")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|tag| crate::garment::template::LEGACY_TEMPLATE_FORMATS.contains(&tag));
+        let project: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let directory = path.parent().unwrap_or(Path::new("."));
+        let warnings = if legacy {
+            vec![LEGACY_DOCUMENT_WARNING.to_owned()]
+        } else {
+            Vec::new()
+        };
+        Ok((project.resolved_in(directory)?, warnings))
+    }
+
+    /// Validates a freshly read project and resolves its relative paths against `directory`.
+    pub(crate) fn resolved_in(mut self, directory: &Path) -> Result<Self, String> {
+        let project = &mut self;
         validate_views(&project.saved_views)?;
         project.board_guides.validate()?;
-        let directory = path.parent().unwrap_or(Path::new("."));
         if project.avatar_path.is_relative() {
             project.avatar_path = directory.join(&project.avatar_path);
         }
@@ -709,7 +741,21 @@ impl FittingProject {
                 object.path = directory.join(&object.path);
             }
         }
-        Ok(project)
+        Ok(self)
+    }
+
+    /// Every file path the project refers to, for a `.fcraft` archive to rewrite.
+    pub(crate) fn file_paths_mut(&mut self) -> Vec<&mut PathBuf> {
+        let mut paths = vec![&mut self.avatar_path];
+        if let Some(background) = self.board_background.as_mut() {
+            paths.push(&mut background.path);
+        }
+        paths.extend(self.image_assets.iter_mut().map(|a| &mut a.path));
+        paths.extend(self.scene_objects.iter_mut().map(|o| &mut o.path));
+        if let Some(take) = self.animation_take.as_mut() {
+            paths.push(&mut take.path);
+        }
+        paths
     }
     /// The avatar's surface as the cloth meets it, posed, without the scene's props; `None`
     /// when the avatar was deleted.
@@ -745,9 +791,12 @@ impl FittingProject {
             settings.validate()?;
         }
         let garment = Arc::new(self.template.compile()?);
-        if self.state.is_some()
-            && self.mesh_signature.as_ref() != Some(&mesh_signature(&self.template, &garment)?)
-        {
+        let signed = match (&self.state, &self.mesh_signature) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(_), Some(stored)) => signature_matches(&self.template, &garment, stored, true)?,
+        };
+        if !signed {
             return Err("Stale fitting cache: clear state and mesh_signature, then rebuild".into());
         }
         let mut surface = if self.avatar_removed {
@@ -833,7 +882,18 @@ impl FittingProject {
             next_dt: self.solver.dt,
         })
     }
+    /// Saves to `path`: a `.fcraft` archive or a loose JSON document with its `.assets`
+    /// folder, by extension. Either way FashionCraft identifiers only.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        if crate::fcraft::is_archive_path(path) {
+            crate::fcraft::save(self, path)
+        } else {
+            self.save_json(path)
+        }
+    }
+
+    /// Saves a loose JSON document at `path`, copying its files into `<file name>.assets`.
+    pub fn save_json(&self, path: &Path) -> Result<(), String> {
         if self.version != 1 {
             return Err("Unsupported fitting project version".into());
         }
@@ -842,6 +902,11 @@ impl FittingProject {
             settings.validate()?;
         }
         let mut copy = self.clone();
+        for fabric in &mut copy.template.fabrics {
+            if let Some(provenance) = fabric.provenance.as_mut() {
+                provenance.refresh_edited(&fabric.properties);
+            }
+        }
         let garment = copy.template.compile()?;
         copy.mesh_signature = if copy.state.is_some() {
             Some(mesh_signature(&copy.template, &garment)?)
@@ -893,7 +958,40 @@ impl FittingProject {
     }
 }
 
-fn mesh_signature(template: &GarmentTemplate, g: &CompiledGarment) -> Result<String, String> {
+/// The signature of `template`'s physical data and its compiled mesh `g`, as saved next to a
+/// cached state.
+pub fn mesh_signature(template: &GarmentTemplate, g: &CompiledGarment) -> Result<String, String> {
+    mesh_signature_tagged(template, g, &template.format)
+}
+
+/// Whether `stored` is `template`'s signature. A loose JSON document (`legacy_tags`) may have
+/// been signed by an earlier build under a legacy template tag: the signature covers the
+/// serialized template, tag included, and loading maps the tag to the current one. A `.fcraft`
+/// archive has no legacy, so only the current tag counts there.
+pub fn signature_matches(
+    template: &GarmentTemplate,
+    g: &CompiledGarment,
+    stored: &str,
+    legacy_tags: bool,
+) -> Result<bool, String> {
+    if mesh_signature(template, g)? == stored {
+        return Ok(true);
+    }
+    if legacy_tags {
+        for tag in crate::garment::template::LEGACY_TEMPLATE_FORMATS {
+            if mesh_signature_tagged(template, g, tag)? == stored {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn mesh_signature_tagged(
+    template: &GarmentTemplate,
+    g: &CompiledGarment,
+    format: &str,
+) -> Result<String, String> {
     // Stable FNV-1a fingerprint, not a security/integrity hash.
     let mut hash = 0xcbf29ce484222325_u64;
     let mut append = |bytes: &[u8]| {
@@ -903,8 +1001,13 @@ fn mesh_signature(template: &GarmentTemplate, g: &CompiledGarment) -> Result<Str
         }
     };
     let mut physical_template = template.clone();
+    physical_template.format = format.into();
     physical_template.mirror_links.clear();
     physical_template.fabric_appearance.clear();
+    // Where a fabric's values came from is metadata: recording it keeps the saved drape.
+    for fabric in &mut physical_template.fabrics {
+        fabric.provenance = None;
+    }
     physical_template.archive.clear();
     physical_template.graphics.clear();
     physical_template.trims.clear();

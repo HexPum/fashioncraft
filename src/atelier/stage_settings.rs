@@ -7,7 +7,10 @@ use std::{io::Read, path::Path};
 
 pub(super) const FILE_NAME: &str = "presentation.json";
 const MAX_BYTES: u64 = 16 * 1024;
-const LIGHTING: &str = "clothcraft-directional-v2";
+const LIGHTING: &str = "fashioncraft-directional-v2";
+/// The same version 2 rig under the tag earlier builds wrote; read, never written.
+const LEGACY_LIGHTING_V2: &str = "clothcraft-directional-v2";
+/// The version 1 fixed rig, read from snapshots of earlier builds; never written.
 const LEGACY_LIGHTING: &str = "clothcraft-fixed-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,7 +46,9 @@ impl Presentation {
         let legacy = self.version == 1
             && self.lighting == LEGACY_LIGHTING
             && self.appearance.lighting == Default::default();
-        if !legacy && !(self.version == 2 && self.lighting == LIGHTING) {
+        let current =
+            self.version == 2 && (self.lighting == LIGHTING || self.lighting == LEGACY_LIGHTING_V2);
+        if !legacy && !current {
             return Err("Unsupported presentation version or lighting rig".into());
         }
         // Match the camera's working distance; reject instead of silently changing framing.
@@ -297,6 +302,15 @@ mod tests {
         let valid: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(valid["version"], 2);
+        assert_eq!(valid["lighting"], LIGHTING);
+        // The same rig under the tag earlier builds wrote still restores.
+        let mut earlier = valid.clone();
+        earlier["lighting"] = serde_json::json!(LEGACY_LIGHTING_V2);
+        std::fs::write(&path, serde_json::to_vec(&earlier).unwrap()).unwrap();
+        appearance.lighting = Default::default();
+        execute(Action::Restore, &path, &mut camera, &mut appearance).unwrap();
+        assert_eq!(appearance.lighting.yaw_degrees, 90.);
+        std::fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
         appearance.lighting = Default::default();
         execute(Action::Restore, &path, &mut camera, &mut appearance).unwrap();
         assert_eq!(appearance.lighting.yaw_degrees, 90.);

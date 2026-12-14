@@ -519,6 +519,7 @@ fn mechanical_fabric_commands_preserve_transaction_and_shared_material_rules() {
                 name: "Test fabric".into(),
                 properties: properties.clone(),
                 all_panels,
+                provenance: None,
             },
         )
         .unwrap();
@@ -545,4 +546,21 @@ fn mechanical_fabric_commands_preserve_transaction_and_shared_material_rules() {
         );
         assert_eq!(undo["data"]["template"], initial["template"]);
     }
+}
+
+#[test]
+fn the_earlier_protocol_name_is_accepted_and_answered_with_the_current_one() {
+    let mut s = Session::new().unwrap();
+    assert_eq!(PROTOCOL, "fashioncraft.authoring");
+    let reply = s.handle_line(
+        &json!({"protocol":"clothcraft.authoring","protocolVersion":1,"requestId":"old","payload":{"op":"hello"}})
+            .to_string(),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["protocol"], PROTOCOL);
+    let refused = s.handle_line(
+        &json!({"protocol":"other.authoring","protocolVersion":1,"requestId":"x","payload":{"op":"hello"}})
+            .to_string(),
+    );
+    assert_eq!(refused["error"]["code"], "unsupported_protocol");
 }

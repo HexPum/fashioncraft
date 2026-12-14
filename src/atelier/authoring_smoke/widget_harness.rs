@@ -15,7 +15,7 @@ struct Target {
 struct Registry(BTreeMap<String, Vec<Target>>);
 
 fn registry_id() -> egui::Id {
-    egui::Id::new("clothcraft-test-widget-registry")
+    egui::Id::new("fashioncraft-test-widget-registry")
 }
 
 /// Annotate the actual response, including disabled/hidden controls. Keeping

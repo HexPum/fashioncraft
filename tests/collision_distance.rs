@@ -54,6 +54,7 @@ fn squares(layers: &[(f64, Option<f64>)]) -> Arc<CompiledGarment> {
                 collision_distance: *gap,
                 ..Default::default()
             },
+            provenance: None,
         });
         t.panels.push(p);
     }

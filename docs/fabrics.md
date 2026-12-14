@@ -4,6 +4,8 @@ In the inspector, select a piece and open **Fabric · weight and stretch**. Choo
 
 The displayed panel/garment mass is the sum of lumped vertex masses from rest area × surface density; it excludes accessories, seam thread and the avatar. Changing fabric rebuilds masses, energies and solver caches while preserving compatible geometry and velocities. It does not remesh, change material UVs or overwrite the panel grain. This is an instantaneous parameter edit, not a mass-transfer experiment conserving momentum.
 
+Each fabric records where its values came from in `provenance`: `preset` (chosen from the preset menu or `set_fabric`), `measured` (the fabric kit or `measure_fabric`; hashes of the measurements and fitted values, not the measurements) or `custom` (values typed into a fabric of unknown source). `edited` says, at save time, whether the values have changed since. Fabrics saved before this have none, and nothing is inferred for them. It does not affect the simulation or the saved drape. See [fcraft.md](fcraft.md#fabric-provenance-new-optional).
+
 ## Presets and evidence
 
 **All elastic, shear and bending settings in this first library are authored approximations. None is a calibrated material model.** To calibrate your own fabric, measure it with the [fabric kit](fabric-kit.md) (Materials › Measure fabric…): weights, a ruler and a 41.5° card give a fabric fitted through the solver and kept in the library with its measurements. Mass and some thickness values come from specific measured specimens or a supplier specification. They are not universal values for a fibre family. In particular, woven cotton, jersey and elastane blends must be distinguished.

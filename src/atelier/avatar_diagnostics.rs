@@ -130,7 +130,7 @@ impl Inspector {
 }
 
 fn key() -> egui::Id {
-    egui::Id::new("clothcraft.avatar-diagnostics")
+    egui::Id::new("fashioncraft.avatar-diagnostics")
 }
 
 fn action(ui: &mut egui::Ui, name: &str, title: &str, enabled: bool) -> bool {

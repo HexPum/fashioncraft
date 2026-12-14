@@ -6,7 +6,7 @@ It compiles the editable template afresh, so a changed density or rest contour
 cannot accidentally be paired with an old mesh/mass cache. No simulation state
 is accepted, and no solver or document setting changes.
 
-The JSON format is `clothcraft-net-material-metrics`, version 1. Areas are in
+The JSON format is `fashioncraft-net-material-metrics`, version 1 (`clothcraft-net-material-metrics` before the FashionCraft identifiers; see [fcraft.md](fcraft.md)). Areas are in
 square metres, masses in kilograms, densities in kilograms per square metre
 and panel-local material bounds in metres. Each authored panel counts once;
 a linked mirrored panel is a separate piece. Fabric rows include only used

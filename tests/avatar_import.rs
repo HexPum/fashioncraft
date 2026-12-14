@@ -54,7 +54,7 @@ fn transformed_geometry_survives_staging_cleanup_and_portable_reload() {
     let staged = imported.avatar_path.clone();
     drop(candidate);
     assert!(staged.exists());
-    let saved = dir.path().join("saved dress.clothcraft.json");
+    let saved = dir.path().join("saved dress.fashioncraft.json");
     imported.save(&saved).unwrap();
     drop(lifetime);
     assert!(!staged.exists());

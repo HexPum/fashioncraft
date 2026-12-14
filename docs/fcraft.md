@@ -1,10 +1,9 @@
 # `.fcraft` project archive and FashionCraft file identifiers
 
-Status: **proposal awaiting the owner's approval** (14 December 2026). Nothing below is
-implemented yet. Once approved, this page becomes the format reference and the "Status" line
-changes to the version that ships it.
+Status: **implemented** for the release after 0.2.8. The owner approved the spec on
+14 December 2026, with the defaults listed under [Decisions](#decisions). It is not released yet.
 
-This page specifies two linked changes:
+This page is the reference for two linked changes:
 
 - **A. Naming.** Every file FashionCraft writes from now on uses FashionCraft identifiers.
   Old ClothCraft-era identifiers are read only as legacy aliases.
@@ -25,9 +24,11 @@ changes machine identifiers inside written files.
    projects, template JSON, pose files, presentation snapshots and clipboard text. Each family
    keeps all its legacy tags in one alias list next to its current constant, and the
    deserializer maps an alias to the current tag. This generalizes today's
-   `template_format()`, which already maps `marvelous-cloth-template`.
+   `template_format()`, which already maps the original upstream ClothCraft template tag.
 3. **Saving an old file converts it.** Opening `clothcraft-template` and saving, in place or
-   elsewhere, writes `fashioncraft-template`.
+   elsewhere, writes `fashioncraft-template`. Opening such a file says so in the status line
+   (`fitting::LEGACY_DOCUMENT_WARNING`). The first save over it in the desktop says that older
+   builds can no longer open it.
 4. **`.fcraft` has no legacy.** A `.fcraft` whose content uses any legacy identifier is invalid
    and is refused with a clear error (see [Errors](#errors)).
 
@@ -38,7 +39,7 @@ identifiers only.
 
 | Family | Written from now on | Legacy aliases (read only) | Where |
 |---|---|---|---|
-| Garment template (`template.format`) | `fashioncraft-template` | `clothcraft-template`, `marvelous-cloth-template` | `garment/template.rs` `TEMPLATE_FORMAT` |
+| Garment template (`template.format`) | `fashioncraft-template` | `clothcraft-template`, and the original upstream ClothCraft template tag | `garment/template.rs` `TEMPLATE_FORMAT` |
 | Pattern clipboard, also stored inside `template.archive[].pieces` | `fashioncraft-pattern-clipboard` | `clothcraft-pattern-clipboard` | `authoring/clipboard.rs` |
 | Pose file | `fashioncraft-pose` | `clothcraft-pose` | `avatar_rig.rs` `POSE_FILE_FORMAT` |
 | Presentation snapshot `lighting` (`presentation.json`) | `fashioncraft-directional-v2` | `clothcraft-directional-v2`; `clothcraft-fixed-v1` stays the v1 legacy lighting | `atelier/stage_settings.rs` |
@@ -75,8 +76,8 @@ Kept on purpose, with reasons:
 - Credits: "built on ClothCraft by erythrofr and contributors" (UI and its translations),
   `Cargo.toml` authors, `template_catalog.rs` source attribution and links to the
   upstream repository. These are attribution, which the owner wants kept.
-- The Recent list on Home strips `.clothcraft` from displayed names. It also strips
-  `.fashioncraft` and `.fcraft`.
+- The Recent list on Home strips `.clothcraft` from displayed names when reading. It also
+  strips `.fashioncraft` and `.fcraft`.
 - Historical fixtures (`tests/fixtures/rewrite/*.json`, `examples/templates/*.json`) and
   historical docs that quote upstream (`docs/exo-contract.md`) are not rewritten.
 
@@ -85,7 +86,7 @@ Kept on purpose, with reasons:
 `mesh_signature` (FNV-1a in `fitting.rs`) hashes the serialized physical template, and the
 serialized template includes `format`. Changing `TEMPLATE_FORMAT` therefore changes the
 signature of every existing project. Without a fix, every saved drape in an old file would fail
-`compile()` with "Stale fitting cache". Files tagged `marvelous-cloth-template` already hit this
+`compile()` with "Stale fitting cache". Files carrying the original upstream ClothCraft template tag already hit this
 today, because the alias is mapped before the signature is recomputed.
 
 Fix:
@@ -141,12 +142,14 @@ name.fcraft
   and no archive or entry comment. Saving the same project twice with the same build gives
   identical bytes.
 - No directory entries are written.
-- **Privacy.** No OS user name, account ID, machine name, absolute path, save timestamp or
-  edit history in any entry. Asset paths in `project.json` are archive-relative
+- **Privacy.** FashionCraft adds no OS user name, account ID, machine name, absolute path, save
+  timestamp or edit history to any entry. Asset paths in `project.json` are archive-relative
   (`assets/avatar-<fnv64>.obj`). The writer's only identity is
-  `writer: {"app": "FashionCraft", "version": "<CARGO_PKG_VERSION>"}`.
-- The whole archive is written through `document::atomic_write`, so a failed save preserves the
-  previous file.
+  `writer: {"app": "FashionCraft", "version": "<CARGO_PKG_VERSION>"}`. Assets are stored byte
+  for byte, so whatever an imported file carries itself (photo EXIF data, an exporter's header,
+  a prop's author field) travels with it; FashionCraft does not strip it.
+- The whole archive is built in memory and written through `document::atomic_write`, so a
+  failed save preserves the previous file.
 
 ### `manifest.json`
 
@@ -204,13 +207,16 @@ Manifest fields:
   size checks, and are never extracted.
 - `avatar` is optional (absent when `avatar_removed`). `entry` names the embedded OBJ.
   `bundled` is a hint added when the avatar's bytes equal a model bundled with the app, with
-  its id below `assets/` and its SHA-256.
+  its id below `assets/` and its SHA-256. It depends on which bundled files the writing
+  installation finds, so the same project saved by the same build installed elsewhere can
+  differ in this hint and nowhere else.
 
 ### `project.json`
 
 `FittingProject` exactly as today (version 1, `deny_unknown_fields`), except:
 
-- `state` is `null` and `mesh_signature` is absent; both live in `cache/`.
+- `state` and `mesh_signature` are `null`; both live in `cache/`. A `project.json` carrying
+  either is refused.
 - Every path field (`avatar_path`, `board_background.path`, `image_assets[].path`,
   `scene_objects[].path`, `animation_take.path`) is a relative path starting with `assets/`.
   An absolute path, `..`, or a path not listed in `entries` is invalid.
@@ -251,7 +257,7 @@ versioned migration and are **not** changed here:
   length different from its shape, holds non-finite values, has a `vertex_count` different from
   the compiled mesh, or has a `mesh_signature` different from the signature recomputed with the
   current tag, the reader drops the cache (`state = None`). It reports one warning: "The saved
-  drape did not match this pattern and was dropped; simulate again."
+  drape was dropped (<reason>); simulate again."
 
 ### `assets/`
 
@@ -259,7 +265,8 @@ versioned migration and are **not** changed here:
   naming (`<kind>-<fnv64>.<ext>`). Avatar sidecars (`.arrangement.json`, `.measurements.json`,
   `.look.json`) and look images keep their relative layout below `assets/`.
 - **Avatar resolution on open:**
-  1. embedded `avatar.entry` with a valid hash;
+  1. the embedded file `project.json`'s `avatar_path` names, with a valid hash (the manifest's
+     `avatar.entry` records the same name for other readers; this reader does not need it);
   2. otherwise `avatar.bundled`, if this app ships a file with that id **and** that SHA-256;
   3. otherwise the existing relink prompt (desktop) or a clear error (CLI/headless).
 - This build's writer always embeds, and adds the `bundled` hint when it applies. Writing a
@@ -267,9 +274,10 @@ versioned migration and are **not** changed here:
 
 ### `preview.png`
 
-Optional, at most 512 × 512 px, stored. The desktop writes a thumbnail of the current 3D view
-when one is available. Headless and CLI saves omit it in this version. A missing or corrupt
-preview is ignored with a warning.
+Optional, at most 512 × 512 px, stored. Every writer (desktop, headless, CLI) draws it on the
+CPU: the 2D board, each piece's outer outline where it lies, filled with its fabric's colour and
+outlined. Holes, internal lines and the 3D drape are not drawn. It is deterministic, so it does
+not break reproducible bytes. A corrupt preview is ignored with a warning.
 
 ### Fabric `provenance` (new, optional)
 
@@ -278,14 +286,20 @@ fabric may add:
 
 ```json
 "provenance": {"kind": "preset", "preset": "cotton", "edited": false}
-"provenance": {"kind": "measured", "measurement_sha256": "…", "edited": true}
+"provenance": {"kind": "measured", "measurement_sha256": "…", "values_sha256": "…", "edited": true}
 "provenance": {"kind": "custom"}
 ```
 
-- `preset` is set when a fabric is assigned from the library (fabric UI, `set_fabric`).
-- `measured` is set by `measure_fabric`. `measurement_sha256` is the SHA-256 of the canonical
-  JSON of that tool's input measurements; the measurements themselves are not stored.
-- `custom` is set when values are typed in for a fabric that has no provenance.
+- `preset` is set when a fabric is assigned from the library: the fabric panel's preset menu,
+  `set_fabric` (headless and desktop) and `garment_spec`.
+- `measured` is set by `measure_fabric` (headless and desktop) and by the fabric kit (Apply,
+  and a measured fabric file from the library). `measurement_sha256` is the SHA-256 of the
+  canonical JSON of the measurements; the measurements themselves are not stored.
+- `custom` is set when values are typed in for a fabric that has no provenance. Typing values
+  into a fabric that has one keeps it; `edited` then tells the difference. Renaming alone, or
+  values that happen to equal a preset, set nothing.
+- `Command::Fabric` carries the provenance as `#[serde(skip)]`: agent and session-protocol
+  command JSON cannot set it.
 - `edited` is derived at save time, not tracked per edit. For `preset`, it is true when the
   properties differ from that preset's current values. For `measured`, it is true when they
   differ from the values the fit produced, recorded as `values_sha256` inside the provenance at
@@ -303,24 +317,31 @@ fabric may add:
 1. Read the file size. Refuse it if it is larger than 2 GiB.
 2. Read the central directory. Any of the following is an error: no end-of-central-directory
    record (truncated), encrypted entries, compression other than stored or deflate, more than
-   10 000 entries, duplicate names (case-insensitive), or an unsafe name. Unsafe names are:
+   10 000 entries, duplicate names (case-insensitive), or an unsafe name. The `zip` crate keeps
+   one entry per name, so the reader also counts the records the end-of-central-directory
+   record declares and refuses the archive when the crate reports fewer. That record must end
+   the file, name one disk, give the same count in both count fields, and carry no ZIP64 marker. Unsafe names are:
    empty, absolute (`/…`, `\…`, `C:…`), containing `\`, NUL, `.` or `..` components or empty
    components, longer than 255 bytes, deeper than 8 levels. A Unix mode marking a symlink or
    anything other than a regular file or directory is also an error.
 3. The first entry must be `mimetype`, stored, with the exact contents. Otherwise the file is
    reported as "not a FashionCraft project".
 4. Parse `manifest.json` (≤ 4 MiB). Check `format`. Refuse a `min_reader_version` above 1.
-5. Every manifest entry's declared `bytes` must match the central directory's uncompressed
-   size. Declared sizes must stay within 1 GiB per entry and 2 GiB in total. Decompression is
+5. Every entry that is read must match its declared `bytes` and the central directory's
+   uncompressed size. Listed entries that are never read (`cache-view`, unknown roles) are not
+   checked. Declared sizes must stay within 1 GiB per entry and 2 GiB in total. Decompression is
    capped at the declared size plus one byte, so a lying header cannot expand without bound.
 6. Verify the SHA-256 of `project.json` and every `asset` entry before use. Failure is a
    corrupt-file error naming the entry.
 7. Parse `project.json` as a JSON value. Refuse any `format` string anywhere in it that is a
    legacy alias, naming the JSON path. Then deserialize it into `FittingProject` with the
    normal validation.
-8. Extract assets into a content-addressed directory,
-   `document::temp_dir()/fashioncraft-open/<first 16 hex of SHA-256(manifest.json)>/`. Files are
-   re-verified on reuse and re-extracted on mismatch. Rewrite path fields to point there.
+8. Extract every `asset` entry, through `atomic_write`, into a new folder for this open:
+   `document::temp_dir()/fashioncraft-open-<random>/`, created by `tempfile` with mode 0700 set explicitly on
+   Unix. A predictable shared folder would let another account on the machine prepare it with
+   links. These folders are not removed on exit. Rewrite path fields to point there. Every path field must be
+   a safe `assets/…` name that the manifest lists as an asset. The one exception is the avatar,
+   which may instead resolve through `avatar.bundled`, or be left for relinking with a warning.
 9. Load the cache under the non-fatal rules above.
 10. Return the project and a list of warnings: cache dropped, preview ignored, unknown
     `format_version`.
@@ -336,7 +357,7 @@ intact (the existing "Open failed; current document retained" path).
 |---|---|
 | Not a ZIP, or truncated | "This .fcraft file is damaged or incomplete." |
 | Wrong or missing `mimetype` | "This is not a FashionCraft project archive." |
-| Legacy identifier inside | "This .fcraft file uses the legacy identifier "clothcraft-template" at template.format. FashionCraft archives must use FashionCraft identifiers." |
+| Legacy identifier inside | "This .fcraft file uses a legacy identifier at template.format. FashionCraft archives must use FashionCraft identifiers." The field is named; the value is not echoed. |
 | Hash mismatch on project/asset | "assets/avatar-….obj is corrupt: its SHA-256 does not match the manifest." |
 | Newer `min_reader_version` | "This project needs a newer FashionCraft (archive reader 2). This version reads archive format 1." |
 | Unsafe entry / symlink | "Unsafe entry "../x" in the archive; nothing was extracted." |
@@ -354,12 +375,13 @@ intact (the existing "Open failed; current document retained" path).
   then repacks: state moves to `cache/`, `<name>.assets/` paths become `assets/`, and the
   manifest and hashes are added. The ZIP is written with one `atomic_write`.
 - **Desktop.** Open accepts `.json` and `.fcraft`. Save As offers "FashionCraft project (.json)"
-  first, the current default, then "FashionCraft archive (.fcraft)". Ctrl+S on a document opened
-  from or saved as `.fcraft` keeps writing `.fcraft` to that path. Whether `.fcraft` becomes the
-  default for new documents is the owner's open decision, so the default stays JSON. Recovery
-  snapshots stay loose JSON in the output folder.
-- **Agent tool.** `save_project` writes `.fcraft` when the requested name ends in `.fcraft`,
-  otherwise `.json` as today. The tool description gains one sentence saying so.
+  first, the default, then "FashionCraft archive (.fcraft)". Ctrl+S on a document opened from or
+  saved as `.fcraft` keeps writing `.fcraft` to that path. Open warnings (cache dropped, avatar
+  missing, older file) are appended to the status line. Recovery snapshots stay loose JSON in
+  the output folder. The default save name is `garment.fashioncraft.json`.
+- **Agent tool.** `save_project` writes `.fcraft` when the requested name ends in `.fcraft`
+  (any case), otherwise `.json` as before. The Assistant's permission card shows the same
+  file name. The tool description says so.
 
 ### Dependencies
 
@@ -367,18 +389,21 @@ intact (the existing "Open failed; current document retained" path).
 (MIT/Apache-2.0) are already core dependencies, through `png`. `ring` is present only through
 `ureq` in the desktop feature, so it cannot serve the CPU core.
 
-Proposed additions, both non-optional so the `--no-default-features` CPU build and tests have
-them:
+Added, both non-optional so the `--no-default-features` CPU build and tests have them (licenses
+read from each crate's manifest in the local registry):
 
 | Crate | License | Features | New transitive crates |
 |---|---|---|---|
 | `zip` 8.x | MIT | `default-features = false, features = ["deflate-flate2"]` | `typed-path` (MIT/Apache-2.0); `indexmap`, `memchr`, `flate2`, `crc32fast` already present |
 | `sha2` 0.10 | MIT OR Apache-2.0 | default | `digest`, `block-buffer`, `crypto-common`, `generic-array`, `typenum`, `cpufeatures` (all MIT/Apache-2.0) |
 
-The `zip` crate is used only as a container codec. Every safety check in the reader algorithm
-is enforced by FashionCraft's own code, not delegated to the crate. The alternative is a
-restricted in-house ZIP reader/writer on `flate2` + `crc32fast` (about 400 lines, no new
-container dependency, more to review). The recommendation is the crate.
+`generic-array` is MIT only; the others are MIT OR Apache-2.0. The `zip` crate is used only as a
+container codec. Every safety check in the reader algorithm is enforced by FashionCraft's own
+code, not delegated to the crate.
+
+One existing line changed because of the new crates: `garment/svg_import.rs` called
+`e.as_ref()` on a quick-xml text event. With the new crates in the tree that call became
+ambiguous, so it now reads `e.iter()`, the same bytes through `Deref`.
 
 ### Tests (CPU only, default suite)
 
@@ -390,7 +415,7 @@ container dependency, more to review). The recommendation is the crate.
   verifies (legacy signature). Fixture provenance goes in a README next to them; historical
   fixtures are not rewritten.
 - Saving each of them as loose JSON and as `.fcraft` produces no `clothcraft` and no
-  `marvelous` bytes, case-insensitive. This applies to the raw archive, every decompressed entry
+  bytes of the original upstream tag, case-insensitive. This applies to the raw archive, every decompressed entry
   and the `.assets` folder.
 - A `.fcraft` with a legacy tag (top-level template, and nested inside an archived clipboard) is
   refused with the clear error.
@@ -407,10 +432,11 @@ container dependency, more to review). The recommendation is the crate.
 - Existing tests that assert `clothcraft-template` (for example `tests/documents.rs`) are
   updated to the new tag plus alias behaviour.
 
-Checks reported with observed results: `cargo build --locked -j 2`, then the steps of
-`scripts/check-cpu.ps1` (fmt, `cargo test --no-default-features -- --test-threads=2`, CPU
-clippy, template validation). PowerShell is not installed on the macOS development machine, so
-those steps run as the same commands directly.
+The tests live in `tests/fcraft.rs`, with fixtures in `tests/fixtures/legacy-projects` (see
+its README), plus alias tests in `tests/session_protocol.rs`, `tests/documents.rs`,
+`tests/agent.rs` and the presentation test in `src/atelier/stage_settings.rs`. Upstream
+ClothCraft at `6e5bab1` turned out to write the original upstream ClothCraft template tag, so
+that fixture is a genuine file with that tag. The checks run are recorded in `docs/handoff.md`.
 
 ### Known limits of this version
 
@@ -422,14 +448,30 @@ those steps run as the same commands directly.
   manifest.
 - Large recorded takes are embedded whole; there is no external-reference option yet.
 
-## Open decisions for the owner
+## Decisions
 
-1. Is `.fcraft` the default on Save for new documents, or Save As only (assumed: Save As only)?
-2. Renaming the session protocol to `fashioncraft.authoring` with the old name accepted in
-   requests (assumed: yes, as in the table). External clients that check the reply's
-   `protocol` must update.
-3. When an old file is saved in place for the first time, is the release note plus a status
-   line ("Saved in the FashionCraft 0.2.9 format; 0.2.8 and earlier cannot open it") enough
-   (assumed), or should a confirmation dialog appear?
-4. Approve the `zip` + `sha2` crates, or prefer the in-house ZIP subset.
-5. Provenance `measured`: hash only (assumed), or embed the measurement inputs in the project.
+Approved by the owner on 14 December 2026:
+
+1. `.fcraft` is a Save As option. JSON stays the default for new documents until the owner
+   decides otherwise.
+2. The session protocol is `fashioncraft.authoring`. `clothcraft.authoring` is accepted in
+   requests. External clients that check the reply's `protocol` must update.
+3. Converting an old file is announced in the status line when it opens and on the first save
+   over it, plus the release note. There is no confirmation dialog.
+4. The `zip` and `sha2` crates.
+5. A `measured` fabric stores hashes, not the measurement inputs.
+
+## Release notes draft
+
+> **New: `.fcraft` project files.** File › Save As can now save a project as one `.fcraft` file
+> instead of a `.json` file plus its `.assets` folder. It carries the avatar, images, props and
+> the saved drape, and checks every part with SHA-256 when it opens. FashionCraft adds no user
+> name, folder path or save time to it. It is an ordinary ZIP file. JSON stays the default.
+>
+> **Projects are now saved with FashionCraft identifiers.** Files from earlier versions and from
+> ClothCraft still open, saved drape included. Once saved by this version, a project no longer
+> opens in FashionCraft 0.2.8 or earlier, or in ClothCraft. Keep a copy if you still need an
+> older build. The same goes for pose files and copied pieces.
+>
+> Fabrics now remember where their values came from (a preset, a measurement, or typed in), and
+> whether they were changed since.

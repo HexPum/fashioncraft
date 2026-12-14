@@ -13,8 +13,8 @@ const SVG_ACTIONS: &[&str] = &[
     "undo",
     "redo",
 ];
-const SVG_TARGETS: &str = "clothcraft.svg-smoke.targets";
-const SVG_WANTED: &str = "clothcraft.svg-smoke.wanted";
+const SVG_TARGETS: &str = "fashioncraft.svg-smoke.targets";
+const SVG_WANTED: &str = "fashioncraft.svg-smoke.wanted";
 
 #[derive(Default)]
 struct SvgProbe {
@@ -951,7 +951,7 @@ impl Atelier {
                 let report = std::fs::read(folder.join("report.json"))
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-                let replay = FittingProject::load(&folder.join("project.clothcraft.json"))
+                let replay = FittingProject::load(&folder.join("project.fashioncraft.json"))
                     .and_then(|p| p.compile());
                 report.is_some_and(|r| {
                     r["analysis"]["marked_faces"]
@@ -1480,7 +1480,7 @@ impl Atelier {
                         current == probe.original
                             && !self.document.dirty
                             && FittingProject::load(
-                                &self.output.join("appearance-acceptance.clothcraft.json"),
+                                &self.output.join("appearance-acceptance.fashioncraft.json"),
                             )
                             .is_ok_and(|saved| {
                                 saved.template.fabric_appearance

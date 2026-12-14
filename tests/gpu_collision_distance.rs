@@ -53,6 +53,7 @@ fn gpu_stacked_fabrics_keep_the_mean_of_their_distances() {
                 collision_distance: Some(gap),
                 ..Default::default()
             },
+            provenance: None,
         });
         t.panels.push(p);
     }
