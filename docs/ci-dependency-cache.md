@@ -2,7 +2,7 @@
 
 CPU validation and cross-platform builds use `Swatinem/rust-cache`, pinned to
 `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (the inspected `v2` revision on
-2026-10-26). This is a hosted CI tool, not a dependency shipped with ClothCraft.
+2026-10-26). This is a hosted CI tool, not a dependency shipped with FashionCraft.
 
 The cache restores Cargo downloads and compiled dependencies. Workspace crates
 and installed Cargo binaries are excluded from cache publication. Required jobs

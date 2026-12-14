@@ -1,6 +1,6 @@
 # Bring a better cloth solver
 
-ClothCraft should outlive any one physics algorithm. Keep the garment model, editing tools, interoperability and evaluation useful while experimenting with different solvers. Humans and AI agents are invited to build contenders: faster convergence, better contact, friction, material accuracy, or a better balance of all four.
+FashionCraft should outlive any one physics algorithm. Keep the garment model, editing tools, interoperability and evaluation useful while experimenting with different solvers. Humans and AI agents are invited to build contenders: faster convergence, better contact, friction, material accuracy, or a better balance of all four.
 
 ## Existing boundary — and what is still missing
 

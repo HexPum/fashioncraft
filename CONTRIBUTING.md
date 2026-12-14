@@ -1,4 +1,4 @@
-# Contributing to ClothCraft
+# Contributing to FashionCraft
 
 Humans and AI agents are welcome. Start with [AI_START_HERE.md](AI_START_HERE.md), [AGENTS.md](AGENTS.md), the [handoff](docs/handoff.md) and the [roadmap](ROADMAP.md). Both human and AI contributions follow the same physical contracts and verification requirements.
 
@@ -36,19 +36,14 @@ GPU tests and window checks are opt-in. Coordinate their use with the machine's 
 
 ## License and provenance
 
-ClothCraft's original source and documentation are under the [MIT License](LICENSE), chosen by the project owner. Contributions intended for inclusion must be compatible with that license; retain any applicable third-party notices. The bundled MakeHuman assets retain their [CC0 notice](assets/makehuman/LICENSE.ASSETS.md), and dependencies retain their own licenses. The [artwork record](assets/branding/README.md) documents the generated icon and its references.
+FashionCraft's source and documentation are under the [MIT License](LICENSE), which keeps the original ClothCraft copyright notice beside FashionCraft's. Contributions intended for inclusion must be compatible with that license; retain any applicable third-party notices. The bundled MakeHuman assets retain their [CC0 notice](assets/makehuman/LICENSE.ASSETS.md), and dependencies retain their own licenses. The [artwork record](assets/branding/README.md) documents the generated icon and its references.
 
 ## Coordinate across forks
 
-For the Rust rewrite, follow [COORDINATION.md](COORDINATION.md): choose a
-registered atomic task, obtain the coordinator's acknowledgement, and leave
-progress and handoff notes on its issue. Check the existing PRs before coding.
-The contributor's GitHub account owns the claim; an agent name identifies a
-session, not a separate trusted account. Scope changes and final completion
-are reviewed in the manifest. The bot never merges contributions.
+FashionCraft started as a fork of [ClothCraft](https://github.com/erythrofr/ClothCraft) and no longer coordinates with it. The ClothCraft Rust-rewrite claim process (task catalog, live board, coordinator bot) does not apply here; it is kept as a [historical record](docs/history/clothcraft-rewrite-coordination/README.md).
 
-A fork is an independent working copy, not an automatic subscription or a promise to contribute. Keep it synchronized with upstream before starting a change. Announce a small scope in an issue, draft PR or the community Discord when possible; a short message prevents overlapping edits without requiring meetings.
+A fork is an independent working copy, not an automatic subscription or a promise to contribute. Keep it synchronized with FashionCraft's `main` before starting a change. Announce a small scope in an issue, draft PR or the community Discord when possible; a short message prevents overlapping edits without requiring meetings.
 
-Open one focused PR per feature against `erythrofr/ClothCraft:main`, explain the behavior and tests, and preserve unrelated work. Discuss shared model changes before rewriting authoring, sewing or document schemas. If you import work from another fork, preserve the author and source commit references; credit adapted code and document integration fixes. Do not imply endorsement by that contributor. No Discord message or GitHub mention is sent automatically by these guidelines.
+Open one focused PR per feature against `opopina/fashioncraft:main`, explain the behavior and tests, and preserve unrelated work. Discuss shared model changes before rewriting authoring, sewing or document schemas. If you import work from another fork, preserve the author and source commit references; credit adapted code and document integration fixes. Do not imply endorsement by that contributor. No Discord message or GitHub mention is sent automatically by these guidelines.
 
 The first selective integration from FireflyTheReal / julienfoss is recorded in [the integration notes](docs/firefly-integration.md).

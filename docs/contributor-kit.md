@@ -1,6 +1,6 @@
 # Contributor kit
 
-ClothCraft needs help turning a physics prototype into a usable garment tool. Pick a small piece of the work and make its result easy for someone else to check. You can contribute observations and hypotheses without writing code.
+FashionCraft needs help turning a physics prototype into a usable garment tool. Pick a small piece of the work and make its result easy for someone else to check. You can contribute observations and hypotheses without writing code.
 
 ## Choose a track
 

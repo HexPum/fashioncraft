@@ -1,5 +1,9 @@
 # EXO Studio / native-session proposal: bounded integration review
 
+> **Historical record.** Written for the upstream ClothCraft Rust-rewrite hub (October 2026).
+> FashionCraft does not use that task catalog or claim process; see the
+> [archived coordination record](history/clothcraft-rewrite-coordination/README.md).
+
 **Task:** [EXO-REV-005](https://github.com/erythrofr/ClothCraft/issues/16).
 **Status:** contributor review proposal, **not** merge approval or a Rust
 conversion certificate. Audit: 2026-10-22. No code, assets, licenses, model

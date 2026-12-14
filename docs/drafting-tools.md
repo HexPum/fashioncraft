@@ -74,7 +74,7 @@ Overlay uses [i_overlay 9.0.1](https://docs.rs/i_overlay/9.0.1/i_overlay/), even
 
 FreeSewing explicitly permits commercial use in its [FAQ](https://freesewing.eu/docs/about/faq/commercial-use/). No downloaded patterns, photos or logos are bundled here. Inspect and pin exact source/artifact licenses before redistributing a generated library; a free download alone does not establish redistribution rights.
 
-Their [export documentation](https://freesewing.eu/docs/editor/views/export/) describes **SVG geometry**, whereas JSON/YAML exports contain **pattern settings**. Settings JSON is not a finished mesh or ClothCraft JSON. Proposed import track:
+Their [export documentation](https://freesewing.eu/docs/editor/views/export/) describes **SVG geometry**, whereas JSON/YAML exports contain **pattern settings**. Settings JSON is not a finished mesh or FashionCraft project JSON. Proposed import track:
 
 1. Bounded SVG adapter: physical units/transforms, closed seam contours, holes and cubics; report unsupported geometry.
 2. Distinguish sewing contours from cutting allowances, annotations, grain, notches and mirrored duplicates.
@@ -82,4 +82,4 @@ Their [export documentation](https://freesewing.eu/docs/editor/views/export/) de
 4. Version-pinned generator adapter for parametric measurements, if needed. Keep code, settings, measurement data, provenance and generated geometry separate; distribute synthetic measurements only.
 5. Acceptance: Teagan/Titan/Jett dimensions, piece/hole counts and semantic IDs survive import/save/load; verify sewing independently.
 
-Standard internal polygon/line drafting workflows — drawing open or closed paths inside a pattern with successive points and curved handles — inform the interaction goals. ClothCraft's data model, meshing and validation are independent implementations.
+Standard internal polygon/line drafting workflows — drawing open or closed paths inside a pattern with successive points and curved handles — inform the interaction goals. FashionCraft's data model, meshing and validation are independent implementations.

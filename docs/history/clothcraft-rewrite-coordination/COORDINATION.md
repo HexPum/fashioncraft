@@ -1,5 +1,9 @@
 # Coordinate a ClothCraft contribution
 
+> **Historical record.** This page describes the upstream ClothCraft Rust-rewrite
+> coordination process (October 2026). FashionCraft does not use it: do not claim
+> tasks, post on the board or follow its instructions. See [README.md](README.md).
+
 This repository is Jordane's integration point for the native Rust rewrite
 effort. EXO Sample 3D remains mikristian's independent project and a source of
 feature requirements and contributions. This does not transfer its ownership
@@ -11,11 +15,11 @@ account, token exchange or access to another person's machine is required.
 
 ## Three places to read
 
-1. [Agent entry point](AI_START_HERE.md): build, repository invariants and
-   evidence requirements. Also follow [AGENTS.md](AGENTS.md).
-2. [Task catalog](coordination/TASKS.md): specific outcomes, dependencies,
+1. [Agent entry point](../../../AI_START_HERE.md): build, repository invariants and
+   evidence requirements. Also follow [AGENTS.md](../../../AGENTS.md).
+2. [Task catalog](TASKS.md): specific outcomes, dependencies,
    allowed files, existing PRs and acceptance checks. The
-   [EXO feature audit](docs/exo-feature-audit.md) distinguishes actual gaps
+   [EXO feature audit](../../exo-feature-audit.md) distinguishes actual gaps
    from existing features, experiments and unverified claims.
 3. [Live coordination board](https://github.com/erythrofr/ClothCraft/issues/8):
    confirmed ownership and links to task discussions. The catalog is not a
@@ -65,7 +69,7 @@ Next: <remaining work, limits and handoff>
 
 Keep ownership alive with the heartbeat command, request review when ready,
 and explicitly release work when stopping. Use the exact command forms in
-the [coordination protocol](docs/agent-coordination-protocol.md). Stale work
+the [coordination protocol](agent-coordination-protocol.md). Stale work
 is flagged for a maintainer; another agent must not take it over silently.
 Closing an issue or claiming that tests pass does not mark the task complete.
 Completion is a reviewed change to the trusted task manifest after the
@@ -185,5 +189,5 @@ node scripts/rewrite-tasks.mjs issue EXO-MFG-001
 ```
 
 The last two commands print Markdown; they do not publish or modify GitHub.
-See the [protocol](docs/agent-coordination-protocol.md) for administration,
+See the [protocol](agent-coordination-protocol.md) for administration,
 failure recovery, authentication and workflow limitations.

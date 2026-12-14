@@ -1,10 +1,14 @@
 # EXO feature comparison and native Rust work inventory
 
+> **Historical record.** Written for the upstream ClothCraft Rust-rewrite hub (October 2026).
+> FashionCraft does not use that task catalog or claim process; see the
+> [archived coordination record](history/clothcraft-rewrite-coordination/README.md).
+
 Audit date: 22 October 2026. This is a source/document inspection, not a runtime acceptance test of EXO. Upstream snapshot: [`352c6086b622caeda95f16d9bd923624b95e05d9`](https://github.com/mikristian/exo-sample-3d/commit/352c6086b622caeda95f16d9bd923624b95e05d9). ClothCraft baseline: [`5d54b0b`](https://github.com/erythrofr/ClothCraft/commit/5d54b0bee46d60672c9b7101e619ba245651853a), before the small initial metrics slice in this workstream.
 
 The owner has selected **erythrofr/ClothCraft as the coordination and integration point for this native Rust effort**. This is our project's direction, not a claim that EXO's maintainer has transferred their repository, endorsed every decision, or agreed to change licenses. EXO remains an independent upstream reference and collaborator.
 
-The executable backlog is [coordination/tasks.json](../coordination/tasks.json). Each task has bounded paths, dependencies, observable acceptance criteria, evidence and existing PR links. This document describes the differences; it is not a second assignment board.
+The executable backlog is [coordination/tasks.json](history/clothcraft-rewrite-coordination/tasks.json). Each task has bounded paths, dependencies, observable acceptance criteria, evidence and existing PR links. This document describes the differences; it is not a second assignment board.
 
 ## What was actually inspected
 

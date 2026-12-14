@@ -1,5 +1,9 @@
 # EXO contribution provenance and license gates
 
+> **Historical record.** Written for the upstream ClothCraft Rust-rewrite hub (October 2026).
+> FashionCraft does not use that task catalog or claim process; see the
+> [archived coordination record](history/clothcraft-rewrite-coordination/README.md).
+
 Audit date: 2026-10-22. Task: [EXO-CORE-002](https://github.com/erythrofr/ClothCraft/issues/11).
 **This is an evidence/decision register, not permission to import code, assets, or
 binaries, and not a legal opinion.** No transfers or license changes are made
@@ -14,10 +18,10 @@ by this document.
 | [ClothCraft legacy fork base](https://github.com/mikristian/ClothCraft/commit/78b359cb2cbf8367e3615a5679d30184a14f851b) | `78b359cb2cbf8367e3615a5679d30184a14f851b` | Base of many open feature proposals; being based on MIT code does **not** resolve the ownership/license of added files. |
 
 These revisions pin the **inspected evidence**, not every commit that may
-subsequently appear on either repository's default branch. Follow
-[COORDINATION.md](../COORDINATION.md), the [live board](https://github.com/erythrofr/ClothCraft/issues/8)
-and the [feature audit](exo-feature-audit.md) for task ownership and functional
-status. This document does not create another task board.
+subsequently appear on either repository's default branch. Task ownership was
+tracked by the upstream [coordination process](history/clothcraft-rewrite-coordination/COORDINATION.md),
+which FashionCraft does not use; the [feature audit](exo-feature-audit.md)
+records functional status. This document does not create another task board.
 
 ### Rules for future integrations
 

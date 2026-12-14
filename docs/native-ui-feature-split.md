@@ -1,5 +1,9 @@
 # Native UI follow-ups to PR #66
 
+> **Historical record.** Written for the upstream ClothCraft Rust-rewrite hub (October 2026).
+> FashionCraft does not use that task catalog or claim process; see the
+> [archived coordination record](history/clothcraft-rewrite-coordination/README.md).
+
 Audit: 25 October 2026. Baseline: upstream `main` at
 `83184c58b8e877cb635627d7f31c76d0e7c8266e`. Source candidate:
 [PR #66](https://github.com/erythrofr/ClothCraft/pull/66) at

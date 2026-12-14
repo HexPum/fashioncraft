@@ -1,10 +1,14 @@
 # Native feature map and rewrite entry points
 
+> **Historical record.** Written for the upstream ClothCraft Rust-rewrite hub (October 2026).
+> FashionCraft does not use that task catalog or claim process; see the
+> [archived coordination record](history/clothcraft-rewrite-coordination/README.md).
+
 Reviewed against `main` at `e569ac1bbe82fca2c5c0339f1ada551380ed4fc4`
 on 23 October 2026. This is a code-oriented inventory, not a product-parity
-claim, benchmark or second assignment board. Start with [COORDINATION.md](../COORDINATION.md),
-then use the [task catalog](../coordination/TASKS.md) and its live board before
-editing. A task's static eligibility does not mean that its files are free.
+claim, benchmark or second assignment board. It referred to the
+[task catalog](history/clothcraft-rewrite-coordination/TASKS.md) and its live board,
+which FashionCraft does not use.
 
 This review follows FireflyTheReal's [PR #5](https://github.com/erythrofr/ClothCraft/pull/5),
 head `74cd0157de5aa51e90172f59fd79dc01e05b25f5`. Its useful contribution is the

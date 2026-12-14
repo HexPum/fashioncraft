@@ -56,7 +56,7 @@ export function issueBody(task) {
 
 function cell(value) { return String(value).replaceAll('|', '\\|').replaceAll('\n', ' '); }
 export function renderCatalog(catalog, issues = {}) {
-  const lines = ['# Rust rewrite task catalog', '', 'Generated from `coordination/tasks.json` with `node scripts/rewrite-tasks.mjs markdown`. Do not edit this view directly.', '', '[Start and claim work](../COORDINATION.md) · [Live assignments](https://github.com/erythrofr/ClothCraft/issues/8) · [Feature audit](../docs/exo-feature-audit.md)', '', 'Manifest status describes eligibility, not current ownership. A ready task may already be claimed: check the live board and wait for acknowledgement. Blocked tasks are planning briefs; review_existing means review the linked contribution before implementing anything.', '', `Reference: [${catalog.source.repository}@${catalog.source.commit.slice(0, 12)}](https://github.com/${catalog.source.repository}/tree/${catalog.source.commit}). Reading evidence is not runtime validation.`, '', '| Task | Area | Status | Dependencies | Discussion |', '|---|---|---|---|---|'];
+  const lines = ['# Rust rewrite task catalog', '', 'Generated from `docs/history/clothcraft-rewrite-coordination/tasks.json` with `node scripts/rewrite-tasks.mjs markdown`. Do not edit this view directly.', '', '> **Historical record.** This is the upstream ClothCraft Rust-rewrite catalog. FashionCraft does not use it to assign work; see [README.md](README.md).', '', '[Start and claim work](COORDINATION.md) · [Live assignments](https://github.com/erythrofr/ClothCraft/issues/8) · [Feature audit](../../exo-feature-audit.md)', '', 'Manifest status describes eligibility, not current ownership. A ready task may already be claimed: check the live board and wait for acknowledgement. Blocked tasks are planning briefs; review_existing means review the linked contribution before implementing anything.', '', `Reference: [${catalog.source.repository}@${catalog.source.commit.slice(0, 12)}](https://github.com/${catalog.source.repository}/tree/${catalog.source.commit}). Reading evidence is not runtime validation.`, '', '| Task | Area | Status | Dependencies | Discussion |', '|---|---|---|---|---|'];
   for (const task of catalog.tasks) lines.push(`| [${task.id}](#${task.id.toLowerCase()}) — ${cell(task.title)} | ${cell(task.area)} | ${task.status} | ${task.depends_on.join(', ') || '—'} | ${issues[task.id] ? '[Issue](' + issues[task.id] + ')' : 'Not registered'} |`);
   for (const task of catalog.tasks) lines.push('', `## ${task.id}`, '', `**${task.title}**`, '', `Status: ${task.status}. Dependencies: ${task.depends_on.join(', ') || 'none'}.`, '', '**Files / directories**', '', ...task.scope.map(s => '- `' + s + '`'), '', '**Acceptance**', '', ...task.acceptance.map(s => '- ' + s), '', '**Evidence and related contributions**', '', ...[...task.evidence, ...task.related_prs].map(s => '- ' + s), '', ...(Array.isArray(task.notes) ? task.notes : [task.notes ?? '']));
   return lines.join('\n') + '\n';
@@ -64,7 +64,7 @@ export function renderCatalog(catalog, issues = {}) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = fileURLToPath(new URL('../', import.meta.url));
-  const catalog = JSON.parse(readFileSync(resolve(root, 'coordination/tasks.json'), 'utf8'));
+  const catalog = JSON.parse(readFileSync(resolve(root, 'docs/history/clothcraft-rewrite-coordination/tasks.json'), 'utf8'));
   const errors = validateCatalog(catalog);
   if (errors.length) { console.error(errors.join('\n')); process.exitCode = 1; }
   else {
@@ -72,7 +72,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (command === 'check') console.log(`Validated ${catalog.tasks.length} tasks, scopes and dependency graph.`);
     else if (command === 'markdown') {
       let issues = {};
-      try { issues = JSON.parse(readFileSync(resolve(root, 'coordination/issues.json'), 'utf8')); }
+      try { issues = JSON.parse(readFileSync(resolve(root, 'docs/history/clothcraft-rewrite-coordination/issues.json'), 'utf8')); }
       catch (e) { if (e.code !== 'ENOENT') throw e; }
       process.stdout.write(renderCatalog(catalog, issues));
     } else if (command === 'issue') {

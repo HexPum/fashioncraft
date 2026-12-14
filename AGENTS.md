@@ -1,6 +1,8 @@
-# Working instructions — ClothCraft
+# Working instructions — FashionCraft
 
 ## Start here
+
+This repository is FashionCraft. It started as an MIT fork of ClothCraft by erythrofr, whose credit is kept in `LICENSE`, `CONTRIBUTORS.md` and the README; it does not follow the upstream ClothCraft contribution process.
 
 Read `AI_START_HERE.md`, `ROADMAP.md` and `README.md`, then `docs/handoff.md`, `docs/architecture.md` and the documentation for the module being changed. `docs/research.md` and `docs/research-patterns.md` distinguish consulted papers, independent design choices and unimplemented methods. Do not describe cited work as available backends.
 
@@ -35,13 +37,12 @@ The second command only compiles. The authorized GPU pass is reproduced with `sc
 
 ## Contributions
 
-For coordinated Rust rewrite work, read `COORDINATION.md` and the live board
-linked there before editing. Use `coordination/tasks.json` for reviewed task
-scope and dependencies; do not confuse static eligibility with current
-ownership. Wait for an accepted claim, check overlapping open PRs, and leave
-evidence and a handoff on the task issue. An unacknowledged comment is not a
-lock. Do not copy incompatible upstream implementations or assets; document
-provenance and license compatibility for reused contributions.
+FashionCraft does not use the ClothCraft Rust-rewrite claim process (task
+catalog, live board, coordinator acknowledgements); that record is archived in
+`docs/history/clothcraft-rewrite-coordination/` and is not a source of tasks.
+Work comes from the owner's request, the roadmap and the handoff. Do not copy
+incompatible upstream implementations or assets; document provenance and
+license compatibility for reused contributions.
 
 Preserve user files and existing changes. Do not publish, push or choose a distribution license without an explicit request from the owner. Test physics changes through falsifiable properties: finite differences, objectivity, balances, convergence and limiting behavior. Update the handoff and limitations when a capability changes. Avoid empty modules, fake solver menus and abstractions for implementations that do not exist.
 

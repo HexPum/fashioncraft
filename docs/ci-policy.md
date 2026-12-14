@@ -5,8 +5,11 @@ desktop, three platform builds and Windows portable preview. Jobs always start;
 there are no path filters or skipped required jobs.
 
 Only changes confined to `coordination/tasks.json` and `coordination/TASKS.md`
-qualify as metadata. These describe task scope and its generated view, not
-software shipped to users. Catalog generation, manifest validation, coordinator
+qualify as metadata. These described task scope and its generated view, not
+software shipped to users. Those files now live in
+[`docs/history/clothcraft-rewrite-coordination/`](history/clothcraft-rewrite-coordination/README.md);
+no file exists at the old paths any more, so in practice every change receives
+full validation. Catalog generation, manifest validation, coordinator
 tests, CI-policy tests and classifier tests still run. A metadata decision
 explicitly skips compilation, native smoke and packaging; it produces no
 release binaries and does not claim those checks were executed.

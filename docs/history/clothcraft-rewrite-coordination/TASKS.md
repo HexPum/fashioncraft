@@ -1,8 +1,10 @@
 # Rust rewrite task catalog
 
-Generated from `coordination/tasks.json` with `node scripts/rewrite-tasks.mjs markdown`. Do not edit this view directly.
+Generated from `docs/history/clothcraft-rewrite-coordination/tasks.json` with `node scripts/rewrite-tasks.mjs markdown`. Do not edit this view directly.
 
-[Start and claim work](../COORDINATION.md) · [Live assignments](https://github.com/erythrofr/ClothCraft/issues/8) · [Feature audit](../docs/exo-feature-audit.md)
+> **Historical record.** This is the upstream ClothCraft Rust-rewrite catalog. FashionCraft does not use it to assign work; see [README.md](README.md).
+
+[Start and claim work](COORDINATION.md) · [Live assignments](https://github.com/erythrofr/ClothCraft/issues/8) · [Feature audit](../../exo-feature-audit.md)
 
 Manifest status describes eligibility, not current ownership. A ready task may already be claimed: check the live board and wait for acknowledgement. Blocked tasks are planning briefs; review_existing means review the linked contribution before implementing anything.
 

@@ -29,4 +29,4 @@ jobs:
         shell: bash
         run: |
           node scripts/rewrite-tasks.mjs markdown > /tmp/clothcraft-tasks.md
-          diff -u coordination/TASKS.md /tmp/clothcraft-tasks.md
+          diff -u docs/history/clothcraft-rewrite-coordination/TASKS.md /tmp/clothcraft-tasks.md

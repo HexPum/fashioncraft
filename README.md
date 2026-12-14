@@ -277,7 +277,8 @@ It started from [ClothCraft](https://github.com/erythrofr/ClothCraft) by erythro
 contributors (MIT). Its physics engine, document model and first editor come from there, and their
 copyright notice is kept in [LICENSE](LICENSE); [CONTRIBUTORS.md](CONTRIBUTORS.md) lists the people
 involved. Some authoring and camera tools were adapted from FireflyTheReal / julienfoss's fork
-([notes](docs/firefly-integration.md)).
+([notes](docs/firefly-integration.md)). Upstream ClothCraft development has since moved to
+[NicTanghe/ClothCraft](https://github.com/NicTanghe/ClothCraft).
 
 The bundled bodies, skins, eyes, hair and skin weights are MakeHuman's CC0 assets; the body settings
 and the compact skeleton follow NAVER LABS Europe's [Anny](https://github.com/naver/anny) (Apache

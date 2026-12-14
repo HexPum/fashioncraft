@@ -1,5 +1,19 @@
 # Repository handoff
 
+## Pending: FashionCraft names for saved formats — 14 December 2026
+
+Agent-entry docs (`AGENTS.md`, `AI_START_HERE.md`, `CONTRIBUTING.md`, `ROADMAP.md`, the
+contributor kit) no longer present this repository as ClothCraft or send agents to the
+upstream Rust-rewrite claim process (archived in
+[`history/clothcraft-rewrite-coordination/`](history/clothcraft-rewrite-coordination/README.md)).
+Serialized identifiers were deliberately left alone: the separate `fcraft-format` task makes
+newly saved files use `fashioncraft-*` names while legacy `clothcraft-*` names keep being read
+from old files. Docs that describe saved format tags, `.clothcraft.json`
+paths or `CLOTHCRAFT_*` variables (for example `docs/template-format.md`,
+`docs/interoperability.md`, `docs/stage-settings.md`, `docs/production-metrics.md`,
+`docs/authoring.md`, `docs/svg-import.md`, `docs/native-appearance-acceptance.md`) are updated by
+that task. Dated research notes that say "ClothCraft" describe the project as it was then.
+
 ## v0.2.8 release candidate composition (`t3/v028-rc3`) — 13 December 2026
 
 `t3/v028-rc3` is `t3/v028-rc` (`0688339`) with three changes:
@@ -989,9 +1003,9 @@ or private garment was used.
 
 **22 October — shared Rust rewrite hub.** The owner selected this repository
 as the native Rust coordination/integration point and explicitly requested
-parallel agents and a task mailbox. Read [COORDINATION.md](../COORDINATION.md),
+parallel agents and a task mailbox. Read [COORDINATION.md](history/clothcraft-rewrite-coordination/COORDINATION.md),
 the [pinned EXO feature audit](exo-feature-audit.md) and
-[67 atomic tasks](../coordination/TASKS.md). The first 16 task discussions are
+[67 atomic tasks](history/clothcraft-rewrite-coordination/TASKS.md). The first 16 task discussions are
 linked from hub issue #8. The coordinator uses authenticated comment authors,
 exclusive file/directory scopes, explicit release and a durable bot ledger;
 it does not start agents, merge PRs or copy EXO's GPL source/assets. Thirty

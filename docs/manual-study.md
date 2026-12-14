@@ -1,10 +1,10 @@
 # Public-manual behavior ledger
 
-This ledger summarizes, by workflow category, what was studied from public garment-authoring documentation and what ClothCraft decided to implement independently. The specific external sources and URLs are kept privately by the owner. No proprietary code, tutorial assets, screenshots or interface artwork were imported into ClothCraft.
+This ledger summarizes, by workflow category, what was studied from public garment-authoring documentation and what FashionCraft (and ClothCraft before it) decided to implement independently. The specific external sources and URLs are kept privately by the owner. No proprietary code, tutorial assets, screenshots or interface artwork were imported into FashionCraft or ClothCraft.
 
 ## Summary by category
 
-| Category | Workflows studied | Independent ClothCraft decisions and scope | Remaining work / limits |
+| Category | Workflows studied | Independent FashionCraft decisions and scope | Remaining work / limits |
 |---|---|---|---|
 | **2D contours & curves** | Polygon contour drafting with successive points, point cancellation, curve handle editing, straight/curved segment conversion, adding/removing points, splitting lines by length/ratio/count | Meter-based 2D board, 10 mm snap, straight and cubic Bézier contours (W3C [SVG path representation](https://www.w3.org/TR/SVG/paths.html) with de Casteljau subdivision at 0.25 mm tolerance), either winding, Delaunay compilation, numeric point editing and unsewn contour splits | Safe reference migration for sewn curves and exact curve intersection predicates |
 | **Internal paths, mirrors & booleans** | Drawing internal paths with points/curves, offsetting contours/segments as internal lines, linked mirror/instance editing and unlinking | Open internal Bézier paths with editable handles, whole-path sewing in 2D/3D, eased ruffle strip helper, numeric primitives, independent mirrors, paired linked mirrors and polygon booleans/holes ([drafting-tools.md](drafting-tools.md)) | General offsets, joined/crossing internal paths and same-panel symmetry |
@@ -14,7 +14,7 @@ This ledger summarizes, by workflow category, what was studied from public garme
 | **Workspace & 3D display** | Side-by-side 3D and 2D workspaces, grouped contextual toolbars, object/properties panels and viewport-local 3D display controls (grid, ground shadow, surface visibility) | Compact grouped tool rail, resizable/focusable 3D and 2D panes, real piece browser, contextual Piece/Fabric/Simulation tabs, gear dropdown for viewport display and original vector icons ([workspace-ui.md](workspace-ui.md)) | No product parity or GPU acceptance implied by UI resemblance |
 | **Interchange & open patterns** | Separating Standard/AAMA/ASTM DXF, vector PDF/SVG, glTF/GLB, OBJ, FBX, Alembic, USD/USDZ, point caches and material sets; inspecting FreeSewing's Teagan/Titan/Jett export guides | Direction-specific import/export contracts ([interoperability.md](interoperability.md)) and web links to FreeSewing designs ([pattern-library investigation](drafting-tools.md#web-pattern-library-investigation)); native third-party project formats are not supported | Format capability notes are not binary specifications; consult normative format specs before coding |
 
-Implementation choices come from ClothCraft's own data and solver contracts: metres in rest coordinates, immutable compiled topology, named edges, whole-document validation, generation invalidation and template history. Similar workflow intent does not imply identical implementation, full feature parity or formal clean-room certification.
+Implementation choices come from FashionCraft's own data and solver contracts: metres in rest coordinates, immutable compiled topology, named edges, whole-document validation, generation invalidation and template history. Similar workflow intent does not imply identical implementation, full feature parity or formal clean-room certification.
 
 ## Dated study passes
 
@@ -43,7 +43,7 @@ This pass mapped eight workflow categories from public garment-authoring manuals
 | Persistent pins | Create/remove point or region pins in either view; optionally attach to the avatar | Static template pins and transient barycentric grabbing exist; no complete persistent pin editor | `SIM-01`: persist material locations, expose attachment semantics and separate world/avatar targets; define remesh behavior before adding region selection |
 | Fold arrangement | Arrange a fold about an internal line before simulation, with a rotation control | Whole-panel rotation exists; local fold arrangement absent | `ARR-02`: piecewise placement with preview/undo, independent from rest geometry or a constitutive crease; reject invalid initial contact |
 
-The [concrete backlog](../ROADMAP.md#3-concrete-authoring-backlog-from-the-manual-study) maps these categories to priorities, prerequisites and observable completion criteria. Save/recovery and realtime quality gates are ClothCraft project needs, not behaviors inferred from external documentation. No external documentation establishes any proprietary solver's internal algorithm.
+The [concrete backlog](../ROADMAP.md#3-concrete-authoring-backlog-from-the-manual-study) maps these categories to priorities, prerequisites and observable completion criteria. Save/recovery and realtime quality gates are FashionCraft project needs, not behaviors inferred from external documentation. No external documentation establishes any proprietary solver's internal algorithm.
 
 ## Study queue (historical)
 

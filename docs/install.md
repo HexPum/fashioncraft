@@ -1,12 +1,14 @@
 # Install development builds
 
-ClothCraft is **free, open-source software**. The standalone editor and the
+FashionCraft is **free, open-source software**. The standalone editor and the
 garment simulation do not require a login, AI subscription or payment. This
 is an experimental development build, not a drop-in replacement for commercial garment software.
+For packaged releases, see [Download](../README.md#download) in the README. The CI artifact and
+portable-preview names below still carry the inherited `clothcraft` prefix.
 
 ## Cross-platform development artifacts
 
-Successful [cross-platform build runs](https://github.com/erythrofr/ClothCraft/actions/workflows/build.yml)
+Successful [cross-platform build runs](https://github.com/opopina/fashioncraft/actions/workflows/build.yml)
 provide `clothcraft-linux-x86_64`, `clothcraft-macos-arm64` and
 `clothcraft-windows-x86_64`. Choose the source revision before downloading;
 an unmerged PR artifact is a candidate, not an accepted release. Extract the
@@ -35,7 +37,7 @@ It copies the supplied directory and edits only temporary public fixtures.
 ## Windows x64 portable preview
 
 Download the `clothcraft-windows-x64-portable-preview` ZIP artifact from a
-successful [Windows portable preview workflow run](https://github.com/erythrofr/ClothCraft/actions/workflows/release-windows.yml).
+successful [Windows portable preview workflow run](https://github.com/opopina/fashioncraft/actions/workflows/release-windows.yml).
 For an unmerged pull request, use that PR's check run and inspect its source
 revision before trying its artifact. GitHub may require sign-in to retrieve
 workflow artifacts. The repository's general cross-platform build bundles
@@ -152,7 +154,9 @@ clean-machine GUI release:
 4. Verify keyboard focus and clipboard actions in text fields and the 2D/3D
    editor independently. Verify normal exit and a second launch.
 5. Record selected wgpu backend/adapter, warnings, failures and reproducing
-   actions in [EXO-QA-002 issue #23](https://github.com/erythrofr/ClothCraft/issues/23).
+   actions in a [FashionCraft issue](https://github.com/opopina/fashioncraft/issues).
+   This checklist began as upstream ClothCraft's
+   [EXO-QA-002 issue #23](https://github.com/erythrofr/ClothCraft/issues/23).
 
 Do not infer native edit/save success from the headless example test. The
 floor is currently a visual reference rather than a physical collider; dense

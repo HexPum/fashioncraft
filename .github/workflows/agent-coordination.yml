@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
     paths:
-      - coordination/tasks.json
+      - docs/history/clothcraft-rewrite-coordination/tasks.json
       - scripts/coordination/**
       - .github/workflows/agent-coordination.yml
 

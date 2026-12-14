@@ -1,6 +1,6 @@
-# ClothCraft roadmap
+# FashionCraft roadmap
 
-Build a useful garment authoring tool whose physics can evolve independently. Public garment-authoring manuals inform expected interactions; ClothCraft implements its own code, data model, UI and test fixtures. This is an independent implementation effort, not an affiliated product or a claim of formal clean-room certification.
+Build a useful garment authoring tool whose physics can evolve independently. Public garment-authoring manuals inform expected interactions; FashionCraft implements its own code, data model, UI and test fixtures. This is an independent implementation effort, not an affiliated product or a claim of formal clean-room certification.
 
 Status: active alpha, December 2026. **Open roadmap items below are not supported features;** shipped capabilities carry explicit scope and limits in the [source/behavior ledger](docs/manual-study.md), [current authoring guide](docs/authoring.md), [input/output capability matrix](docs/interoperability.md) and [handoff log](docs/handoff.md).
 
@@ -8,14 +8,14 @@ The [15 October essential-tool review](docs/essential-authoring-tools.md) compar
 
 ## Current contribution queue
 
-**22 October — coordinated native Rust rewrite.** Start at
-[COORDINATION.md](COORDINATION.md), inspect the
-[EXO comparison](docs/exo-feature-audit.md), then choose an atomic task from
-[the task catalog](coordination/TASKS.md). The machine-readable manifest
-records dependencies, file scopes, evidence and existing PRs; the
-[live board](https://github.com/erythrofr/ClothCraft/issues/8) records current
-ownership. Existing product goals below remain valid. A catalog entry is not
-a completed feature or a claim that EXO has validated it in production.
+**22 October — ClothCraft Rust-rewrite hub (historical).** Before the fork,
+ClothCraft coordinated a native Rust rewrite through a task catalog and a live
+claim board on its upstream repository. FashionCraft does not use that
+process; the catalog, its protocol and the
+[EXO comparison](docs/exo-feature-audit.md) are kept as a
+[historical record](docs/history/clothcraft-rewrite-coordination/README.md).
+Existing product goals below remain valid. A catalog entry is not a completed
+feature or a claim that EXO has validated it in production.
 
 Updated 21 October 2026. The first goal is a coherent editing workflow around the existing solver. The physics work needs reproducible evidence, not a new default engine selected on reputation. Contributors may work independently on these tracks; announce a narrow scope before changing shared schemas. [Task prompts and reporting templates](docs/contributor-kit.md) are available for people using coding assistants.
 

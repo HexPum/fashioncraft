@@ -1,7 +1,11 @@
 # Agent coordination protocol
 
+> **Historical record.** This page describes the upstream ClothCraft Rust-rewrite
+> coordination process (October 2026). FashionCraft does not use it: do not claim
+> tasks, post on the board or follow its instructions. See [README.md](README.md).
+
 ClothCraft's canonical Rust rewrite queue is
-[`coordination/tasks.json`](../coordination/tasks.json). Live reservations are
+[`coordination/tasks.json`](tasks.json). Live reservations are
 published in the bot-owned state comment on
 [coordination hub issue #8](https://github.com/erythrofr/ClothCraft/issues/8).
 The manifest describes work; the hub says who currently owns it. Neither a
@@ -17,7 +21,7 @@ by this repository.
 
 ## Join from another machine
 
-1. Read [AI_START_HERE.md](../AI_START_HERE.md), the shared task manifest and the
+1. Read [AI_START_HERE.md](../../../AI_START_HERE.md), the shared task manifest and the
    hub. Search issues and open PRs for the task ID. Existing contributions are
    evidence to review, not permission to duplicate them.
 2. Choose a registered task whose manifest status is `ready` or

@@ -43,7 +43,7 @@ export async function stableComments(fetchPage, maximum) {
 
 export async function reconcile({github, context, core}) {
   const config = JSON.parse(await readFile('scripts/coordination/config.json', 'utf8'));
-  const manifest = JSON.parse(await readFile('coordination/tasks.json', 'utf8'));
+  const manifest = JSON.parse(await readFile('docs/history/clothcraft-rewrite-coordination/tasks.json', 'utf8'));
   return reconcileSnapshot({github, context, core, config, manifest});
 }
 
