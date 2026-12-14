@@ -93,7 +93,7 @@ pub struct Fabric {
 
 /// Where a fabric's physical values came from. The complete values always stay in
 /// [`Fabric::properties`]; this only records their origin.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FabricProvenance {
     /// Taken from the fabric library preset `preset` (an id of `fabrics::PRESETS`).
@@ -105,8 +105,15 @@ pub enum FabricProvenance {
     },
     /// Fitted from workshop measurements (`fabric_kit`).
     Measured {
-        /// SHA-256 of the measurements' canonical JSON; the measurements are not stored.
+        /// SHA-256 of the measurements' canonical JSON.
         measurement_sha256: String,
+        /// The measurements themselves, so a file received without the sender's fabric library
+        /// still says what was measured and a later fit can be run again. Kept as recorded: the
+        /// stored properties stay authoritative and nothing refits on load. Absent in files
+        /// written before this field existed. `Measurements` denies unknown fields, so it is
+        /// part of the file format now: a new field needs a reader that accepts it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        measurements: Option<Box<crate::fabric_kit::Measurements>>,
         /// SHA-256 of the fitted properties' canonical JSON, to tell later edits apart.
         values_sha256: String,
         /// The values differ from the fitted ones. Derived on save, never typed in.
@@ -136,12 +143,28 @@ impl FabricProvenance {
         }
     }
     /// From a fit of `measurements` that produced `properties`.
-    pub fn measured<M: Serialize>(measurements: &M, properties: &FabricProperties) -> Self {
+    pub fn measured(
+        measurements: &crate::fabric_kit::Measurements,
+        properties: &FabricProperties,
+    ) -> Self {
         Self::Measured {
             measurement_sha256: canonical_sha256(measurements),
+            measurements: Some(Box::new(measurements.clone())),
             values_sha256: canonical_sha256(properties),
             edited: false,
         }
+    }
+    /// Whether stored measurements no longer hash to `measurement_sha256` (edited by hand or
+    /// damaged). Provenance without measurements always agrees.
+    pub fn measurements_disagree(&self) -> bool {
+        matches!(
+            self,
+            Self::Measured {
+                measurement_sha256,
+                measurements: Some(m),
+                ..
+            } if canonical_sha256(m) != *measurement_sha256
+        )
     }
     /// Sets `edited` from `properties`: whether they still are the source's values. A preset
     /// the library no longer has counts as edited.

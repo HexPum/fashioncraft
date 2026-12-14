@@ -286,15 +286,23 @@ fabric may add:
 
 ```json
 "provenance": {"kind": "preset", "preset": "cotton", "edited": false}
-"provenance": {"kind": "measured", "measurement_sha256": "…", "values_sha256": "…", "edited": true}
+"provenance": {"kind": "measured", "measurement_sha256": "…", "measurements": {"gsm": 150.0, …}, "values_sha256": "…", "edited": true}
 "provenance": {"kind": "custom"}
 ```
 
 - `preset` is set when a fabric is assigned from the library: the fabric panel's preset menu,
   `set_fabric` (headless and desktop) and `garment_spec`.
 - `measured` is set by `measure_fabric` (headless and desktop) and by the fabric kit (Apply,
-  and a measured fabric file from the library). `measurement_sha256` is the SHA-256 of the
-  canonical JSON of the measurements; the measurements themselves are not stored.
+  and a measured fabric file from the library). It stores the measurements themselves
+  (`fabric_kit::Measurements`: about thirty numbers from the workshop's tools, no personal data)
+  and `measurement_sha256`, the SHA-256 of their canonical JSON. A file received without the
+  sender's fabric library still says what was measured, and a later version can refit from it.
+- On open, the stored `properties` stay authoritative: nothing is refitted. If the stored
+  measurements do not hash to `measurement_sha256`, the file still opens with its values, and
+  opening warns once per such fabric (status line and log). `measurements` is optional, so
+  provenance written without it (earlier builds of this change) still loads.
+- `Measurements` denies unknown fields and is now part of the file format. Adding a field to it
+  later needs the reader to accept unknown fields there, or a format version bump.
 - `custom` is set when values are typed in for a fabric that has no provenance. Typing values
   into a fabric that has one keeps it; `edited` then tells the difference. Renaming alone, or
   values that happen to equal a preset, set nothing.
@@ -459,7 +467,12 @@ Approved by the owner on 14 December 2026:
 3. Converting an old file is announced in the status line when it opens and on the first save
    over it, plus the release note. There is no confirmation dialog.
 4. The `zip` and `sha2` crates.
-5. A `measured` fabric stores hashes, not the measurement inputs.
+5. A `measured` fabric stores its measurements as well as `measurement_sha256` and
+   `values_sha256`. The owner first approved hashes only, then handed the decision to the
+   orchestrator, who chose to store the inputs: provenance denies unknown fields, so adding them
+   after a release would break older readers; the measurements carry no personal data; a bare
+   hash means nothing without the sender's fabric library; and keeping the inputs allows a refit
+   when `fabric_kit::fit` improves.
 
 ## Release notes draft
 

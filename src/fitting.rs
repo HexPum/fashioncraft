@@ -20,6 +20,15 @@ use std::{
 pub const LEGACY_DOCUMENT_WARNING: &str = "Saved by an earlier version: saving converts it to \
      FashionCraft identifiers, which FashionCraft 0.2.8 and earlier, and ClothCraft, cannot open.";
 
+/// What opening says about a fabric whose stored measurements no longer match their hash. The
+/// file still opens and its fabric keeps its properties.
+pub fn measurements_warning(fabric: &str) -> String {
+    format!(
+        "Fabric {fabric:?}: its recorded measurements do not match their checksum; its values \
+         are kept as saved."
+    )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FittingProject {
@@ -698,12 +707,32 @@ impl FittingProject {
             .is_some_and(|tag| crate::garment::template::LEGACY_TEMPLATE_FORMATS.contains(&tag));
         let project: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         let directory = path.parent().unwrap_or(Path::new("."));
-        let warnings = if legacy {
+        let mut warnings = if legacy {
             vec![LEGACY_DOCUMENT_WARNING.to_owned()]
         } else {
             Vec::new()
         };
+        warnings.extend(project.provenance_warnings());
         Ok((project.resolved_in(directory)?, warnings))
+    }
+
+    /// One warning per fabric whose recorded measurements disagree with their hash, also logged.
+    /// Nothing is refitted or changed: the stored properties stay authoritative.
+    pub(crate) fn provenance_warnings(&self) -> Vec<String> {
+        self.template
+            .fabrics
+            .iter()
+            .filter(|f| {
+                f.provenance
+                    .as_ref()
+                    .is_some_and(|p| p.measurements_disagree())
+            })
+            .map(|f| {
+                let warning = measurements_warning(&f.name);
+                tracing::warn!("{warning}");
+                warning
+            })
+            .collect()
     }
 
     /// Validates a freshly read project and resolves its relative paths against `directory`.

@@ -8,21 +8,21 @@ Implements [fcraft.md](fcraft.md), approved by the owner on 14 December 2026. No
 - **Older-builds consequence.** A project saved by this build no longer opens in FashionCraft 0.2.8 or earlier, or in ClothCraft: their template deserializer only knows their own tags. Opening an old file says so in the status line, and the first in-place save repeats it. Pose files and clipboard text are affected the same way. External session-protocol clients that check the reply's `protocol` must accept `fashioncraft.authoring`.
 - **Saved drapes survive the rename.** `mesh_signature` hashes the template including its tag, so `fitting::signature_matches` also tries each legacy tag for loose JSON. `.fcraft` accepts only the current tag. Files with the original upstream tag previously failed this check ("Stale fitting cache"); they now keep their drape.
 - **`.fcraft`** (`src/fcraft.rs`): a deterministic ZIP with `mimetype`, `manifest.json`, `project.json`, `cache/` (state as raw little-endian f64/u32), `assets/` and a CPU-drawn 2D `preview.png`. Every entry is checked by size and SHA-256; unsafe names, links, duplicates, encryption, oversize declarations, newer `min_reader_version` and legacy identifiers are refused. A bad or mismatched cache is dropped with a warning. Desktop: Save As "FashionCraft archive", Open and the Library accept it, Ctrl+S keeps the format. Agent: `save_project` with a name ending `.fcraft`. JSON stays the default.
-- **Fabric provenance**: `preset`, `measured` (SHA-256 of the measurements and of the fitted values, not the measurements themselves) or `custom`, with `edited` derived on save. Excluded from the drape signature. Commands from agents and the session protocol cannot set it (`#[serde(skip)]`).
+- **Fabric provenance**: `preset`, `measured` (the measurements, their SHA-256 and the SHA-256 of the fitted values; stored values stay authoritative, a measurement/hash mismatch only warns on open) or `custom`, with `edited` derived on save. Excluded from the drape signature. Commands from agents and the session protocol cannot set it (`#[serde(skip)]`).
 - **New crates**: `zip` 8.6 (MIT, deflate only) and `sha2` 0.10.9 (MIT OR Apache-2.0); see `THIRD_PARTY_NOTICES.md`. One shared line changed because of them: `garment/svg_import.rs` `e.as_ref().iter()` → `e.iter()` (same bytes; the call became ambiguous).
 - **Fixtures**: `tests/fixtures/legacy-projects/` holds projects written by `v0.2.8` and by upstream ClothCraft `6e5bab1`, generated with each build's own `cloth-fit` (README there). Historical fixtures were not rewritten.
 - **Limitations**:
   - `.fcraft` always bundles the avatar file; there is no bundled-only writer option yet (the reader accepts `avatar.bundled`).
   - No operating-system file association for `.fcraft` (macOS UTI, Windows registry) yet.
   - `CLOTHCRAFT_*` environment variables are unchanged.
-  - A `measured` fabric keeps only hashes, so the measurements cannot be recovered from the project.
+  - `fabric_kit::Measurements` denies unknown fields and is now part of the saved format: adding a field to it needs a reader that accepts unknown fields or a version bump.
   - The preview shows outer outlines on the 2D board only, no drape.
   - Each `.fcraft` open extracts its assets to a new private temporary folder (`fashioncraft-open-<random>`); these are not cleaned up on exit.
   - The Library's empty Garments shelf still says "(.json)": changing that string needs its Spanish and Chinese translations.
   - Assets are stored byte for byte, so metadata inside imported files (photo EXIF, exporter headers) travels with the archive.
 - **Verification (14 December 2026, macOS arm64, CPU only, shared target with this worktree's own crate hash, `-j 2`, two test threads):**
   - `cargo fmt --all -- --check` and `cargo build --locked -j 2` pass.
-  - CPU suite `cargo test --locked --no-default-features --no-fail-fast -j 2 -- --test-threads=2`: `216` test suites, `1329` passed, `0` failed, `4` ignored. This is the no-GPU feature set, so the count differs from the default-feature totals above.
+  - CPU suite `cargo test --locked --no-default-features --no-fail-fast -j 2 -- --test-threads=2`: `216` test suites, `1331` passed, `0` failed, `4` ignored (final run, with the measurements stored in `measured` provenance). This is the no-GPU feature set, so the count differs from the default-feature totals above.
   - `cargo clippy --locked --all-targets -j 2 -- -D warnings` passes with and without `--no-default-features`.
   - `cloth-template validate` passes for `two-panel`, `local-ease`, `tshirt`, `dress`, `curved-panels` and `partial-chain`.
   - Found and fixed by this run: a `///` comment on a `Command` variant field broke `agent_edit`'s source-reading schema parser (it is now a plain comment), and the measurements carried for fabric provenance made `BasePending` too large for clippy (now boxed).

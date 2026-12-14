@@ -928,3 +928,147 @@ fn the_writer_applies_the_readers_limits() {
     )];
     assert!(fcraft::within_reader_limits(b"{}", &big_project).is_err());
 }
+
+/// Measurements that differ from the defaults, so a lost field would show.
+fn workshop_measurements() -> fashioncraft::fabric_kit::Measurements {
+    use fashioncraft::fabric_kit::{Measurements, Reading};
+    Measurements {
+        gsm: 182.5,
+        thickness_mm: 0.42,
+        warp: vec![
+            Reading {
+                load_g: 100.,
+                length_mm: 100.8,
+            },
+            Reading {
+                load_g: 300.,
+                length_mm: 102.1,
+            },
+        ],
+        overhang_warp_mm: Some(41.),
+        slide_angle_degrees: Some(23.5),
+        ..Measurements::default()
+    }
+}
+
+#[test]
+fn a_measured_fabric_keeps_its_measurements_in_json_and_in_an_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = project_with_state(dir.path());
+    let measurements = workshop_measurements();
+    let fitted = p.template.fabrics[0].properties.clone();
+    let provenance = FabricProvenance::measured(&measurements, &fitted);
+    p.template.fabrics[0].provenance = Some(provenance.clone());
+
+    // Loose JSON: the measurements are written out, and read back unchanged and without warning.
+    let file = dir.path().join("measured.json");
+    p.save(&file).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let saved = &json["template"]["fabrics"][0]["provenance"];
+    assert_eq!(saved["kind"], "measured");
+    assert_eq!(
+        saved["measurements"],
+        serde_json::to_value(&measurements).unwrap()
+    );
+    assert_eq!(saved["measurements"]["gsm"], 182.5);
+    assert_eq!(saved["measurements"]["warp"][1]["length_mm"], 102.1);
+    assert_eq!(
+        saved["measurement_sha256"],
+        fashioncraft::garment::template::canonical_sha256(&measurements)
+    );
+    let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        loaded.template.fabrics[0].provenance,
+        Some(provenance.clone())
+    );
+    assert!(loaded.state.is_some());
+
+    // `.fcraft`: the same inside project.json.
+    let archive = dir.path().join("measured.fcraft");
+    p.save(&archive).unwrap();
+    let e = entries(&fs::read(&archive).unwrap());
+    let project_json = &e.iter().find(|(n, _)| n == "project.json").unwrap().1;
+    let value: serde_json::Value = serde_json::from_slice(project_json).unwrap();
+    assert_eq!(
+        value["template"]["fabrics"][0]["provenance"]["measurements"],
+        serde_json::to_value(&measurements).unwrap()
+    );
+    let (opened, warnings) = FittingProject::load_with_warnings(&archive).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(opened.template.fabrics[0].provenance, Some(provenance));
+    assert!(opened.state.is_some());
+}
+
+#[test]
+fn hash_only_provenance_still_loads_and_a_mismatch_only_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = project_with_state(dir.path());
+    let measurements = workshop_measurements();
+    let fitted = p.template.fabrics[0].properties.clone();
+    p.template.fabrics[0].provenance = Some(FabricProvenance::measured(&measurements, &fitted));
+    let name = p.template.fabrics[0].name.clone();
+    let file = dir.path().join("measured.json");
+    p.save(&file).unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let rewrite = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut value = original.clone();
+        edit(&mut value["template"]["fabrics"][0]["provenance"]);
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+
+    // What earlier builds of this change wrote: hashes only. It opens, and saving invents nothing.
+    rewrite(&|v| {
+        v.as_object_mut().unwrap().remove("measurements");
+    });
+    let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let Some(FabricProvenance::Measured {
+        measurements: None,
+        measurement_sha256,
+        ..
+    }) = &loaded.template.fabrics[0].provenance
+    else {
+        panic!("{:?}", loaded.template.fabrics[0].provenance)
+    };
+    assert_eq!(
+        *measurement_sha256,
+        fashioncraft::garment::template::canonical_sha256(&measurements)
+    );
+    assert!(loaded.state.is_some());
+    loaded.save(&file).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(
+        json["template"]["fabrics"][0]["provenance"]
+            .get("measurements")
+            .is_none()
+    );
+
+    // Measurements that no longer match their hash: the file opens, the fabric keeps its
+    // values and its drape, and opening warns once.
+    rewrite(&|v| v["measurements"]["gsm"] = serde_json::json!(999.0));
+    let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+    assert_eq!(warnings, [fitting::measurements_warning(&name)]);
+    assert_eq!(loaded.template.fabrics[0].properties, fitted);
+    assert!(
+        loaded.template.fabrics[0]
+            .provenance
+            .as_ref()
+            .unwrap()
+            .measurements_disagree()
+    );
+    assert!(loaded.state.is_some());
+
+    // The same inside an archive.
+    let archive = dir.path().join("measured.fcraft");
+    p.save(&archive).unwrap();
+    let mut e = entries(&fs::read(&archive).unwrap());
+    edit_json(&mut e, "project.json", |v| {
+        v["template"]["fabrics"][0]["provenance"]["measurements"]["gsm"] = serde_json::json!(999.0)
+    });
+    rehash(&mut e);
+    let opened = open_bytes(dir.path(), &build(&e)).unwrap();
+    assert_eq!(opened.warnings, [fitting::measurements_warning(&name)]);
+    assert_eq!(opened.project.template.fabrics[0].properties, fitted);
+    assert!(opened.project.state.is_some());
+}

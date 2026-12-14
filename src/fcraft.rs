@@ -664,6 +664,7 @@ pub fn open(path: &Path) -> Result<Opened, String> {
             "{shown}: {text} is referenced by the project but not in the archive"
         ));
     }
+    warnings.extend(project.provenance_warnings());
     let mut project = project.resolved_in(&folder)?;
 
     match load_cache(&mut zip, &manifest, &project.template) {
