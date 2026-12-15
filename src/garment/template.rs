@@ -1092,6 +1092,13 @@ pub struct CompiledGarment {
     pub materials: Vec<Material>,
     pub vertex_material: Vec<usize>,
     pub seams: Vec<CompiledSeam>,
+    /// Arrangement junction vertices (interior crossings and T-junctions involving internal
+    /// lines) in global garment vertex indices; empty until planar arrangement populates it.
+    pub junction_vertices: BTreeSet<usize>,
+    /// Additional local seam vertex-pair exclusions beyond direct `CompiledSeam::contact_exclusions()`
+    /// (0D arrangement junctions and 1D multi-layer transitive stretches), sorted and deduplicated
+    /// as canonical `[u, v]` (`u < v`) pairs never sharing a mesh triangle.
+    pub extra_seam_exclusions: Vec<[usize; 2]>,
     pub panels: Vec<PanelRange>,
     pub warnings: Vec<String>,
 }
@@ -1626,6 +1633,8 @@ impl GarmentTemplate {
             materials: vec![],
             vertex_material: vec![],
             seams: vec![],
+            junction_vertices: BTreeSet::new(),
+            extra_seam_exclusions: vec![],
             panels: vec![],
             warnings: vec![],
         };
@@ -1816,9 +1825,32 @@ impl GarmentTemplate {
                 ),
             }
         }
+        let is_internal_line = |r: &BoundaryRef| -> bool {
+            let Some(edge) = r.edge.as_deref() else {
+                return false;
+            };
+            let Some(&i) = panel_indices.get(r.panel.as_str()) else {
+                return false;
+            };
+            self.panels[i]
+                .polygon
+                .as_ref()
+                .is_some_and(|poly| poly.lines.iter().any(|l| l.id == edge))
+        };
+        struct OwnedActiveSeam<'a> {
+            seam_idx: usize,
+            a: BoundaryCurve,
+            b: BoundaryCurve,
+            a_is_internal_line: Vec<bool>,
+            b_is_internal_line: Vec<bool>,
+            knots: Vec<[f64; 2]>,
+            until: f64,
+            torn: &'a [[f64; 2]],
+        }
+        let mut active_seams: Vec<OwnedActiveSeam<'_>> = Vec::with_capacity(self.seams.len());
         let mut owned: std::collections::HashMap<OwnedKey<'_>, Vec<[f64; 2]>> =
             std::collections::HashMap::with_capacity(self.seams.len() * 2);
-        for spec in &self.seams {
+        for (seam_idx, spec) in self.seams.iter().enumerate() {
             if spec.a_tail.len() >= 128 || spec.b_tail.len() >= 128 {
                 return Err("Sewing side needs 1..128 segments".into());
             }
@@ -1851,23 +1883,20 @@ impl GarmentTemplate {
             if closed <= 1e-9 {
                 continue;
             }
-            let seam = CompiledSeam::compile_until(
-                spec,
-                BoundaryCurve::concatenate(
-                    spec.side(false)
-                        .map(|r| curve(r, false))
-                        .collect::<Result<_, _>>()?,
-                    false,
-                )?,
-                BoundaryCurve::concatenate(
-                    spec.side(true)
-                        .map(|r| curve(r, false))
-                        .collect::<Result<_, _>>()?,
-                    spec.reverse_b,
-                )?,
-                closed,
-                self.seam_tears.get(&spec.id).map_or(&[][..], |t| t),
+            let a_curve = BoundaryCurve::concatenate(
+                spec.side(false)
+                    .map(|r| curve(r, false))
+                    .collect::<Result<_, _>>()?,
+                false,
             )?;
+            let b_curve = BoundaryCurve::concatenate(
+                spec.side(true)
+                    .map(|r| curve(r, false))
+                    .collect::<Result<_, _>>()?,
+                spec.reverse_b,
+            )?;
+            let torn = self.seam_tears.get(&spec.id).map_or(&[][..], |t| t);
+            let seam = CompiledSeam::compile_until_ref(spec, &a_curve, &b_curve, closed, torn)?;
             if (seam.lengths[0] - seam.lengths[1]).abs()
                 > 1e-8 * seam.lengths[0].max(seam.lengths[1])
                 || seam.notches.iter().any(|k| (k[0] - k[1]).abs() > 1e-8)
@@ -1877,6 +1906,25 @@ impl GarmentTemplate {
                     seam.id, seam.lengths[0], seam.lengths[1]
                 ));
             }
+            let a_is_internal_line: Vec<bool> = spec.side(false).map(is_internal_line).collect();
+            let mut b_is_internal_line: Vec<bool> = spec.side(true).map(is_internal_line).collect();
+            if spec.reverse_b {
+                b_is_internal_line.reverse();
+            }
+            let mut knots = Vec::with_capacity(spec.notches.len() + 2);
+            knots.push([0.0, 0.0]);
+            knots.extend_from_slice(&spec.notches);
+            knots.push([1.0, 1.0]);
+            active_seams.push(OwnedActiveSeam {
+                seam_idx,
+                a: a_curve,
+                b: b_curve,
+                a_is_internal_line,
+                b_is_internal_line,
+                knots,
+                until: closed,
+                torn,
+            });
             out.seams.push(seam);
         }
         // Seam folds: a hinge across the seam for each edge of its first side, from that edge's
@@ -1974,6 +2022,25 @@ impl GarmentTemplate {
                 torn: vec![],
             });
         }
+        let active_seam_curves: Vec<super::seam::exclusions::ActiveSeamCurve<'_>> = active_seams
+            .iter()
+            .map(|c| super::seam::exclusions::ActiveSeamCurve {
+                seam_idx: c.seam_idx,
+                a: &c.a,
+                b: &c.b,
+                a_is_internal_line: &c.a_is_internal_line,
+                b_is_internal_line: &c.b_is_internal_line,
+                knots: &c.knots,
+                until: c.until,
+                torn: c.torn,
+            })
+            .collect();
+        out.extra_seam_exclusions = super::seam::exclusions::compute_extra_exclusions(
+            &active_seam_curves,
+            &out.mesh,
+            &out.junction_vertices,
+            &out.seams,
+        );
         out.arrangement_positions = out.initial_state.x.clone();
         out.legacy_pins = out.mesh.pins.clone();
         out.authored_holds = vec![false; out.mesh.uv.len()];
@@ -2285,6 +2352,24 @@ impl CompiledGarment {
             }
         }
         Ok(out)
+    }
+
+    /// All local seam vertex-pair exclusions: direct sewn and torn stitches from
+    /// every `CompiledSeam::contact_exclusions()` chained with `extra_seam_exclusions`
+    /// (0D arrangement junctions and 1D multi-layer transitive stretches),
+    /// deduplicated in deterministic ascending `[u.min(v), u.max(v)]` order.
+    pub fn contact_exclusions(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
+        let mut pairs: Vec<[usize; 2]> = self
+            .seams
+            .iter()
+            .flat_map(|s| s.contact_exclusions())
+            .chain(self.extra_seam_exclusions.iter().copied())
+            .filter(|&[a, b]| a != b)
+            .map(|[a, b]| [a.min(b), a.max(b)])
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs.into_iter()
     }
 
     pub fn max_seam_gap(&self, x: &[DVec3]) -> f64 {

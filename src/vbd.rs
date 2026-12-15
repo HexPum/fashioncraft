@@ -509,25 +509,16 @@ impl VbdSolver {
             x.extend_from_slice(&a.vertices);
             faces.extend(a.triangles.iter().map(|t| t.map(|i| i + n)));
         }
-        let mut excluded = BTreeSet::new();
         let mut stitches = Vec::new();
         for seam in &garment.seams {
             for sample in &seam.samples {
-                for (a, wa) in &sample.point.terms {
-                    for (b, wb) in &sample.point.terms {
-                        if wa * wb < 0.0 {
-                            excluded.insert([(*a).min(*b), (*a).max(*b)]);
-                        }
-                    }
-                }
                 stitches.push(Stitch {
                     terms: sample.point.terms.clone(),
                     stiffness: seam.stiffness * sample.weight_m,
                 });
             }
         }
-        // Torn stretches keep their sides out of each other's contacts, as when sewn.
-        excluded.extend(garment.seams.iter().flat_map(|s| s.contact_exclusions()));
+        let excluded: BTreeSet<[usize; 2]> = garment.contact_exclusions().collect();
         let mut world = OgcWorld::new(&x, faces, n, excluded)?;
         world.set_inert(garment.inert.clone())?;
         world.validate_start(&x)?;

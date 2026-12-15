@@ -65,7 +65,7 @@ restart/release protocols. See [its evidence and limitations](settling-zoo.md).
 | `model.rs` | Rectangular rest geometry and FEM mesh | `Pattern` → `Mesh`, mass, hinges |
 | `garment/template.rs` | Editing model, validation and compilation | `GarmentTemplate` → `CompiledGarment` |
 | `garment/polygon.rs`, `garment/meshing.rs` | Validated contours, constrained Delaunay and meshing metric | Points/boundaries → UVs and triangles, quality checks |
-| `garment/seam.rs` | Boundary correspondence and sewing energy | Rest lengths → quadrature, elements |
+| `garment/seam.rs`, `garment/seam/exclusions.rs` | Boundary correspondence, sewing energy, and compiler-owned local OGC contact exclusions | Rest lengths & active curves → quadrature, elements, and `CompiledGarment::contact_exclusions()` |
 | `garment/embedding.rs` | Geometric attachments in pattern coordinates | `MaterialPath` → transient barycentric coordinates |
 | `garment/export.rs` | CPU artifacts independent of UI state | Per-panel OBJ, SVG, fiber directions |
 | `math.rs`, `energy.rs` | Second-order AD, membrane and bending | Current + rest geometry → energy/derivatives |

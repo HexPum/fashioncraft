@@ -1287,27 +1287,13 @@ impl ExcludedPairs {
     fn from_garment(garment: &CompiledGarment) -> Self {
         let n = garment.mesh.uv.len();
         let mut by_min = vec![Vec::new(); n];
-        let mut push_pair = |a: usize, b: usize| {
+        for [a, b] in garment.contact_exclusions() {
             if a == b || a >= n || b >= n {
-                return;
+                continue;
             }
             let (lo, hi) = (a.min(b), a.max(b));
             if let Ok(hi_u32) = u32::try_from(hi) {
                 by_min[lo].push(hi_u32);
-            }
-        };
-        for seam in &garment.seams {
-            for sample in &seam.samples {
-                for &(a, wa) in &sample.point.terms {
-                    for &(b, wb) in &sample.point.terms {
-                        if wa * wb < 0.0 {
-                            push_pair(a, b);
-                        }
-                    }
-                }
-            }
-            for [a, b] in seam.contact_exclusions() {
-                push_pair(a, b);
             }
         }
         for row in &mut by_min {
