@@ -479,7 +479,6 @@ impl PlanarArrangement {
         let mut source_paths: Vec<SourceSegmentChain> = Vec::new();
         let mut hole_edge_names: Vec<Vec<String>> = Vec::with_capacity(holes.len());
         let mut line_ids: Vec<String> = Vec::with_capacity(lines.len());
-        let mut line_closed: Vec<bool> = Vec::with_capacity(lines.len());
 
         // 1. Ingest Outer contour (priority 3, source_order 0).
         let outer_n = outer.len();
@@ -574,7 +573,6 @@ impl PlanarArrangement {
             domain::simple(&raw_pts, line.closed)?;
 
             line_ids.push(line.id.clone());
-            line_closed.push(line.closed);
 
             let source_order = 1 + holes.len() + l_idx;
             let v_start = vertices.len();
@@ -1726,13 +1724,21 @@ fn run_step2_t_junction_snap(
     }
 
     // Apply canonical snaps and deduplicate co-located splits on the same target edge.
+    // Maintain `cluster_sources` so merging a vertex of polyline `L` into an existing split
+    // vertex `target_v` prevents another vertex of `L` from also merging into `target_v` (which
+    // would close an open polyline into a pinch loop), and re-check simplicity against the
+    // updated vertex coordinates as each snap commits.
+    let mut cluster_sources = vert_sources;
     let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut applied_any = false;
     for (v, q, e_idx, t) in snaps {
         let mut merged_into = None;
         if let Some(existing) = edge_splits.get(&e_idx) {
             for &(_, prev_v) in existing {
-                if vertices[prev_v].pos.distance(q) <= EPS_MERGE_M
-                    && vert_sources[v].is_disjoint(&vert_sources[prev_v])
+                let target_pos = vertices[prev_v].pos;
+                if target_pos.distance(q) <= EPS_MERGE_M
+                    && cluster_sources[v].is_disjoint(&cluster_sources[prev_v])
+                    && move_preserves_polyline_simplicity(source_paths, vertices, v, target_pos)
                 {
                     merged_into = Some(prev_v);
                     break;
@@ -1742,12 +1748,20 @@ fn run_step2_t_junction_snap(
         if let Some(target_v) = merged_into {
             vertices[v].pos = vertices[target_v].pos;
             vertices[v].snapped = true;
+            let v_sources: Vec<SourceId> = cluster_sources[v].iter().copied().collect();
+            cluster_sources[target_v].extend(v_sources);
             remap.insert(v, target_v);
-        } else {
+            applied_any = true;
+        } else if move_preserves_polyline_simplicity(source_paths, vertices, v, q) {
             vertices[v].pos = q;
             vertices[v].snapped = true;
             edge_splits.entry(e_idx).or_default().push((t, v));
+            applied_any = true;
         }
+    }
+
+    if !applied_any {
+        return Ok(false);
     }
 
     apply_edge_splits(source_paths, &working_edges, &edge_splits);
@@ -1784,14 +1798,8 @@ fn run_step3_intersections_and_collinear(
     let mut split_vertices_in_pass: BTreeSet<usize> = BTreeSet::new();
     let mut any_change = false;
 
-    // Collect proper/endpoint intersection events to process in canonical order.
-    struct CrossingEvent {
-        seg_i: usize,
-        seg_j: usize,
-        max_prio: u8,
-        pos: DVec2,
-    }
-    let mut crossings: Vec<CrossingEvent> = Vec::new();
+    // Collect non-collinear candidate pairs for Phase 3C (after exact vertex-on-segment touches).
+    let mut non_collinear_pairs: Vec<(usize, usize)> = Vec::new();
     let snapshot_pos: Vec<DVec2> = vertices.iter().map(|v| v.pos).collect();
     let vert_sources = build_vertex_sources(vertices.len(), source_paths);
     let mut cluster_sources = vert_sources.clone();
@@ -1870,12 +1878,30 @@ fn run_step3_intersections_and_collinear(
                     let dist1 = q0.lerp(q1, alpha1).distance(p0 + dir_hi * s1);
                     let max_perp = dist0.max(dist1);
 
-                    // Exact collinear overlap among immovable segments (e.g. Hole-Hole or Hole-Outer)
-                    // splits at overlapping endpoints so §4.2 catches shared hole edges cleanly,
-                    // without ever moving Outer/Hole vertices.
+                    // Exact collinear overlap among immovable contour segments (<= EXACT_COINCIDENCE_M):
+                    // any Hole overlapping Outer or another Hole is rejected immediately without
+                    // ever bending contour geometry.
                     let both_immovable_exact = e_hi.priority >= FeatureKind::Hole.priority()
                         && e_lo.priority >= FeatureKind::Hole.priority()
-                        && max_perp <= 1e-9;
+                        && max_perp <= EXACT_COINCIDENCE_M;
+
+                    if both_immovable_exact {
+                        let involves_hole = e_hi
+                            .provenance
+                            .iter()
+                            .chain(&e_lo.provenance)
+                            .any(|p| matches!(p.source, SourceId::Hole(_)));
+                        let distinct_contours = e_hi.provenance.iter().any(|pi| {
+                            !matches!(pi.source, SourceId::Line(_))
+                                && e_lo.provenance.iter().any(|pj| {
+                                    !matches!(pj.source, SourceId::Line(_))
+                                        && pi.source != pj.source
+                                })
+                        });
+                        if involves_hole && distinct_contours {
+                            return Err("Holes must not touch or cross another outline".into());
+                        }
+                    }
 
                     let lo_is_line = e_lo.priority == FeatureKind::Line.priority();
 
@@ -1997,7 +2023,7 @@ fn run_step3_intersections_and_collinear(
                                         any_change = true;
                                     }
                                 }
-                            } else if perp <= 1e-9 {
+                            } else if perp <= EXACT_COINCIDENCE_M {
                                 // Immovable or already-snapped collinear vertex:
                                 // deduplicate exact (<= 1e-12 m) endpoint coincidences for Line
                                 // vertices, or record an interior topological split on `e_hi`.
@@ -2047,14 +2073,19 @@ fn run_step3_intersections_and_collinear(
                         }
 
                         // Record splits on `e_lo` at any endpoint of `e_hi` that lies inside `e_lo`.
-                        // For Line-to-Line pairs, require exact collinearity (<= 1e-9 m) so disjoint
-                        // curved lines never splice into each other; only Outer/Hole onto Line allows
-                        // up to EPS_SNAP_M.
+                        // For Line-to-Line pairs:
+                        // - If `h_end` is an un-snapped movable authored `Line` anchor within
+                        //   EPS_SNAP_M of `e_lo` (e.g. after a Step-2 snap created a near-collinear
+                        //   overlap), project `h_end` onto `e_lo` and split `e_lo` without bending
+                        //   `e_lo`.
+                        // - If `h_end` is immovable (e.g. interior curve sample), require exact
+                        //   collinearity (`<= EXACT_COINCIDENCE_M`) so disjoint curved lines never
+                        //   splice into each other; only Outer/Hole onto Line allows up to EPS_SNAP_M.
                         if !moved_in_pass.contains(&e_lo.u) && !moved_in_pass.contains(&e_lo.v) {
                             let h_tol = if hi_is_contour && lo_is_line {
                                 EPS_SNAP_M
                             } else {
-                                1e-9
+                                EXACT_COINCIDENCE_M
                             };
                             let len_lo = q0.distance(q1);
                             let dir_lo = (q1 - q0) / len_lo;
@@ -2062,24 +2093,60 @@ fn run_step3_intersections_and_collinear(
                                 if h_end == e_lo.u || h_end == e_lo.v {
                                     continue;
                                 }
+                                if moved_in_pass.contains(&h_end)
+                                    || vertex_remap.contains_key(&h_end)
+                                {
+                                    continue;
+                                }
                                 if e_lo.provenance.iter().any(|p| {
                                     matches!(p.source, SourceId::Line(_))
-                                        && vert_sources[h_end].contains(&p.source)
+                                        && cluster_sources[h_end].contains(&p.source)
                                 }) {
                                     continue;
                                 }
                                 let u_h = (snapshot_pos[h_end] - q0).dot(dir_lo);
                                 let perp_h = (snapshot_pos[h_end] - q0).perp_dot(dir_lo).abs();
                                 let t_lo = u_h / len_lo;
-                                if perp_h <= h_tol
-                                    && t_lo > 0.0
+                                if t_lo > 0.0
                                     && t_lo < 1.0
                                     && snapshot_pos[h_end].distance(q0) > EXACT_COINCIDENCE_M
                                     && snapshot_pos[h_end].distance(q1) > EXACT_COINCIDENCE_M
                                 {
-                                    edge_splits.entry(lo_idx).or_default().push((t_lo, h_end));
-                                    split_vertices_in_pass.insert(h_end);
-                                    any_change = true;
+                                    let h_frozen = remap_targets.contains(&h_end)
+                                        || split_vertices_in_pass.contains(&h_end);
+                                    if perp_h <= h_tol {
+                                        edge_splits.entry(lo_idx).or_default().push((t_lo, h_end));
+                                        split_vertices_in_pass.insert(h_end);
+                                        any_change = true;
+                                    } else if !hi_is_contour
+                                        && lo_is_line
+                                        && perp_h <= EPS_SNAP_M
+                                        && !h_frozen
+                                        && vertices[h_end].is_movable_anchor()
+                                    {
+                                        let proj_h = q0 + dir_lo * u_h;
+                                        if proj_h.distance(q0) > EXACT_COINCIDENCE_M
+                                            && proj_h.distance(q1) > EXACT_COINCIDENCE_M
+                                            && move_preserves_polyline_simplicity(
+                                                source_paths,
+                                                vertices,
+                                                h_end,
+                                                proj_h,
+                                            )
+                                        {
+                                            vertices[h_end].pos = proj_h;
+                                            vertices[h_end].snapped = true;
+                                            moved_in_pass.insert(h_end);
+                                            split_vertices_in_pass.insert(h_end);
+                                            remap_targets.insert(e_lo.u);
+                                            remap_targets.insert(e_lo.v);
+                                            edge_splits
+                                                .entry(lo_idx)
+                                                .or_default()
+                                                .push((t_lo, h_end));
+                                            any_change = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2092,7 +2159,7 @@ fn run_step3_intersections_and_collinear(
             continue;
         }
 
-        // Case B: Proper / endpoint intersection (`|r x s| > 1e-12 * |r| * |s|`).
+        // Defer non-collinear crossing pairs to Phase 3C after exact vertex-on-segment touches.
         // Segments already sharing a vertex handle cannot cross properly at a second point.
         if e_i.u == e_j.u || e_i.u == e_j.v || e_i.v == e_j.u || e_i.v == e_j.v {
             continue;
@@ -2100,7 +2167,282 @@ fn run_step3_intersections_and_collinear(
         if sin_theta <= PARALLEL_SIN_TOL {
             continue;
         }
+        non_collinear_pairs.push((seg_i, seg_j));
+    }
 
+    // Phase 3B: Explicit physical `<= EXACT_COINCIDENCE_M` vertex-on-segment touches.
+    // Closes the blind spot where Step 2 skips `dist <= EXACT_COINCIDENCE_M` while Case B's
+    // dimensionless parameter tolerance `|u| <= 1e-12` misses physical distances in
+    // `(1e-12 * |s| * sin θ, 1e-12 m]`, and handles immovable vertices (Outer reflex corner,
+    // Hole corner, interior curve sample) touching a Line segment interior within `1e-12 m`.
+    let adj = build_adjacency(vertices.len(), &working_edges);
+    let mut active_verts: Vec<usize> = active_vertex_list(vertices, source_paths)
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    active_verts.sort_by_key(|&v| (vertices[v].rep_key(), v));
+
+    let mut exact_touch_splits: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut touch_edges = Vec::new();
+    for v in active_verts {
+        if moved_in_pass.contains(&v) || vertex_remap.contains_key(&v) {
+            continue;
+        }
+        let p = snapshot_pos[v];
+        edge_grid.query_aabb(
+            p - DVec2::splat(EXACT_COINCIDENCE_M),
+            p + DVec2::splat(EXACT_COINCIDENCE_M),
+            &mut touch_edges,
+        );
+
+        struct InteriorTouch {
+            e_idx: usize,
+            e_priority: u8,
+            e_is_contour: bool,
+            best_source_order: usize,
+            best_segment_idx: usize,
+            dist: f64,
+            perp: f64,
+            t: f64,
+            q: DVec2,
+        }
+        let mut interior_touches: Vec<InteriorTouch> = Vec::new();
+        let v_is_contour = cluster_sources[v]
+            .iter()
+            .any(|s| !matches!(s, SourceId::Line(_)));
+        let v_has_hole = cluster_sources[v]
+            .iter()
+            .any(|s| matches!(s, SourceId::Hole(_)));
+        let mut remapped_v = false;
+
+        for &e_idx in &touch_edges {
+            let e = &working_edges[e_idx];
+            if v == e.u || v == e.v {
+                continue;
+            }
+            if adj[v].contains(&e.u) || adj[v].contains(&e.v) {
+                continue;
+            }
+            if moved_in_pass.contains(&e.u)
+                || moved_in_pass.contains(&e.v)
+                || vertex_remap.contains_key(&e.u)
+                || vertex_remap.contains_key(&e.v)
+            {
+                continue;
+            }
+            if e.provenance
+                .iter()
+                .any(|prov| cluster_sources[v].contains(&prov.source))
+            {
+                continue;
+            }
+
+            let a = snapshot_pos[e.u];
+            let b = snapshot_pos[e.v];
+            let d = b - a;
+            let len2 = d.length_squared();
+            if len2 <= 1e-24 {
+                continue;
+            }
+            let len = len2.sqrt();
+            let t_raw = (p - a).dot(d) / len2;
+            let t_clamped = t_raw.clamp(0.0, 1.0);
+            let q = a + d * t_clamped;
+            let dist = p.distance(q);
+            if dist > EXACT_COINCIDENCE_M {
+                continue;
+            }
+            let perp = (p - a).perp_dot(d).abs() / len;
+
+            let e_is_contour = e.priority >= FeatureKind::Hole.priority();
+            let e_has_hole = e
+                .provenance
+                .iter()
+                .any(|pr| matches!(pr.source, SourceId::Hole(_)));
+
+            if v_is_contour && e_is_contour {
+                if v_has_hole || e_has_hole {
+                    return Err("Holes must not touch or cross another outline".into());
+                }
+                continue;
+            }
+
+            if q.distance(a) <= EXACT_COINCIDENCE_M || q.distance(b) <= EXACT_COINCIDENCE_M {
+                // Exact vertex-to-endpoint coincidence: canonically deduplicate without moving
+                // any Outer/Hole contour vertex.
+                let raw_end = if p.distance(a) <= p.distance(b) {
+                    e.u
+                } else {
+                    e.v
+                };
+                // Since `p.distance(q) <= EXACT_COINCIDENCE_M` and `q.distance(end) <= EXACT_COINCIDENCE_M`,
+                // `p.distance(end)` can be up to `sqrt(2) * EXACT_COINCIDENCE_M`.
+                let end_tol = 2.0 * EXACT_COINCIDENCE_M;
+                if p.distance(snapshot_pos[raw_end]) > end_tol {
+                    continue;
+                }
+                let rv = resolve_remap_root(v, &vertex_remap)?;
+                let re = resolve_remap_root(raw_end, &vertex_remap)?;
+                if rv == re || !cluster_sources[rv].is_disjoint(&cluster_sources[re]) {
+                    continue;
+                }
+                let rv_contour = cluster_sources[rv]
+                    .iter()
+                    .any(|s| !matches!(s, SourceId::Line(_)));
+                let re_contour = cluster_sources[re]
+                    .iter()
+                    .any(|s| !matches!(s, SourceId::Line(_)));
+                if rv_contour && re_contour {
+                    if cluster_sources[rv]
+                        .iter()
+                        .chain(&cluster_sources[re])
+                        .any(|s| matches!(s, SourceId::Hole(_)))
+                    {
+                        return Err("Holes must not touch or cross another outline".into());
+                    }
+                    continue;
+                }
+                let (winner, loser) = if rv_contour {
+                    (rv, re)
+                } else if re_contour {
+                    (re, rv)
+                } else if vertices[rv].rep_key() <= vertices[re].rep_key() {
+                    (rv, re)
+                } else {
+                    (re, rv)
+                };
+                let loser_frozen = remap_targets.contains(&loser)
+                    || split_vertices_in_pass.contains(&loser)
+                    || moved_in_pass.contains(&loser)
+                    || vertex_remap.contains_key(&loser);
+                if !loser_frozen && !moved_in_pass.contains(&winner) {
+                    let target_pos = vertices[winner].pos;
+                    if vertices[loser].pos.distance(target_pos) <= end_tol
+                        && (vertices[loser].pos.distance(target_pos) == 0.0
+                            || move_preserves_polyline_simplicity(
+                                source_paths,
+                                vertices,
+                                loser,
+                                target_pos,
+                            ))
+                    {
+                        vertices[loser].pos = target_pos;
+                        let moved_sources: Vec<SourceId> =
+                            cluster_sources[loser].iter().copied().collect();
+                        cluster_sources[winner].extend(moved_sources);
+                        vertex_remap.insert(loser, winner);
+                        remap_targets.insert(winner);
+                        moved_in_pass.insert(loser);
+                        any_change = true;
+                        if loser == v {
+                            remapped_v = true;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if t_raw > 0.0 && t_raw < 1.0 {
+                interior_touches.push(InteriorTouch {
+                    e_idx,
+                    e_priority: e.priority,
+                    e_is_contour,
+                    best_source_order: e.best_source_order,
+                    best_segment_idx: e.best_segment_idx,
+                    dist,
+                    perp,
+                    t: t_raw,
+                    q,
+                });
+            }
+        }
+
+        if remapped_v || interior_touches.is_empty() {
+            continue;
+        }
+
+        // Order touches canonically, preferring contour edges first so Outer/Hole never bends.
+        interior_touches.sort_by(|a, b| {
+            Reverse(a.e_priority)
+                .cmp(&Reverse(b.e_priority))
+                .then_with(|| a.dist.total_cmp(&b.dist))
+                .then_with(|| a.best_source_order.cmp(&b.best_source_order))
+                .then_with(|| a.best_segment_idx.cmp(&b.best_segment_idx))
+        });
+
+        let is_frozen = remap_targets.contains(&v) || split_vertices_in_pass.contains(&v);
+        let top = &interior_touches[0];
+        // When `perp == 0.0`, `v` already lies exactly on the supporting line of `e` (any tiny
+        // `dist` is pure along-edge f64 rounding of `a + d * t`), so do NOT project or mark `snapped`.
+        let can_project_v = top.perp > 0.0
+            && top.dist > 0.0
+            && !is_frozen
+            && (vertices[v].is_movable_anchor() || (top.e_is_contour && !v_is_contour))
+            && move_preserves_polyline_simplicity(source_paths, vertices, v, top.q);
+
+        if can_project_v {
+            let e_top = &working_edges[top.e_idx];
+            vertices[v].pos = top.q;
+            vertices[v].snapped = true;
+            moved_in_pass.insert(v);
+            split_vertices_in_pass.insert(v);
+            remap_targets.insert(e_top.u);
+            remap_targets.insert(e_top.v);
+            edge_splits.entry(top.e_idx).or_default().push((top.t, v));
+            exact_touch_splits.insert((top.e_idx, v));
+            any_change = true;
+        } else {
+            for touch in &interior_touches {
+                // Split any Line edge at `v` without moving `v`, or split an Outer/Hole edge
+                // only when `perp == 0.0` (zero bend, preserving `!snapped` for exact touches).
+                if !touch.e_is_contour || touch.perp == 0.0 {
+                    edge_splits
+                        .entry(touch.e_idx)
+                        .or_default()
+                        .push((touch.t, v));
+                    exact_touch_splits.insert((touch.e_idx, v));
+                    split_vertices_in_pass.insert(v);
+                    any_change = true;
+                }
+            }
+        }
+    }
+
+    // Phase 3C (Case B): Proper / endpoint intersections (`|r x s| > 1e-12 * |r| * |s|`)
+    // for pairs whose endpoints did not move or already split in Phases 3A/3B.
+    struct CrossingEvent {
+        seg_i: usize,
+        seg_j: usize,
+        max_prio: u8,
+        pos: DVec2,
+    }
+    let mut crossings: Vec<CrossingEvent> = Vec::new();
+    for (seg_i, seg_j) in non_collinear_pairs {
+        let e_i = &working_edges[seg_i];
+        let e_j = &working_edges[seg_j];
+        if moved_in_pass.contains(&e_i.u)
+            || moved_in_pass.contains(&e_i.v)
+            || moved_in_pass.contains(&e_j.u)
+            || moved_in_pass.contains(&e_j.v)
+            || vertex_remap.contains_key(&e_i.u)
+            || vertex_remap.contains_key(&e_i.v)
+            || vertex_remap.contains_key(&e_j.u)
+            || vertex_remap.contains_key(&e_j.v)
+        {
+            continue;
+        }
+        if exact_touch_splits.contains(&(seg_i, e_j.u))
+            || exact_touch_splits.contains(&(seg_i, e_j.v))
+            || exact_touch_splits.contains(&(seg_j, e_i.u))
+            || exact_touch_splits.contains(&(seg_j, e_i.v))
+        {
+            continue;
+        }
+        let a = snapshot_pos[e_i.u];
+        let b = snapshot_pos[e_i.v];
+        let c = snapshot_pos[e_j.u];
+        let d = snapshot_pos[e_j.v];
         if let Some(p) = canonical_segment_intersection(a, b, c, d) {
             crossings.push(CrossingEvent {
                 seg_i,
@@ -2364,6 +2706,7 @@ fn verify_zero_crossings(vertices: &[ArrangementVertex], edges: &[WorkingEdge]) 
         .collect();
     let grid = EdgeGrid::new(&seg_coords, 2.0 * EPS_SNAP_M);
     let pairs = grid.candidate_pairs(&seg_coords, 1e-11);
+    let adj = build_adjacency(vertices.len(), edges);
 
     for (i, j) in pairs {
         let e_i = &edges[i];
@@ -2386,26 +2729,42 @@ fn verify_zero_crossings(vertices: &[ArrangementVertex], edges: &[WorkingEdge]) 
         let sin_theta = cross.abs() / (len_r * len_s);
 
         if sin_theta <= PARALLEL_SIN_TOL {
-            // Check for positive-length collinear overlap.
+            // Check for positive-length collinear overlap within EXACT_COINCIDENCE_M.
             let dir = r / len_r;
             let perp_c = (c - a).perp_dot(dir).abs();
             let perp_d = (d - a).perp_dot(dir).abs();
-            if perp_c <= 1e-9 && perp_d <= 1e-9 {
+            if perp_c <= EXACT_COINCIDENCE_M && perp_d <= EXACT_COINCIDENCE_M {
                 let u0 = (c - a).dot(dir);
                 let u1 = (d - a).dot(dir);
                 let ov = u0.max(u1).min(len_r) - u0.min(u1).max(0.0);
-                if ov > 1e-9 {
+                if ov > MIN_COLLINEAR_OVERLAP_M {
                     return false;
                 }
             }
-            continue;
         }
 
         if shared {
             continue;
         }
 
-        if canonical_segment_intersection(a, b, c, d).is_some() {
+        // Reject any unsplit physical <= EXACT_COINCIDENCE_M endpoint-on-segment touch.
+        let unsplit_touch = (!adj[e_j.u].contains(&e_i.u)
+            && !adj[e_j.u].contains(&e_i.v)
+            && point_segment_distance(c, a, b) <= EXACT_COINCIDENCE_M)
+            || (!adj[e_j.v].contains(&e_i.u)
+                && !adj[e_j.v].contains(&e_i.v)
+                && point_segment_distance(d, a, b) <= EXACT_COINCIDENCE_M)
+            || (!adj[e_i.u].contains(&e_j.u)
+                && !adj[e_i.u].contains(&e_j.v)
+                && point_segment_distance(a, c, d) <= EXACT_COINCIDENCE_M)
+            || (!adj[e_i.v].contains(&e_j.u)
+                && !adj[e_i.v].contains(&e_j.v)
+                && point_segment_distance(b, c, d) <= EXACT_COINCIDENCE_M);
+        if unsplit_touch {
+            return false;
+        }
+
+        if sin_theta > PARALLEL_SIN_TOL && canonical_segment_intersection(a, b, c, d).is_some() {
             return false;
         }
     }
@@ -2740,7 +3099,7 @@ fn canonical_segment_intersection(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Opt
     let p_a = p0 + r * tc;
     let p_b = q0 + s * uc;
     let p = (p_a + p_b) * 0.5;
-    if p.distance(p_a) > 1e-9 || p.distance(p_b) > 1e-9 {
+    if p_a.distance(p_b) > EXACT_COINCIDENCE_M {
         return None;
     }
     Some(p)
@@ -4422,12 +4781,13 @@ mod tests {
 
         // (a2) Explicit Pass-1 crossing C (9.1 µm from Pass-0 derived crossing B):
         // L1 (0°) and L3 (135° through B = (0.5 + 80 µm, 0.5)) cross at B in Pass 0.
-        // L3 ends 1.5 µm past C at q_tip, snapping 0.5 µm up onto horizontal cap line l_cap2 in
-        // Pass 0 Step 2. L2 runs 200 µm from apex0 at 5° with its right tip shifted +6 µm in y
-        // so it passes above l_cap2 and misses L3 in Pass 0. In Pass 0 Step 2, l_rail snaps +6 µm
-        // onto l_wall_l/l_wall_r (invisible to Pass 0 Step 2's snapshot_pos for L2). In Pass 1
-        // Step 2, L2's right tip snaps -6 µm onto l_rail, swinging L2 across L3 at C (9.1 µm from
-        // Pass-0 derived crossing B) in Pass 1 Step 3.
+        // L3 ends 1.5 µm past C at q_tip2, coinciding with the middle immovable interior curve
+        // sample of downward-opening cubic arch l_cap2 (so L3 merges there in Pass 0 Step 1
+        // without moving). L2 runs 110 µm from apex0 at 5° with its right tip shifted 6 µm along
+        // -n_rail (30° rail normal) so it misses L3 in Pass 0, while l_rail starts 6 µm along
+        // +n_rail (12 µm > EPS_SNAP_M away) and snaps onto l_wall_l/l_wall_r in Pass 0 Step 2.
+        // In Pass 1 Step 2, L2's right tip snaps +6 µm * n_rail onto l_rail at p_right2_final,
+        // swinging L2 across L3 at exact C (9.1 µm from Pass-0 derived crossing B) in Pass 1 Step 3.
         let q_tip2 = c0 + dir3 * 1.5e-6;
         // Symmetric downward-opening cubic arch whose middle interior curve sample sits at exact
         // q_tip2 (immovable!): in Pass 0 Step 1, q_tip2 merges onto that immovable curve sample
@@ -4761,5 +5121,505 @@ mod tests {
         assert!(out.contains(&0) && out.contains(&1));
         vg.query_radius(DVec2::ZERO, 1e308, &mut out);
         assert_eq!(out, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn endpoint_on_segment_within_exact_coincidence_splits_line_and_outer_edges() {
+        // Review Round 2 Blocking 1: a vertex at 5e-13 m (<= EXACT_COINCIDENCE_M = 1e-12 m,
+        // skipped by Step 2) from a segment interior must be explicitly split in Step 3 even when
+        // its dimensionless parameter |u| > 1e-12 causes canonical_segment_intersection to miss it.
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+
+        // (a) Line endpoint 5e-13 m above L1 interior (|s| = 0.05 -> u = -1e-11 < -1e-12).
+        let l1 = straight_line(
+            "l1",
+            vec![DVec2::new(0.2, 0.5), DVec2::new(0.8, 0.5)],
+            false,
+        );
+        let l2 = straight_line(
+            "l2",
+            vec![DVec2::new(0.5, 0.5 + 5e-13), DVec2::new(0.5, 0.55)],
+            false,
+        );
+        let arr = PlanarArrangement::build(&outer, &names, &[], &[l1, l2], &settings)
+            .expect("endpoint 5e-13 m from L1 interior must arrange cleanly");
+        assert_eq!(
+            arr.line_chains[0].len(),
+            2,
+            "L1 must be split into 2 atomic edges at x = 0.5"
+        );
+        let l1_verts = arr.chain_vertices(&arr.line_chains[0]);
+        let l2_verts = arr.chain_vertices(&arr.line_chains[1]);
+        let jv = l1_verts[1];
+        assert!(
+            l2_verts.contains(&jv),
+            "L2 must share the split vertex on L1"
+        );
+        assert!(
+            arr.vertices[jv].pos.distance(DVec2::new(0.5, 0.5)) <= EXACT_COINCIDENCE_M,
+            "junction vertex must sit at (0.5, 0.5), got {:?}",
+            arr.vertices[jv].pos
+        );
+        assert!(
+            arr.junction_vertices.contains(&jv),
+            "split vertex at x = 0.5 must be recorded in junction_vertices"
+        );
+
+        // (b) Line endpoint 5e-13 m above Outer bottom edge interior: Outer must split without bending.
+        let l_outer = straight_line(
+            "l_outer",
+            vec![DVec2::new(0.5, 5e-13), DVec2::new(0.5, 0.05)],
+            false,
+        );
+        let arr_o = PlanarArrangement::build(&outer, &names, &[], &[l_outer], &settings)
+            .expect("endpoint 5e-13 m from Outer edge interior must arrange cleanly");
+        assert_eq!(
+            arr_o.outer_chains[0].len(),
+            2,
+            "Outer bottom edge must be split into 2 atomic edges at x = 0.5"
+        );
+        let outer_bot_verts = arr_o.chain_vertices(&arr_o.outer_chains[0]);
+        let jv_o = outer_bot_verts[1];
+        assert!(
+            arr_o.chain_vertices(&arr_o.line_chains[0]).contains(&jv_o),
+            "L must share the split vertex on Outer bottom edge"
+        );
+        assert_eq!(
+            arr_o.vertices[jv_o].pos.y, 0.0,
+            "Outer edge must not be bent off y = 0.0"
+        );
+        assert!(
+            arr_o.junction_vertices.contains(&jv_o),
+            "Outer T-junction must be recorded in junction_vertices"
+        );
+
+        // (c) Exact dist == 0.0 on Outer bottom edge: splits Outer and stays not snapped.
+        let l_outer_exact = straight_line(
+            "l_outer_exact",
+            vec![DVec2::new(0.5, 0.0), DVec2::new(0.5, 0.05)],
+            false,
+        );
+        let arr_oe = PlanarArrangement::build(&outer, &names, &[], &[l_outer_exact], &settings)
+            .expect("exact dist == 0.0 endpoint on Outer must arrange cleanly");
+        assert_eq!(arr_oe.outer_chains[0].len(), 2);
+        let jv_oe = arr_oe.chain_vertices(&arr_oe.outer_chains[0])[1];
+        assert!(
+            !arr_oe.vertices[jv_oe].snapped,
+            "dist == 0.0 endpoint must stay not snapped"
+        );
+        assert!(arr_oe.junction_vertices.contains(&jv_oe));
+
+        // (d) Direct verify_zero_crossings check: unsplit 5e-13 m touch must be rejected.
+        let mk_v = |pos: DVec2, so: usize, vi: usize| ArrangementVertex {
+            pos,
+            kind: FeatureKind::Line,
+            is_authored_anchor: true,
+            is_free_end: true,
+            is_interior_curve_sample: false,
+            is_derived_crossing: false,
+            source_order: so,
+            vertex_index: vi,
+            snapped: false,
+        };
+        let raw_verts = vec![
+            mk_v(DVec2::new(0.2, 0.5), 1, 0),
+            mk_v(DVec2::new(0.8, 0.5), 1, 1),
+            mk_v(DVec2::new(0.5, 0.5 + 5e-13), 2, 0),
+            mk_v(DVec2::new(0.5, 0.55), 2, 1),
+        ];
+        let raw_edges = vec![
+            WorkingEdge {
+                u: 0,
+                v: 1,
+                priority: FeatureKind::Line.priority(),
+                best_source_order: 1,
+                best_segment_idx: 0,
+                provenance: vec![EdgeProvenance {
+                    source: SourceId::Line(0),
+                    segment_idx: 0,
+                    direction: EdgeDirection::Forward,
+                }],
+            },
+            WorkingEdge {
+                u: 2,
+                v: 3,
+                priority: FeatureKind::Line.priority(),
+                best_source_order: 2,
+                best_segment_idx: 0,
+                provenance: vec![EdgeProvenance {
+                    source: SourceId::Line(1),
+                    segment_idx: 0,
+                    direction: EdgeDirection::Forward,
+                }],
+            },
+        ];
+        assert!(
+            !verify_zero_crossings(&raw_verts, &raw_edges),
+            "verify_zero_crossings must reject an unsplit <= 1e-12 m endpoint-on-segment touch"
+        );
+    }
+
+    #[test]
+    fn immovable_vertices_within_exact_coincidence_split_line_without_moving() {
+        // Review Round 2 Blocking 1 (immovable vertices): an Outer reflex corner, Hole corner,
+        // or interior curve sample <= 1e-12 m from a Line segment interior must split the Line
+        // edge at that immovable vertex without moving it, and record it in junction_vertices.
+        let settings = MeshingSettings::default();
+        let l1 = straight_line(
+            "l1",
+            vec![DVec2::new(0.2, 0.5), DVec2::new(0.8, 0.5)],
+            false,
+        );
+
+        // (a) V-shaped Outer reflex corner at (0.5, 0.5 + 5e-13) above L1.
+        let reflex = DVec2::new(0.5, 0.5 + 5e-13);
+        let outer_reflex = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(1.0, 0.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(0.6, 0.6),
+            reflex,
+            DVec2::new(0.4, 0.6),
+            DVec2::new(0.0, 1.0),
+        ];
+        let names_reflex: Vec<String> = (0..outer_reflex.len()).map(|i| format!("e{i}")).collect();
+        let arr_r = PlanarArrangement::build(
+            &outer_reflex,
+            &names_reflex,
+            &[],
+            std::slice::from_ref(&l1),
+            &settings,
+        )
+        .expect("Outer reflex corner 5e-13 m from L1 interior must arrange cleanly");
+        assert_eq!(
+            arr_r.line_chains[0].len(),
+            2,
+            "L1 must be split at reflex corner"
+        );
+        let vr = find_vertex_near(&arr_r, reflex, 0.0)
+            .expect("Outer reflex corner must stay bit-identical");
+        assert_eq!(arr_r.vertices[vr].pos.x.to_bits(), reflex.x.to_bits());
+        assert_eq!(arr_r.vertices[vr].pos.y.to_bits(), reflex.y.to_bits());
+        assert!(arr_r.chain_vertices(&arr_r.line_chains[0]).contains(&vr));
+        assert!(arr_r.junction_vertices.contains(&vr));
+
+        // (b) Diamond Hole corner at (0.5, 0.5 + 5e-13) above L1.
+        let (outer, names) = unit_square();
+        let hole_tip = DVec2::new(0.5, 0.5 + 5e-13);
+        let diamond_hole = Hole {
+            points: vec![
+                DVec2::new(0.45, 0.6),
+                DVec2::new(0.5, 0.65),
+                DVec2::new(0.55, 0.6),
+                hole_tip,
+            ],
+            edges: vec!["h0".into(), "h1".into(), "h2".into(), "h3".into()],
+        };
+        let arr_h = PlanarArrangement::build(
+            &outer,
+            &names,
+            &[diamond_hole],
+            std::slice::from_ref(&l1),
+            &settings,
+        )
+        .expect("Hole corner 5e-13 m from L1 interior must arrange cleanly");
+        assert_eq!(
+            arr_h.line_chains[0].len(),
+            2,
+            "L1 must be split at Hole corner"
+        );
+        let vh =
+            find_vertex_near(&arr_h, hole_tip, 0.0).expect("Hole corner must stay bit-identical");
+        assert_eq!(arr_h.vertices[vh].pos.x.to_bits(), hole_tip.x.to_bits());
+        assert_eq!(arr_h.vertices[vh].pos.y.to_bits(), hole_tip.y.to_bits());
+        assert!(arr_h.chain_vertices(&arr_h.line_chains[0]).contains(&vh));
+        assert!(arr_h.junction_vertices.contains(&vh));
+
+        // (c) Interior curve sample 5e-13 m above straight L1 (steep enough so chords at the apex
+        //     meet horizontal L1 at > 2.0°).
+        let curved = InternalLine {
+            id: "curved_touch".into(),
+            points: vec![DVec2::new(0.35, 0.65), DVec2::new(0.65, 0.65)],
+            tangents: vec![DVec2::new(0.1, -0.15 / 0.75), DVec2::new(0.1, 0.15 / 0.75)],
+            closed: false,
+            group: None,
+        };
+        let c_samples = curved.samples().unwrap();
+        let mid_s = c_samples[c_samples.len() / 2];
+        let l_under = straight_line(
+            "l_under",
+            vec![
+                DVec2::new(0.2, mid_s.y - 5e-13),
+                DVec2::new(0.8, mid_s.y - 5e-13),
+            ],
+            false,
+        );
+        let arr_c = PlanarArrangement::build(&outer, &names, &[], &[curved, l_under], &settings)
+            .expect("interior curve sample 5e-13 m from Line interior must arrange cleanly");
+        let vs = find_vertex_near(&arr_c, mid_s, 0.0)
+            .expect("interior curve sample must stay bit-identical");
+        assert_eq!(arr_c.vertices[vs].pos.x.to_bits(), mid_s.x.to_bits());
+        assert_eq!(arr_c.vertices[vs].pos.y.to_bits(), mid_s.y.to_bits());
+        assert_eq!(
+            arr_c.line_chains[1].len(),
+            2,
+            "straight line must be split at interior curve sample"
+        );
+        assert!(arr_c.chain_vertices(&arr_c.line_chains[1]).contains(&vs));
+        assert!(arr_c.junction_vertices.contains(&vs));
+
+        // (d) Hole corner 5e-13 m from Outer edge interior must be rejected (never bend Outer/Hole).
+        let hole_near_outer = Hole {
+            points: vec![
+                DVec2::new(0.45, 0.1),
+                DVec2::new(0.5, 0.15),
+                DVec2::new(0.55, 0.1),
+                DVec2::new(0.5, 5e-13),
+            ],
+            edges: vec!["ho0".into(), "ho1".into(), "ho2".into(), "ho3".into()],
+        };
+        let err = PlanarArrangement::build(&outer, &names, &[hole_near_outer], &[], &settings)
+            .expect_err("Hole corner 5e-13 m from Outer edge must be rejected");
+        assert!(
+            err.contains("Hole"),
+            "unexpected error for Hole touching Outer within 1e-12 m: {err}"
+        );
+    }
+
+    #[test]
+    fn disjoint_curved_lines_half_nm_apart_aligned_stay_untouched() {
+        // Review Round 2 Blocking 2 (aligned): two disjoint curved lines whose horizontal chords
+        // at t in [3/8, 4/8] are aligned and separated by 0.5 nm (5e-10 m, strictly above
+        // EXACT_COINCIDENCE_M = 1e-12 m and below the old 1e-9 m threshold), with endpoints > 3 cm
+        // apart, must arrange cleanly with zero junction vertices and bit-identical samples.
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+
+        // Exact quadratic y(t) = y_peak ± A*(t - 15/32)^2 degree-elevated to cubic over x in [0.2, 0.8].
+        // With A = 0.08, curves::flatten stops at depth 4 (16 chords, 17 samples), so chord 7 covers
+        // [7/16, 8/16] and is strictly horizontal because y(7/16) == y(8/16).
+        let a = 0.08;
+        let dx = 0.6 / 3.0;
+        let y_chord_top = 0.5 + a / 1024.0;
+        let c_top = InternalLine {
+            id: "c_top".into(),
+            points: vec![
+                DVec2::new(0.2, 0.5 + a * (15.0_f64 / 32.0).powi(2)),
+                DVec2::new(0.8, 0.5 + a * (17.0_f64 / 32.0).powi(2)),
+            ],
+            tangents: vec![
+                DVec2::new(dx, -2.0 * a * (15.0 / 32.0) / 3.0),
+                DVec2::new(dx, 2.0 * a * (17.0 / 32.0) / 3.0),
+            ],
+            closed: false,
+            group: None,
+        };
+        let y_peak_bot = y_chord_top - 5e-10 + a / 1024.0;
+        let c_bot = InternalLine {
+            id: "c_bot".into(),
+            points: vec![
+                DVec2::new(0.2, y_peak_bot - a * (15.0_f64 / 32.0).powi(2)),
+                DVec2::new(0.8, y_peak_bot - a * (17.0_f64 / 32.0).powi(2)),
+            ],
+            tangents: vec![
+                DVec2::new(dx, 2.0 * a * (15.0 / 32.0) / 3.0),
+                DVec2::new(dx, -2.0 * a * (17.0 / 32.0) / 3.0),
+            ],
+            closed: false,
+            group: None,
+        };
+        let s_top = c_top.samples().unwrap();
+        let s_bot = c_bot.samples().unwrap();
+        assert_eq!(
+            s_top.len(),
+            17,
+            "test setup: expected 16 chords (17 samples)"
+        );
+        assert_eq!(
+            s_bot.len(),
+            17,
+            "test setup: expected 16 chords (17 samples)"
+        );
+        assert!((s_top[7].y - s_top[8].y).abs() < 1e-15);
+        assert!((s_bot[7].y - s_bot[8].y).abs() < 1e-15);
+        let gap = s_top[7].y - s_bot[7].y;
+        assert!(
+            (gap - 5e-10).abs() < 1e-14,
+            "test setup: expected 0.5 nm horizontal chord gap, got {gap:.3e}"
+        );
+
+        let arr_aligned = PlanarArrangement::build(&outer, &names, &[], &[c_top, c_bot], &settings)
+            .expect("aligned disjoint curved lines 0.5 nm apart must arrange cleanly");
+        assert!(
+            arr_aligned.junction_vertices.is_empty(),
+            "aligned 0.5 nm disjoint curves must have 0 junction vertices, got {:?}",
+            arr_aligned.junction_vertices
+        );
+        for &p in s_top[1..s_top.len() - 1]
+            .iter()
+            .chain(&s_bot[1..s_bot.len() - 1])
+        {
+            let v = find_vertex_near(&arr_aligned, p, 0.0)
+                .expect("aligned interior curve sample must stay bit-identical");
+            assert_eq!(arr_aligned.vertices[v].pos.x.to_bits(), p.x.to_bits());
+            assert_eq!(arr_aligned.vertices[v].pos.y.to_bits(), p.y.to_bits());
+            assert!(!arr_aligned.vertices[v].snapped);
+        }
+    }
+
+    #[test]
+    fn disjoint_curved_lines_half_nm_apart_staggered_stay_untouched() {
+        // Review Round 2 Blocking 2 (staggered): same 0.5 nm horizontal-chord disjoint curved lines
+        // with c_top shifted 1 mm horizontally so c_top's interior sample falls 1 mm inside c_bot's
+        // horizontal chord at perp = 5e-10 m (hitting Case A's old 1e-9 m interior-split thresholds).
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+
+        let a = 0.08;
+        let dx = 0.6 / 3.0;
+        let x_shift = 1e-3;
+        let y_chord_top = 0.5 + a / 1024.0;
+        let c_top = InternalLine {
+            id: "c_top".into(),
+            points: vec![
+                DVec2::new(0.2 + x_shift, 0.5 + a * (15.0_f64 / 32.0).powi(2)),
+                DVec2::new(0.8 + x_shift, 0.5 + a * (17.0_f64 / 32.0).powi(2)),
+            ],
+            tangents: vec![
+                DVec2::new(dx, -2.0 * a * (15.0 / 32.0) / 3.0),
+                DVec2::new(dx, 2.0 * a * (17.0 / 32.0) / 3.0),
+            ],
+            closed: false,
+            group: None,
+        };
+        let y_peak_bot = y_chord_top - 5e-10 + a / 1024.0;
+        let c_bot = InternalLine {
+            id: "c_bot".into(),
+            points: vec![
+                DVec2::new(0.2, y_peak_bot - a * (15.0_f64 / 32.0).powi(2)),
+                DVec2::new(0.8, y_peak_bot - a * (17.0_f64 / 32.0).powi(2)),
+            ],
+            tangents: vec![
+                DVec2::new(dx, 2.0 * a * (15.0 / 32.0) / 3.0),
+                DVec2::new(dx, -2.0 * a * (17.0 / 32.0) / 3.0),
+            ],
+            closed: false,
+            group: None,
+        };
+        let s_top = c_top.samples().unwrap();
+        let s_bot = c_bot.samples().unwrap();
+        assert_eq!(s_top.len(), 17);
+        assert_eq!(s_bot.len(), 17);
+        assert!((s_top[7].y - s_top[8].y).abs() < 1e-15);
+        assert!((s_bot[7].y - s_bot[8].y).abs() < 1e-15);
+        assert!(((s_top[7].y - s_bot[7].y) - 5e-10).abs() < 1e-14);
+
+        let arr_staggered =
+            PlanarArrangement::build(&outer, &names, &[], &[c_top, c_bot], &settings)
+                .expect("staggered disjoint curved lines 0.5 nm apart must arrange cleanly");
+        assert!(
+            arr_staggered.junction_vertices.is_empty(),
+            "staggered 0.5 nm disjoint curves must have 0 junction vertices, got {:?}",
+            arr_staggered.junction_vertices
+        );
+        for &p in s_top[1..s_top.len() - 1]
+            .iter()
+            .chain(&s_bot[1..s_bot.len() - 1])
+        {
+            let v = find_vertex_near(&arr_staggered, p, 0.0)
+                .expect("staggered interior curve sample must stay bit-identical");
+            assert_eq!(arr_staggered.vertices[v].pos.x.to_bits(), p.x.to_bits());
+            assert_eq!(arr_staggered.vertices[v].pos.y.to_bits(), p.y.to_bits());
+            assert!(!arr_staggered.vertices[v].snapped);
+        }
+    }
+
+    #[test]
+    fn two_holes_with_parallel_edges_half_nm_apart_arrange_cleanly() {
+        // Review Round 2 Blocking 2: two Holes with parallel edges 0.5 nm (5e-10 m > 1e-12 m)
+        // apart must arrange cleanly without false non-convergence (aligned and staggered),
+        // while staggered Holes 5e-13 m (<= 1e-12 m) apart must be rejected as touching.
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+
+        for y_shift in [0.0, 1e-3] {
+            let h0 = cw_rect_hole("h0", 0.2, 0.3, 0.5, 0.7);
+            let h1 = cw_rect_hole("h1", 0.5 + 5e-10, 0.3 + y_shift, 0.8, 0.7 + y_shift);
+            let arr =
+                PlanarArrangement::build(&outer, &names, &[h0.clone(), h1.clone()], &[], &settings)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "two holes 0.5 nm apart (y_shift={y_shift}) must arrange cleanly: {e}"
+                        )
+                    });
+            assert_eq!(arr.hole_cycles.len(), 2);
+            for &p in h0.points.iter().chain(&h1.points) {
+                let v =
+                    find_vertex_near(&arr, p, 0.0).expect("hole vertex must remain bit-identical");
+                assert_eq!(arr.vertices[v].pos.x.to_bits(), p.x.to_bits());
+                assert_eq!(arr.vertices[v].pos.y.to_bits(), p.y.to_bits());
+            }
+        }
+
+        // Contrast: staggered holes separated by 5e-13 m <= EXACT_COINCIDENCE_M must be rejected.
+        let h0 = cw_rect_hole("h0", 0.2, 0.3, 0.5, 0.7);
+        let h1 = cw_rect_hole("h1", 0.5 + 5e-13, 0.301, 0.8, 0.701);
+        let err = PlanarArrangement::build(&outer, &names, &[h0, h1], &[], &settings)
+            .expect_err("holes separated by 5e-13 m <= EXACT_COINCIDENCE_M must be rejected");
+        assert!(
+            err.contains("Hole"),
+            "unexpected error for touching holes: {err}"
+        );
+    }
+
+    #[test]
+    fn step2_colocated_split_dedup_does_not_close_open_u_shape_into_pinch_loop() {
+        // Review Round 2 Medium 3: when v1 (from open U-shaped line L_a) merges into v2 (from
+        // earlier-source L_b) on a shared Step-2 split, L_a's other endpoint v3 (50 nm away) must
+        // NOT also merge into v2 and close L_a into a pinch loop.
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+
+        let l_base = straight_line(
+            "l_base",
+            vec![DVec2::new(0.2, 0.5), DVec2::new(0.8, 0.5)],
+            false,
+        );
+        // L_b (earlier source_order) sits 6 µm below l_base (so > 10 µm from L_a's endpoints,
+        // bypassing Step 1 and snapping onto l_base at (0.5, 0.5) in Step 2).
+        let l_b = straight_line(
+            "l_b",
+            vec![DVec2::new(0.5, 0.3), DVec2::new(0.5, 0.5 - 6e-6)],
+            false,
+        );
+        // Open U-shape L_a whose two endpoints are 50 nm apart horizontally and 6 µm above l_base.
+        let l_a = straight_line(
+            "l_a",
+            vec![
+                DVec2::new(0.5 - 2.5e-8, 0.5 + 6e-6),
+                DVec2::new(0.4, 0.7),
+                DVec2::new(0.6, 0.7),
+                DVec2::new(0.5 + 2.5e-8, 0.5 + 6e-6),
+            ],
+            false,
+        );
+
+        let arr = PlanarArrangement::build(&outer, &names, &[], &[l_base, l_b, l_a], &settings)
+            .expect("open U-shape snapping near L_b on l_base must arrange cleanly");
+        let la_verts = arr.chain_vertices(&arr.line_chains[2]);
+        assert!(la_verts.len() >= 4, "L_a must keep its 4+ chain vertices");
+        assert_ne!(
+            la_verts.first(),
+            la_verts.last(),
+            "open U-shape L_a must NOT be closed into a pinch loop (start == end == {:?})",
+            la_verts.first()
+        );
+        let unique: BTreeSet<usize> = la_verts.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            la_verts.len(),
+            "open U-shape L_a must remain a simple open polyline with distinct vertices"
+        );
     }
 }
