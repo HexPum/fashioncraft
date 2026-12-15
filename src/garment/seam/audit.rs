@@ -1,5 +1,8 @@
 //! Read-only authored sewing diagnostics. No simulation state or solver is used.
-use super::{BoundaryCurve, BoundaryRef, CompiledSeam, SeamSpec, Side};
+use super::{
+    BoundaryCurve, BoundaryKey, BoundaryRef, CompiledSeam, OwnershipSeam, SeamSpec, Side,
+    boundary_key, format_redundant_cycle_warning, validate_ownership,
+};
 use crate::garment::{GarmentTemplate, template::CompiledGarment};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +82,9 @@ pub struct SewingAudit {
     pub seams: Vec<SeamAudit>,
     /// Exact shared material endpoints, not crossings or physical contacts.
     pub junctions: Vec<Junction>,
+    /// Non-fatal construction advisories (e.g., redundant unshifted seam cycles).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Diagnostic>,
 }
 
 fn diagnostic(code: &'static str, message: impl Into<String>) -> Diagnostic {
@@ -116,17 +122,13 @@ fn curve(
     BoundaryCurve::new(&garment.mesh, vertices, r.range, r.reversed)
 }
 
-type BoundaryKey = (String, String);
-type Ownership = BTreeMap<BoundaryKey, Vec<(f64, f64, usize)>>;
 type Endpoints = BTreeMap<(String, u64, u64), Vec<Endpoint>>;
 
-fn boundary_key(r: &BoundaryRef) -> BoundaryKey {
-    (
-        r.panel.clone(),
-        r.edge
-            .as_ref()
-            .map_or_else(|| format!("side:{:?}", r.side), |e| format!("edge:{e}")),
-    )
+struct AuditedSide {
+    segments: Vec<Segment>,
+    chain: Option<BoundaryCurve>,
+    valid_refs: Vec<(BoundaryKey, [f64; 2])>,
+    leaf_keys: Vec<BoundaryKey>,
 }
 
 fn side(
@@ -135,11 +137,12 @@ fn side(
     spec: &SeamSpec,
     index: usize,
     b: bool,
-    ownership: &mut Ownership,
     endpoints: &mut Endpoints,
-) -> (Vec<Segment>, Option<BoundaryCurve>) {
+) -> AuditedSide {
     let mut segments = Vec::new();
     let mut curves = Vec::new();
+    let mut valid_refs = Vec::new();
+    let mut leaf_keys = Vec::new();
     for (segment_index, r) in spec.side(b).enumerate() {
         let mut segment = Segment {
             panel_id: r.panel.clone(),
@@ -150,13 +153,12 @@ fn side(
             length_m: None,
             errors: vec![],
         };
+        let key = boundary_key(r);
         match curve(template, garment, r) {
             Ok(c) => {
                 segment.length_m = Some(c.length);
-                ownership
-                    .entry(boundary_key(r))
-                    .or_default()
-                    .push((r.range[0], r.range[1], index));
+                valid_refs.push((key.clone(), r.range));
+                leaf_keys.push(key);
                 for end in [0., 1.] {
                     let p = c
                         .point(end)
@@ -192,16 +194,28 @@ fn side(
     }
     let chain = if curves.len() == segments.len() {
         match BoundaryCurve::concatenate(curves, b && spec.reverse_b) {
-            Ok(chain) => Some(chain),
+            Ok(chain) => {
+                if b && spec.reverse_b {
+                    leaf_keys.reverse();
+                }
+                Some(chain)
+            }
             Err(error) => {
                 segments[0].errors.push(diagnostic("invalid_chain", error));
+                leaf_keys.clear();
                 None
             }
         }
     } else {
+        leaf_keys.clear();
         None
     };
-    (segments, chain)
+    AuditedSide {
+        segments,
+        chain,
+        valid_refs,
+        leaf_keys,
+    }
 }
 
 /// Compile material geometry once, then diagnose seams independently.
@@ -235,9 +249,18 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
     geometry.seam_zippers.clear();
     let garment = geometry.compile()?;
     let mut seams = Vec::new();
-    let mut ownership = Ownership::new();
     let mut endpoints = Endpoints::new();
     let mut ids: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    struct OwnedAuditSeam<'a> {
+        seam_idx: usize,
+        id: &'a str,
+        valid_refs: Vec<(BoundaryKey, [f64; 2])>,
+        a_keys: Vec<BoundaryKey>,
+        b_keys: Vec<BoundaryKey>,
+        curves: Option<(BoundaryCurve, BoundaryCurve)>,
+        notches: &'a [[f64; 2]],
+    }
+    let mut owned_seams: Vec<OwnedAuditSeam<'_>> = Vec::with_capacity(template.seams.len());
     for (index, spec) in template.seams.iter().enumerate() {
         let mut item = SeamAudit {
             seam_index: index,
@@ -272,38 +295,24 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             seams.push(item);
             continue;
         }
-        let (a, ac) = side(
-            template,
-            &garment,
-            spec,
-            index,
-            false,
-            &mut ownership,
-            &mut endpoints,
-        );
-        let (b, bc) = side(
-            template,
-            &garment,
-            spec,
-            index,
-            true,
-            &mut ownership,
-            &mut endpoints,
-        );
-        item.a = a;
-        item.b = b;
-        if let (Some(a), Some(b)) = (ac, bc) {
+        let side_a = side(template, &garment, spec, index, false, &mut endpoints);
+        let side_b = side(template, &garment, spec, index, true, &mut endpoints);
+        item.a = side_a.segments;
+        item.b = side_b.segments;
+        let mut valid_refs = side_a.valid_refs;
+        valid_refs.extend(side_b.valid_refs);
+        let curves = if let (Some(a), Some(b)) = (side_a.chain, side_b.chain) {
             let lengths = [a.length, b.length];
             item.lengths_m = Some(lengths);
             item.difference_m = Some(lengths[1] - lengths[0]);
-            if let Err(e) = CompiledSeam::compile(spec, a.clone(), b.clone()) {
+            if let Err(e) = CompiledSeam::compile_until_ref(spec, &a, &b, 1., &[]) {
                 item.errors.push(diagnostic("invalid_correspondence", e));
             }
             // Inspect the same correspondence even when explicit easing is
             // missing. This local copy never changes the authored seam policy.
             let mut measured = spec.clone();
             measured.allow_ease = true;
-            if CompiledSeam::compile(&measured, a, b).is_ok() {
+            if CompiledSeam::compile_until_ref(&measured, &a, &b, 1., &[]).is_ok() {
                 let knots: Vec<_> = std::iter::once([0., 0.])
                     .chain(spec.notches.iter().copied())
                     .chain(std::iter::once([1., 1.]))
@@ -320,7 +329,19 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                     });
                 }
             }
-        }
+            Some((a, b))
+        } else {
+            None
+        };
+        owned_seams.push(OwnedAuditSeam {
+            seam_idx: index,
+            id: &spec.id,
+            valid_refs,
+            a_keys: side_a.leaf_keys,
+            b_keys: side_b.leaf_keys,
+            curves,
+            notches: &spec.notches,
+        });
         seams.push(item);
     }
     for indices in ids.values().filter(|v| v.len() > 1) {
@@ -330,35 +351,36 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                 .push(diagnostic("duplicate_id", "Seam ID occurs more than once"));
         }
     }
-    // One diagnostic per seam/boundary, not a quadratic enumeration of pairs.
-    for ((panel, boundary), mut ranges) in ownership {
-        ranges.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then(a.1.total_cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-        });
-        let mut furthest: Option<(f64, usize)> = None;
-        let mut conflicts = BTreeSet::new();
-        for (lo, hi, i) in ranges {
-            if let Some((end, owner)) = furthest {
-                if lo < end - 1e-12 {
-                    conflicts.insert(i);
-                    conflicts.insert(owner);
-                }
-                if hi > end {
-                    furthest = Some((hi, i));
-                }
-            } else {
-                furthest = Some((hi, i));
-            }
-        }
-        for i in conflicts {
-            seams[i].errors.push(diagnostic(
-                "overlapping_ownership",
-                format!("Overlapping sewing intervals on {panel} / {boundary}"),
-            ));
-        }
+    let ownership_inputs: Vec<OwnershipSeam<'_>> = owned_seams
+        .iter()
+        .map(|s| OwnershipSeam {
+            seam_idx: s.seam_idx,
+            id: s.id,
+            valid_refs: &s.valid_refs,
+            a_keys: &s.a_keys,
+            b_keys: &s.b_keys,
+            curves: s.curves.as_ref().map(|(a, b)| (a, b)),
+            notches: s.notches,
+        })
+        .collect();
+    let ownership = validate_ownership(&ownership_inputs);
+    // At most one "overlapping_ownership" diagnostic per (seam_index, BoundaryKey).
+    for (i, (panel, boundary)) in ownership.boundary_conflicts {
+        seams[i].errors.push(diagnostic(
+            "overlapping_ownership",
+            format!("Overlapping sewing intervals on {panel} / {boundary}"),
+        ));
     }
+    let warnings: Vec<Diagnostic> = ownership
+        .redundant_cycles
+        .iter()
+        .map(|cycle| {
+            diagnostic(
+                "redundant_seam_cycle",
+                format_redundant_cycle_warning(cycle),
+            )
+        })
+        .collect();
     let junctions = endpoints
         .into_iter()
         .filter_map(|((panel_id, x, y), endpoints)| {
@@ -385,5 +407,6 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         valid,
         seams,
         junctions,
+        warnings,
     })
 }

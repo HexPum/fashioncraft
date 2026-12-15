@@ -70,12 +70,35 @@ the opposite side of a correspondence. Exact floating-point coordinate
 equality is intentional; near-coincident endpoints can remain separate.
 High degree is informational, not automatically an error.
 
-Ownership checks use the compiler's named-boundary/legacy-side identity and
-normalized range tolerance (`1e-12`). Touching ranges are allowed; overlapping
-intervals, including sewing one interval to itself, are errors. A sorted sweep
-reports each affected seam/boundary once rather than enumerating every
-conflicting pair. Different named boundaries that geometrically overlap are
-not identified as the same boundary by this check.
+Ownership checks share `garment::seam::validate_ownership` with the compiler
+over the full `[0, 1]` authored span of every seam whose boundary curves build
+cleanly (including inactive seams, seams on deactivated panels with
+`sewing: true`, and unzipped zipper tails). Multiple seams may share an
+overlapping boundary interval when joining distinct partner boundaries, subject
+to four structural rules:
+
+1. No intra-seam self-overlap on the same boundary or canonical compiled mesh
+   edge.
+2. No two distinct seams joining the same corresponding boundary pair (Level 1
+   exact leaf-pair correspondence) or canonical compiled mesh-edge pair (Level 2
+   with knot-span-scaled `eps_alpha(e)`) with overlapping intervals on either
+   side; touching intervals remain allowed.
+3. At most 8 distinct cloth layers (`MAX_LAYERS_PER_POINT = 8`) transitively
+   sewn together at any 1D seam point (with an $O(M \log M)$ per-boundary fast
+   pre-filter).
+4. No shifted self-cycles and bounded 1D co-refinement
+   (`MAX_CUTS_PER_EDGE = 4096`). Cut-budget overflow is classified as an
+   `overlapping_ownership` conflict (`valid = false`), never a fatal audit
+   error, preserving compiler/audit validity parity.
+
+Diagnostics are deduplicated to at most one `overlapping_ownership` entry per
+`(seam_index, boundary)` rather than enumerating conflicting pairs. Redundant
+unshifted seam cycles over distinct boundaries are allowed and emit one
+deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings` (omitted
+from JSON when empty) without flipping `valid`. Note that Step 1 enables
+compilation and auditing of multi-layer stacks, while Part (b) 1D contact
+exclusions and sub-interval export weld skipping remain pending (stacked layers
+can stall on OGC contact until Step 2).
 
 ## Implementation and validation
 

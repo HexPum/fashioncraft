@@ -65,7 +65,7 @@ restart/release protocols. See [its evidence and limitations](settling-zoo.md).
 | `model.rs` | Rectangular rest geometry and FEM mesh | `Pattern` → `Mesh`, mass, hinges |
 | `garment/template.rs` | Editing model, validation and compilation | `GarmentTemplate` → `CompiledGarment` |
 | `garment/polygon.rs`, `garment/meshing.rs` | Validated contours, constrained Delaunay and meshing metric | Points/boundaries → UVs and triangles, quality checks |
-| `garment/seam.rs`, `garment/seam/exclusions.rs` | Boundary correspondence, sewing energy, and compiler-owned local OGC contact exclusions | Rest lengths & active curves → quadrature, elements, and `CompiledGarment::contact_exclusions()` |
+| `garment/seam.rs`, `garment/seam/ownership.rs`, `garment/seam/exclusions.rs` | Boundary correspondence, structural multi-layer ownership validation, sewing energy, and compiler-owned local OGC contact exclusions | Rest lengths & curves → quadrature, elements, `validate_ownership`, and `CompiledGarment::contact_exclusions()` |
 | `garment/embedding.rs` | Geometric attachments in pattern coordinates | `MaterialPath` → transient barycentric coordinates |
 | `garment/export.rs` | CPU artifacts independent of UI state | Per-panel OBJ, SVG, fiber directions |
 | `math.rs`, `energy.rs` | Second-order AD, membrane and bending | Current + rest geometry → energy/derivatives |
@@ -96,7 +96,7 @@ restart/release protocols. See [its evidence and limitations](settling-zoo.md).
 
 **Materials.** The template separates `FabricProperties` from `Panel.grain_degrees`. Compilation creates an oriented `Material` per panel. Triangles and hinges reference it; `vertex_material` supplies contact thickness. Density is already integrated into mass: rebuild the model when it changes, rather than updating only the compiled material array.
 
-**Topology.** Panels retain distinct vertices at seams. Vertex/triangle ranges identify each panel. The compiler rejects overlapping seam intervals on the same boundary; a shared corner is allowed. Multilayer sewing needs a richer relationship model.
+**Topology.** Panels retain distinct vertices at seams. Vertex/triangle ranges identify each panel. Shared `seam::validate_ownership` permits overlapping seam intervals on the same boundary when joining distinct partner boundaries (up to `MAX_LAYERS_PER_POINT = 8` transitive layers, while rejecting intra-seam self-overlap, same-pair overlap on either side, shifted self-cycles, and `MAX_CUTS_PER_EDGE = 4096` overflow); redundant unshifted cycles emit a single deduplicated warning. Part (b) 1D contact exclusions and sub-interval export weld skipping for stacked layers are still pending, so stacked layers can stall on OGC contact until Step 2.
 
 **Newton reference.** Both APIs enter the same private `Problem`. Materials, inertia, gravity, damping, contacts and sewing are assembled together. Fixed constraints eliminate their DOFs. Errors preserve the previous state; reaching the iteration budget returns a state with `converged=false`. Seam metrics supplement, rather than replace, residuals.
 

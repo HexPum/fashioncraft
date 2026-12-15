@@ -1806,25 +1806,6 @@ impl GarmentTemplate {
             .filter(|d| d.sewing)
             .map(|d| d.panel.as_str())
             .collect();
-        #[derive(Hash, PartialEq, Eq)]
-        enum OwnedKey<'a> {
-            Edge(&'a str, &'a str),
-            Side(&'a str, u8),
-        }
-        fn owned_key(r: &BoundaryRef) -> OwnedKey<'_> {
-            match r.edge.as_deref() {
-                Some(edge) => OwnedKey::Edge(r.panel.as_str(), edge),
-                None => OwnedKey::Side(
-                    r.panel.as_str(),
-                    match r.side {
-                        Side::Top => 0,
-                        Side::Right => 1,
-                        Side::Bottom => 2,
-                        Side::Left => 3,
-                    },
-                ),
-            }
-        }
         let is_internal_line = |r: &BoundaryRef| -> bool {
             let Some(edge) = r.edge.as_deref() else {
                 return false;
@@ -1837,6 +1818,128 @@ impl GarmentTemplate {
                 .as_ref()
                 .is_some_and(|poly| poly.lines.iter().any(|l| l.id == edge))
         };
+        struct PreparedSeam {
+            seam_idx: usize,
+            is_active: bool,
+            closed: f64,
+            valid_refs: Vec<(super::seam::BoundaryKey, [f64; 2])>,
+            a_keys: Vec<super::seam::BoundaryKey>,
+            b_keys: Vec<super::seam::BoundaryKey>,
+            curves: Option<(BoundaryCurve, BoundaryCurve)>,
+        }
+        let mut prepared_seams: Vec<PreparedSeam> = Vec::with_capacity(self.seams.len());
+        for (seam_idx, spec) in self.seams.iter().enumerate() {
+            if spec.a_tail.len() >= 128 || spec.b_tail.len() >= 128 {
+                return Err("Sewing side needs 1..128 segments".into());
+            }
+            let closed = self.seam_zippers.get(&spec.id).map_or(1., |z| z.closed);
+            let is_active = !spec.references().any(|r| unsewn.contains(r.panel.as_str()))
+                && !self.inactive_seams.contains(&spec.id)
+                && closed > 1e-9;
+            let mut valid_refs = Vec::new();
+            let mut a_keys = Vec::new();
+            let mut b_keys = Vec::new();
+            let curves = if is_active {
+                let mut a_parts = Vec::with_capacity(1 + spec.a_tail.len());
+                for r in spec.side(false) {
+                    a_parts.push(curve(r, false)?);
+                    let key = super::seam::boundary_key(r);
+                    valid_refs.push((key.clone(), r.range));
+                    a_keys.push(key);
+                }
+                let mut b_parts = Vec::with_capacity(1 + spec.b_tail.len());
+                for r in spec.side(true) {
+                    b_parts.push(curve(r, false)?);
+                    let key = super::seam::boundary_key(r);
+                    valid_refs.push((key.clone(), r.range));
+                    b_keys.push(key);
+                }
+                let a_curve = BoundaryCurve::concatenate(a_parts, false)?;
+                let b_curve = BoundaryCurve::concatenate(b_parts, spec.reverse_b)?;
+                if spec.reverse_b {
+                    b_keys.reverse();
+                }
+                Some((a_curve, b_curve))
+            } else {
+                // Inactive seams, seams on panels deactivated with `sewing: true`, and fully
+                // open zippers emit no compiled stitches, but still participate in structural
+                // ownership validation over `[0, 1]` whenever their curves build cleanly.
+                let mut a_parts = Vec::with_capacity(1 + spec.a_tail.len());
+                let mut a_ok = true;
+                for r in spec.side(false) {
+                    if let Ok(c) = curve(r, false) {
+                        let key = super::seam::boundary_key(r);
+                        valid_refs.push((key.clone(), r.range));
+                        a_keys.push(key);
+                        a_parts.push(c);
+                    } else {
+                        a_ok = false;
+                    }
+                }
+                let mut b_parts = Vec::with_capacity(1 + spec.b_tail.len());
+                let mut b_ok = true;
+                for r in spec.side(true) {
+                    if let Ok(c) = curve(r, false) {
+                        let key = super::seam::boundary_key(r);
+                        valid_refs.push((key.clone(), r.range));
+                        b_keys.push(key);
+                        b_parts.push(c);
+                    } else {
+                        b_ok = false;
+                    }
+                }
+                if a_ok && b_ok {
+                    match (
+                        BoundaryCurve::concatenate(a_parts, false),
+                        BoundaryCurve::concatenate(b_parts, spec.reverse_b),
+                    ) {
+                        (Ok(a_curve), Ok(b_curve)) => {
+                            if spec.reverse_b {
+                                b_keys.reverse();
+                            }
+                            Some((a_curve, b_curve))
+                        }
+                        _ => {
+                            a_keys.clear();
+                            b_keys.clear();
+                            None
+                        }
+                    }
+                } else {
+                    a_keys.clear();
+                    b_keys.clear();
+                    None
+                }
+            };
+            prepared_seams.push(PreparedSeam {
+                seam_idx,
+                is_active,
+                closed,
+                valid_refs,
+                a_keys,
+                b_keys,
+                curves,
+            });
+        }
+        let ownership_inputs: Vec<super::seam::OwnershipSeam<'_>> = prepared_seams
+            .iter()
+            .map(|prep| {
+                let spec = &self.seams[prep.seam_idx];
+                super::seam::OwnershipSeam {
+                    seam_idx: prep.seam_idx,
+                    id: &spec.id,
+                    valid_refs: &prep.valid_refs,
+                    a_keys: &prep.a_keys,
+                    b_keys: &prep.b_keys,
+                    curves: prep.curves.as_ref().map(|(a, b)| (a, b)),
+                    notches: &spec.notches,
+                }
+            })
+            .collect();
+        let ownership = super::seam::validate_ownership(&ownership_inputs);
+        if let Some(err) = ownership.compile_error {
+            return Err(err);
+        }
         struct OwnedActiveSeam<'a> {
             seam_idx: usize,
             a: BoundaryCurve,
@@ -1848,53 +1951,16 @@ impl GarmentTemplate {
             torn: &'a [[f64; 2]],
         }
         let mut active_seams: Vec<OwnedActiveSeam<'_>> = Vec::with_capacity(self.seams.len());
-        let mut owned: std::collections::HashMap<OwnedKey<'_>, Vec<[f64; 2]>> =
-            std::collections::HashMap::with_capacity(self.seams.len() * 2);
-        for (seam_idx, spec) in self.seams.iter().enumerate() {
-            if spec.a_tail.len() >= 128 || spec.b_tail.len() >= 128 {
-                return Err("Sewing side needs 1..128 segments".into());
-            }
-            // Seams of a panel deactivated with its sewing, and seams switched off, stay in the
-            // document only. Record their intervals so later active seams still reject overlaps,
-            // preserving historical compile behaviour.
-            if spec.references().any(|r| unsewn.contains(r.panel.as_str()))
-                || self.inactive_seams.contains(&spec.id)
-            {
-                for r in spec.references() {
-                    owned.entry(owned_key(r)).or_default().push(r.range);
-                }
+        for prep in prepared_seams {
+            if !prep.is_active {
                 continue;
             }
-            // Reject overlapping seam ownership, including sewing an interval to itself.
-            for r in spec.references() {
-                let entry = owned.entry(owned_key(r)).or_default();
-                for other in entry.iter() {
-                    if r.range[0].max(other[0]) < r.range[1].min(other[1]) - 1e-12 {
-                        return Err(format!(
-                            "Overlapping seam ownership on {} {:?}",
-                            r.panel, r.side
-                        ));
-                    }
-                }
-                entry.push(r.range);
-            }
-            // A zipper sews only the share its slider has closed; fully open, nothing.
-            let closed = self.seam_zippers.get(&spec.id).map_or(1., |z| z.closed);
-            if closed <= 1e-9 {
+            let Some((a_curve, b_curve)) = prep.curves else {
                 continue;
-            }
-            let a_curve = BoundaryCurve::concatenate(
-                spec.side(false)
-                    .map(|r| curve(r, false))
-                    .collect::<Result<_, _>>()?,
-                false,
-            )?;
-            let b_curve = BoundaryCurve::concatenate(
-                spec.side(true)
-                    .map(|r| curve(r, false))
-                    .collect::<Result<_, _>>()?,
-                spec.reverse_b,
-            )?;
+            };
+            let seam_idx = prep.seam_idx;
+            let spec = &self.seams[seam_idx];
+            let closed = prep.closed;
             let torn = self.seam_tears.get(&spec.id).map_or(&[][..], |t| t);
             let seam = CompiledSeam::compile_until_ref(spec, &a_curve, &b_curve, closed, torn)?;
             if (seam.lengths[0] - seam.lengths[1]).abs()
@@ -2041,6 +2107,11 @@ impl GarmentTemplate {
             &out.junction_vertices,
             &out.seams,
         );
+        let seam_ids: Vec<&str> = self.seams.iter().map(|s| s.id.as_str()).collect();
+        for cycle in super::seam::closed_redundant_cycles(&active_seam_curves, &seam_ids) {
+            out.warnings
+                .push(super::seam::format_redundant_cycle_warning(&cycle));
+        }
         out.arrangement_positions = out.initial_state.x.clone();
         out.legacy_pins = out.mesh.pins.clone();
         out.authored_holds = vec![false; out.mesh.uv.len()];

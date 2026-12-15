@@ -2,9 +2,14 @@
 //! Two-point Gauss integration on the common partition is exact for linear edges.
 pub mod audit;
 pub(crate) mod exclusions;
+pub(crate) mod ownership;
 pub mod rewrite;
 use crate::{energy::Element, model::Mesh};
 use glam::DVec3;
+pub(crate) use ownership::{
+    BoundaryKey, OwnershipSeam, boundary_key, closed_redundant_cycles,
+    format_redundant_cycle_warning, validate_ownership,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -62,6 +67,12 @@ pub struct SeamSpec {
 /// back and forth between their local solves, so the garment takes longer to come to rest:
 /// four times stiffer leaves under 1 mm but settles more than a second later.
 pub const DEFAULT_SEAM_STIFFNESS: f64 = 50_000.;
+
+/// Maximum distinct cloth layers that may be transitively sewn together at any 1D seam point.
+pub const MAX_LAYERS_PER_POINT: usize = 8;
+
+/// Maximum 1D co-refinement breakpoints permitted on a single canonical mesh edge.
+pub const MAX_CUTS_PER_EDGE: usize = 4096;
 
 impl SeamSpec {
     pub fn side(&self, b: bool) -> impl Iterator<Item = &BoundaryRef> {

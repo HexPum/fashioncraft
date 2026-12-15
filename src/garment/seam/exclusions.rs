@@ -1,14 +1,17 @@
-//! Compiler-owned OGC local seam contact exclusions.
+//! Compiler-owned OGC local seam contact exclusions and shared 1D co-refinement core.
 //!
-//! Step 0 implements the crate-internal `EdgeLink` extraction, per-edge
-//! knot-span-scaled tolerance `eps_alpha(e)`, fast-path overlap detection,
-//! and the Scope (i) 0D `PointKey` union-find accepting an arrangement
-//! `junction_vertices` set. Part (b) 1D shared-stretch co-refinement and
-//! Scope (ii) feed into this same union-find in Step 2.
+//! Step 0 provides `EdgeLink` extraction, per-edge knot-span-scaled tolerance
+//! `eps_alpha(e)`, fast-path overlap detection, and the Scope (i) 0D `PointKey`
+//! union-find accepting an arrangement `junction_vertices` set.
+//! Step 1 adds the shared 1D co-refinement core (`co_refine_1d`, `build_1d_components`,
+//! `extract_cycle_seam_sets`) consumed by `seam::validate_ownership` (Rules 3–4 and
+//! static redundant cycles over `[0, 1]`) and `GarmentTemplate::compile` (closed
+//! redundant-cycle warnings). Part (b) 1D contact exclusions and Scope (ii) feed
+//! into `compute_extra_exclusions` in Step 2.
 
 use super::{BoundaryCurve, CompiledSeam, interpolate};
 use crate::model::Mesh;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) const EPS: f64 = 1e-12;
 const MAX_EPS_ALPHA: f64 = 1e-4;
@@ -42,6 +45,7 @@ pub(crate) struct EdgeLink {
     pub e_b: (usize, usize),
     pub alpha_b: [f64; 2],
     pub upper_is_joint: bool,
+    pub closed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -265,6 +269,10 @@ pub(crate) fn extract_edge_links(
                 .copied()
                 .unwrap_or(false);
             let upper_is_joint = all_joints_s.iter().any(|&js| (s1 - js).abs() <= EPS);
+            let open = seam
+                .torn
+                .iter()
+                .any(|[lo, hi]| sm > lo + EPS && sm < hi - EPS);
 
             min_delta_k
                 .entry(loc_a.edge)
@@ -286,6 +294,7 @@ pub(crate) fn extract_edge_links(
                 e_b: loc_b.edge,
                 alpha_b: loc_b.alpha,
                 upper_is_joint,
+                closed: !open,
             });
         }
     }
@@ -297,12 +306,12 @@ pub(crate) fn extract_edge_links(
     (links, eps_alpha)
 }
 
-/// Returns `true` iff any canonical mesh edge `e` carries two `EdgeLink`s whose intervals
-/// strictly overlap beyond `eps_alpha(e)`.
-pub(crate) fn has_any_edge_overlap(
+/// Returns all canonical mesh edges `e` that carry at least two `EdgeLink`s whose intervals
+/// strictly overlap beyond `eps_alpha(e)` (including intra-seam collinear self-overlaps).
+pub(crate) fn find_overlapping_edges(
     links: &[EdgeLink],
     eps_alpha: &BTreeMap<(usize, usize), f64>,
-) -> bool {
+) -> BTreeSet<(usize, usize)> {
     let mut by_edge: BTreeMap<(usize, usize), Vec<[f64; 2]>> = BTreeMap::new();
     for link in links {
         let [a0, a1] = link.alpha_a;
@@ -316,6 +325,7 @@ pub(crate) fn has_any_edge_overlap(
             .or_default()
             .push([b0.min(b1), b0.max(b1)]);
     }
+    let mut overlapping = BTreeSet::new();
     for (edge, mut spans) in by_edge {
         if spans.len() < 2 {
             continue;
@@ -325,12 +335,388 @@ pub(crate) fn has_any_edge_overlap(
         let mut furthest = spans[0][1];
         for span in &spans[1..] {
             if span[0] < furthest - eps {
-                return true;
+                overlapping.insert(edge);
+                break;
             }
             furthest = furthest.max(span[1]);
         }
     }
-    false
+    overlapping
+}
+
+/// Returns `true` iff any canonical mesh edge `e` carries two `EdgeLink`s whose intervals
+/// strictly overlap beyond `eps_alpha(e)`.
+pub(crate) fn has_any_edge_overlap(
+    links: &[EdgeLink],
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+) -> bool {
+    !find_overlapping_edges(links, eps_alpha).is_empty()
+}
+
+/// Result of 1D co-refinement across overlapping canonical mesh edges.
+pub(crate) struct CorefinedCuts {
+    pub cuts: BTreeMap<(usize, usize), Vec<f64>>,
+    /// Canonical edges whose connected component exceeded `max_cuts_per_edge`.
+    pub overflow_edges: BTreeSet<(usize, usize)>,
+    /// `(seam_idx, leaf_idx, is_b)` for every link endpoint incident to an overflowing component.
+    pub overflow_participants: Vec<(usize, usize, bool)>,
+}
+
+fn mark_overflow_component(
+    start: (usize, usize),
+    links: &[EdgeLink],
+    links_by_edge: &BTreeMap<(usize, usize), Vec<(usize, bool)>>,
+    overflow_edges: &mut BTreeSet<(usize, usize)>,
+    overflow_participants: &mut Vec<(usize, usize, bool)>,
+) {
+    if !overflow_edges.insert(start) {
+        return;
+    }
+    let mut bfs = VecDeque::new();
+    bfs.push_back(start);
+    while let Some(edge) = bfs.pop_front() {
+        let Some(incident) = links_by_edge.get(&edge) else {
+            continue;
+        };
+        for &(link_idx, src_is_b) in incident {
+            let link = &links[link_idx];
+            overflow_participants.push((link.seam_idx, link.leaf_a, false));
+            overflow_participants.push((link.seam_idx, link.leaf_b, true));
+            let opp = if src_is_b { link.e_a } else { link.e_b };
+            if overflow_edges.insert(opp) {
+                bfs.push_back(opp);
+            }
+        }
+    }
+}
+
+/// Propagates 1D breakpoints across `links` starting from `overlapping_edges` until convergence
+/// or until a canonical edge exceeds `max_cuts_per_edge`.
+pub(crate) fn co_refine_1d(
+    links: &[EdgeLink],
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    overlapping_edges: &BTreeSet<(usize, usize)>,
+    max_cuts_per_edge: usize,
+) -> CorefinedCuts {
+    let mut cuts = build_initial_cuts(links, eps_alpha);
+    let mut links_by_edge: BTreeMap<(usize, usize), Vec<(usize, bool)>> = BTreeMap::new();
+    for (idx, link) in links.iter().enumerate() {
+        links_by_edge
+            .entry(link.e_a)
+            .or_default()
+            .push((idx, false));
+        links_by_edge.entry(link.e_b).or_default().push((idx, true));
+    }
+
+    let mut overflow_edges = BTreeSet::new();
+    let mut overflow_participants = Vec::new();
+    let initial_overflow: Vec<(usize, usize)> = cuts
+        .iter()
+        .filter(|(_, edge_cuts)| edge_cuts.len() > max_cuts_per_edge)
+        .map(|(&edge, _)| edge)
+        .collect();
+    for edge in initial_overflow {
+        mark_overflow_component(
+            edge,
+            links,
+            &links_by_edge,
+            &mut overflow_edges,
+            &mut overflow_participants,
+        );
+    }
+
+    let mut queue: VecDeque<((usize, usize), f64)> = VecDeque::new();
+    for &edge in overlapping_edges {
+        if overflow_edges.contains(&edge) {
+            continue;
+        }
+        if let Some(edge_cuts) = cuts.get(&edge) {
+            for &c in edge_cuts {
+                queue.push_back((edge, c));
+            }
+        }
+    }
+
+    while let Some((e, alpha)) = queue.pop_front() {
+        if overflow_edges.contains(&e) {
+            continue;
+        }
+        let eps_src = eps_alpha.get(&e).copied().unwrap_or(EPS);
+        let Some(incident) = links_by_edge.get(&e) else {
+            continue;
+        };
+        for &(link_idx, src_is_b) in incident {
+            let link = &links[link_idx];
+            let (src_alpha, e_opp, dst_alpha) = if src_is_b {
+                (link.alpha_b, link.e_a, link.alpha_a)
+            } else {
+                (link.alpha_a, link.e_b, link.alpha_b)
+            };
+            if overflow_edges.contains(&e_opp) {
+                continue;
+            }
+            let src_lo = src_alpha[0].min(src_alpha[1]);
+            let src_hi = src_alpha[0].max(src_alpha[1]);
+            if alpha <= src_lo + eps_src || alpha >= src_hi - eps_src {
+                continue;
+            }
+            let denom = src_alpha[1] - src_alpha[0];
+            if denom.abs() <= eps_src {
+                continue;
+            }
+            let theta = (alpha - src_alpha[0]) / denom;
+            let raw_beta = dst_alpha[0] + theta * (dst_alpha[1] - dst_alpha[0]);
+            let eps_opp = eps_alpha.get(&e_opp).copied().unwrap_or(EPS);
+            let beta = snap_alpha(raw_beta, eps_opp);
+
+            let Some(opp_cuts) = cuts.get_mut(&e_opp) else {
+                continue;
+            };
+            let pos = opp_cuts.partition_point(|&c| c < beta);
+            let already_present = (pos > 0 && (beta - opp_cuts[pos - 1]).abs() <= eps_opp)
+                || (pos < opp_cuts.len() && (opp_cuts[pos] - beta).abs() <= eps_opp);
+            if !already_present {
+                opp_cuts.insert(pos, beta);
+                if opp_cuts.len() > max_cuts_per_edge {
+                    mark_overflow_component(
+                        e_opp,
+                        links,
+                        &links_by_edge,
+                        &mut overflow_edges,
+                        &mut overflow_participants,
+                    );
+                    break;
+                }
+                queue.push_back((e_opp, beta));
+            }
+        }
+    }
+
+    overflow_participants.sort_unstable();
+    overflow_participants.dedup();
+    CorefinedCuts {
+        cuts,
+        overflow_edges,
+        overflow_participants,
+    }
+}
+
+/// One connected component of the 1D sub-interval correspondence graph.
+pub(crate) struct Component1d {
+    /// Canonical edge `(v_min, v_max)` for each sub-interval in this component.
+    pub sub_edges: Vec<(usize, usize)>,
+    /// Deduplicated undirected edges `(local_u, local_v, seam_idx)` linking sub-intervals.
+    pub graph_edges: Vec<(usize, usize, usize)>,
+    /// Deduplicated `(seam_idx, leaf_idx, is_b)` participating in this component.
+    pub participants: Vec<(usize, usize, bool)>,
+}
+
+/// Builds connected components of the 1D sub-interval union-find over non-overflowing edges.
+/// When `closed_only` is `true`, only links with `link.closed == true` are unioned.
+pub(crate) fn build_1d_components(
+    links: &[EdgeLink],
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    corefined: &CorefinedCuts,
+    closed_only: bool,
+) -> Vec<Component1d> {
+    let mut uf = DisjointSet::new();
+    let mut sub_id_map: BTreeMap<((usize, usize), usize), usize> = BTreeMap::new();
+    let mut all_sub_edges: Vec<(usize, usize)> = Vec::new();
+
+    for (&edge, edge_cuts) in &corefined.cuts {
+        if corefined.overflow_edges.contains(&edge) {
+            continue;
+        }
+        let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
+        for j in 0..edge_cuts.len().saturating_sub(1) {
+            if edge_cuts[j + 1] - edge_cuts[j] > eps {
+                let id = uf.push();
+                sub_id_map.insert((edge, j), id);
+                all_sub_edges.push(edge);
+            }
+        }
+    }
+
+    let mut sub_participants: Vec<Vec<(usize, usize, bool)>> =
+        vec![Vec::new(); all_sub_edges.len()];
+    let mut raw_edges: Vec<(usize, usize, usize)> = Vec::new();
+
+    for link in links {
+        if closed_only && !link.closed {
+            continue;
+        }
+        if corefined.overflow_edges.contains(&link.e_a)
+            || corefined.overflow_edges.contains(&link.e_b)
+        {
+            continue;
+        }
+        let eps_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
+        let eps_b = eps_alpha.get(&link.e_b).copied().unwrap_or(EPS);
+        let (Some(cuts_a), Some(cuts_b)) =
+            (corefined.cuts.get(&link.e_a), corefined.cuts.get(&link.e_b))
+        else {
+            continue;
+        };
+        if cuts_a.len() < 2 || cuts_b.len() < 2 {
+            continue;
+        }
+        let [a0, a1] = link.alpha_a;
+        let [b0, b1] = link.alpha_b;
+        let a_lo = a0.min(a1);
+        let a_hi = a0.max(a1);
+        let span_a = a1 - a0;
+        let span_b = b1 - b0;
+        if span_a.abs() <= eps_a {
+            continue;
+        }
+        let scale = span_b.abs() / span_a.abs();
+
+        for j in 0..cuts_a.len() - 1 {
+            let c0 = cuts_a[j];
+            let c1 = cuts_a[j + 1];
+            if c0 < a_lo - eps_a || c1 > a_hi + eps_a {
+                continue;
+            }
+            let width_a = c1 - c0;
+            if width_a <= eps_a || width_a * scale <= eps_b {
+                continue;
+            }
+            let alpha_m = 0.5 * (c0 + c1);
+            let theta = (alpha_m - a0) / span_a;
+            let beta_m = b0 + theta * span_b;
+            let pos = cuts_b.partition_point(|&c| c <= beta_m);
+            let j_b = pos.saturating_sub(1).min(cuts_b.len() - 2);
+            if let (Some(&id_a), Some(&id_b)) = (
+                sub_id_map.get(&(link.e_a, j)),
+                sub_id_map.get(&(link.e_b, j_b)),
+            ) {
+                uf.union(id_a, id_b);
+                sub_participants[id_a].push((link.seam_idx, link.leaf_a, false));
+                sub_participants[id_b].push((link.seam_idx, link.leaf_b, true));
+                raw_edges.push((id_a, id_b, link.seam_idx));
+            }
+        }
+    }
+
+    let mut comp_nodes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for id in 0..all_sub_edges.len() {
+        let root = uf.find(id);
+        comp_nodes.entry(root).or_default().push(id);
+    }
+
+    let mut comp_edges: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for (u, v, seam_idx) in raw_edges {
+        let root = uf.find(u);
+        comp_edges.entry(root).or_default().push((u, v, seam_idx));
+    }
+
+    let mut out = Vec::new();
+    for (root, nodes) in comp_nodes {
+        let Some(edges_raw) = comp_edges.remove(&root) else {
+            continue;
+        };
+        let mut local_index: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut sub_edges = Vec::with_capacity(nodes.len());
+        let mut participants = Vec::new();
+        for (local_id, &global_id) in nodes.iter().enumerate() {
+            local_index.insert(global_id, local_id);
+            sub_edges.push(all_sub_edges[global_id]);
+            participants.extend_from_slice(&sub_participants[global_id]);
+        }
+        participants.sort_unstable();
+        participants.dedup();
+
+        let mut graph_edges: Vec<(usize, usize, usize)> = edges_raw
+            .into_iter()
+            .map(|(u, v, seam_idx)| {
+                let lu = local_index[&u];
+                let lv = local_index[&v];
+                (lu.min(lv), lu.max(lv), seam_idx)
+            })
+            .collect();
+        graph_edges.sort_unstable();
+        graph_edges.dedup();
+
+        out.push(Component1d {
+            sub_edges,
+            graph_edges,
+            participants,
+        });
+    }
+    out
+}
+
+/// Extracts canonical sorted seam-ID lists for every simple cycle block inside a valid
+/// 1D component (ignoring tree leaves and bridges attached to the cycle).
+pub(crate) fn extract_cycle_seam_sets(comp: &Component1d, seam_ids: &[&str]) -> Vec<Vec<String>> {
+    let n = comp.sub_edges.len();
+    if n < 2 || comp.graph_edges.len() < n {
+        return Vec::new();
+    }
+    // An edge (u, v) lies on a simple cycle iff u and v remain connected without that edge.
+    let mut cycle_edge_indices = Vec::new();
+    let mut visited = vec![false; n];
+    let mut stack = Vec::with_capacity(n);
+    for (skip_idx, &(u, v, _)) in comp.graph_edges.iter().enumerate() {
+        if u == v {
+            cycle_edge_indices.push(skip_idx);
+            continue;
+        }
+        visited.fill(false);
+        stack.clear();
+        visited[u] = true;
+        stack.push(u);
+        let mut reachable = false;
+        while let Some(cur) = stack.pop() {
+            if cur == v {
+                reachable = true;
+                break;
+            }
+            for (idx, &(a, b, _)) in comp.graph_edges.iter().enumerate() {
+                if idx == skip_idx {
+                    continue;
+                }
+                let next = if a == cur {
+                    b
+                } else if b == cur {
+                    a
+                } else {
+                    continue;
+                };
+                if !visited[next] {
+                    visited[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        if reachable {
+            cycle_edge_indices.push(skip_idx);
+        }
+    }
+    if cycle_edge_indices.is_empty() {
+        return Vec::new();
+    }
+    let mut uf = DisjointSet::new();
+    for _ in 0..n {
+        uf.push();
+    }
+    for &idx in &cycle_edge_indices {
+        let (u, v, _) = comp.graph_edges[idx];
+        uf.union(u, v);
+    }
+    let mut groups: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for &idx in &cycle_edge_indices {
+        let (u, _, seam_idx) = comp.graph_edges[idx];
+        let root = uf.find(u);
+        if let Some(&id) = seam_ids.get(seam_idx) {
+            groups.entry(root).or_default().insert(id.to_string());
+        }
+    }
+    groups
+        .into_values()
+        .filter(|ids| ids.len() >= 2)
+        .map(|ids| ids.into_iter().collect())
+        .collect()
 }
 
 fn build_tri_neighbors(mesh: &Mesh) -> Vec<Vec<usize>> {
