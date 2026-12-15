@@ -121,7 +121,35 @@ fn edit_json(
 fn open_bytes(dir: &Path, bytes: &[u8]) -> Result<fcraft::Opened, String> {
     let path = dir.join("edited.fcraft");
     fs::write(&path, bytes).unwrap();
-    fcraft::open(&path)
+    open_archive(&path)
+}
+
+/// Where these tests' archives extract: inside the test's own temporary folder, never the
+/// user's data folder.
+fn extraction_root(path: &Path) -> PathBuf {
+    path.parent().unwrap().join("opened")
+}
+
+/// [`fcraft::open`], below [`extraction_root`]. The folder's lock is released at once so the
+/// test's temporary folder can be removed on every system.
+fn open_archive(path: &Path) -> Result<fcraft::Opened, String> {
+    let root = extraction_root(path);
+    let opened = fcraft::open_in(path, &root);
+    fcraft::release_extractions_in(&root);
+    opened
+}
+
+/// [`FittingProject::load_with_warnings`], with archives opened by [`open_archive`].
+fn load_with_warnings(path: &Path) -> Result<(FittingProject, Vec<String>), String> {
+    if fcraft::is_archive_path(path) {
+        open_archive(path).map(|o| (o.project, o.warnings))
+    } else {
+        FittingProject::load_with_warnings(path)
+    }
+}
+
+fn load(path: &Path) -> Result<FittingProject, String> {
+    load_with_warnings(path).map(|(project, _)| project)
 }
 
 fn contains_ci(haystack: &[u8], needle: &str) -> bool {
@@ -192,7 +220,7 @@ fn round_trip_gives_the_same_project_and_a_bit_identical_cache() {
     assert_eq!(&first[30..38], b"mimetype");
     assert_eq!(&first[38..70], fcraft::MIMETYPE.as_bytes());
 
-    let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+    let (loaded, warnings) = load_with_warnings(&file).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let (a, b) = (p.state.as_ref().unwrap(), loaded.state.as_ref().unwrap());
     assert_eq!(a.time.to_bits(), b.time.to_bits());
@@ -218,7 +246,7 @@ fn round_trip_gives_the_same_project_and_a_bit_identical_cache() {
     // Converting to loose JSON and back keeps it too.
     let json = dir.path().join("loose.json");
     loaded.save(&json).unwrap();
-    let back = FittingProject::load(&json).unwrap();
+    let back = load(&json).unwrap();
     assert_eq!(comparable(back), comparable(p));
 }
 
@@ -326,7 +354,7 @@ fn an_archive_without_cache_opens_without_a_state() {
         .map(|(n, _)| n)
         .collect();
     assert!(!names.iter().any(|n| n.starts_with("cache/")), "{names:?}");
-    let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+    let (loaded, warnings) = load_with_warnings(&file).unwrap();
     assert!(loaded.state.is_none() && warnings.is_empty());
     loaded.compile().unwrap();
 }
@@ -539,7 +567,7 @@ fn provenance_is_kept_derived_on_save_and_outside_the_drape_signature() {
     p.template.fabrics[0].provenance = Some(FabricProvenance::preset("cotton"));
     let file = dir.path().join("provenance.json");
     p.save(&file).unwrap();
-    let loaded = FittingProject::load(&file).unwrap();
+    let loaded = load(&file).unwrap();
     assert_eq!(
         loaded.template.fabrics[0].provenance,
         Some(FabricProvenance::preset("cotton"))
@@ -592,7 +620,7 @@ fn a_drape_signed_under_a_legacy_tag_still_verifies_in_loose_json() {
         value["template"]["format"] = (*tag).into();
         value["mesh_signature"] = signature.into();
         fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
-        let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+        let (loaded, warnings) = load_with_warnings(&file).unwrap();
         assert_eq!(warnings, [fitting::LEGACY_DOCUMENT_WARNING]);
         assert_eq!(loaded.template.format, TEMPLATE_FORMAT);
         let scene = loaded.compile().unwrap();
@@ -600,7 +628,7 @@ fn a_drape_signed_under_a_legacy_tag_still_verifies_in_loose_json() {
         // In an archive the old signature no longer counts: the drape is dropped, not fatal.
         let archive = dir.path().join("converted.fcraft");
         loaded.save(&archive).unwrap();
-        assert!(FittingProject::load(&archive).unwrap().state.is_some());
+        assert!(load(&archive).unwrap().state.is_some());
         let mut e = entries(&fs::read(&archive).unwrap());
         edit_json(&mut e, "cache/state.json", |v| {
             v["mesh_signature"] = signature_of(&loaded, tag).into()
@@ -660,7 +688,7 @@ fn historical_templates_open_and_save_with_fashioncraft_names_only() {
                 let out = dir.path().join(format!("{stem}.{extension}"));
                 p.save(&out).unwrap();
                 assert_no_legacy_bytes(&out);
-                FittingProject::load(&out).unwrap().compile().unwrap();
+                load(&out).unwrap().compile().unwrap();
             }
         }
     }
@@ -678,7 +706,7 @@ fn projects_saved_by_earlier_builds_open_keep_their_drape_and_convert_on_save() 
         let source = root.join(folder).join("fitting-project.json");
         let text = fs::read_to_string(&source).unwrap();
         assert!(text.contains(&format!("\"{tag}\"")), "{folder}");
-        let (loaded, warnings) = FittingProject::load_with_warnings(&source).unwrap();
+        let (loaded, warnings) = load_with_warnings(&source).unwrap();
         assert_eq!(warnings, [fitting::LEGACY_DOCUMENT_WARNING], "{folder}");
         assert!(
             loaded.state.is_some(),
@@ -695,7 +723,7 @@ fn projects_saved_by_earlier_builds_open_keep_their_drape_and_convert_on_save() 
                 .join(format!("converted-{}.{extension}", tag.len()));
             loaded.save(&out).unwrap();
             assert_no_legacy_bytes(&out);
-            let (again, warnings) = FittingProject::load_with_warnings(&out).unwrap();
+            let (again, warnings) = load_with_warnings(&out).unwrap();
             assert!(warnings.is_empty(), "{folder}.{extension}: {warnings:?}");
             assert_eq!(
                 &again.compile().unwrap().state.x,
@@ -782,8 +810,8 @@ fn stricter_archive_rules_hold() {
     assert!(error.contains("damaged or incomplete"), "{error}");
 
     // Two opens never share a folder.
-    let a = FittingProject::load(&file).unwrap();
-    let b = FittingProject::load(&file).unwrap();
+    let a = load(&file).unwrap();
+    let b = load(&file).unwrap();
     assert_ne!(a.avatar_path.parent(), b.avatar_path.parent());
     #[cfg(unix)]
     {
@@ -976,7 +1004,7 @@ fn a_measured_fabric_keeps_its_measurements_in_json_and_in_an_archive() {
         saved["measurement_sha256"],
         fashioncraft::garment::template::canonical_sha256(&measurements)
     );
-    let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+    let (loaded, warnings) = load_with_warnings(&file).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(
         loaded.template.fabrics[0].provenance,
@@ -994,7 +1022,7 @@ fn a_measured_fabric_keeps_its_measurements_in_json_and_in_an_archive() {
         value["template"]["fabrics"][0]["provenance"]["measurements"],
         serde_json::to_value(&measurements).unwrap()
     );
-    let (opened, warnings) = FittingProject::load_with_warnings(&archive).unwrap();
+    let (opened, warnings) = load_with_warnings(&archive).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(opened.template.fabrics[0].provenance, Some(provenance));
     assert!(opened.state.is_some());
@@ -1021,7 +1049,7 @@ fn hash_only_provenance_still_loads_and_a_mismatch_only_warns() {
     rewrite(&|v| {
         v.as_object_mut().unwrap().remove("measurements");
     });
-    let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+    let (loaded, warnings) = load_with_warnings(&file).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let Some(FabricProvenance::Measured {
         measurements: None,
@@ -1047,7 +1075,7 @@ fn hash_only_provenance_still_loads_and_a_mismatch_only_warns() {
     // Measurements that no longer match their hash: the file opens, the fabric keeps its
     // values and its drape, and opening warns once.
     rewrite(&|v| v["measurements"]["gsm"] = serde_json::json!(999.0));
-    let (loaded, warnings) = FittingProject::load_with_warnings(&file).unwrap();
+    let (loaded, warnings) = load_with_warnings(&file).unwrap();
     assert_eq!(warnings, [fitting::measurements_warning(&name)]);
     assert_eq!(loaded.template.fabrics[0].properties, fitted);
     assert!(
@@ -1071,4 +1099,455 @@ fn hash_only_provenance_still_loads_and_a_mismatch_only_warns() {
     assert_eq!(opened.warnings, [fitting::measurements_warning(&name)]);
     assert_eq!(opened.project.template.fabrics[0].properties, fitted);
     assert!(opened.project.state.is_some());
+}
+
+/// The `fashioncraft-open-*` folders below `root`.
+fn extraction_folders(root: &Path) -> Vec<PathBuf> {
+    let Ok(items) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    items
+        .flatten()
+        .map(|i| i.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(fcraft::EXTRACTION_PREFIX))
+        })
+        .collect()
+}
+
+/// Writes `value` over a field of `name`'s local header (offset `local` from its signature)
+/// and of its central-directory record (offset `central`), wherever one is given.
+fn patch_header(
+    bytes: &mut [u8],
+    name: &str,
+    local: Option<usize>,
+    central: Option<usize>,
+    value: &[u8],
+) {
+    let n = name.as_bytes();
+    let u16_at = |b: &[u8], i: usize| usize::from(u16::from_le_bytes([b[i], b[i + 1]]));
+    let mut patched = 0;
+    for i in 0..bytes.len().saturating_sub(46 + n.len()) {
+        let at = |sig: [u8; 4], name_len: usize, name_at: usize| {
+            bytes[i..i + 4] == sig
+                && u16_at(bytes, i + name_len) == n.len()
+                && &bytes[i + name_at..i + name_at + n.len()] == n
+        };
+        let target = if local.is_some() && at([0x50, 0x4b, 0x03, 0x04], 26, 30) {
+            local
+        } else if central.is_some() && at([0x50, 0x4b, 0x01, 0x02], 28, 46) {
+            central
+        } else {
+            None
+        };
+        if let Some(offset) = target {
+            bytes[i + offset..i + offset + value.len()].copy_from_slice(value);
+            patched += 1;
+        }
+    }
+    assert!(patched > 0, "no header of {name}");
+}
+
+fn avatar_entry(e: &[(String, Vec<u8>)]) -> String {
+    e.iter()
+        .map(|(n, _)| n.clone())
+        .find(|n| n.starts_with("assets/avatar-") && n.ends_with(".obj"))
+        .unwrap()
+}
+
+#[test]
+fn a_failed_open_leaves_no_folder_and_a_successful_one_leaves_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.fcraft");
+    project_with_state(dir.path()).save(&file).unwrap();
+    let original = entries(&fs::read(&file).unwrap());
+    let root = dir.path().join("root");
+
+    // Refused after its assets were already extracted: a path the archive does not hold.
+    let mut e = original.clone();
+    edit_json(&mut e, "project.json", |v| {
+        v["board_background"] = serde_json::json!({
+            "path": "assets/missing.png", "origin_m": [0.0, 0.0], "width_m": 1.0, "opacity": 0.5
+        })
+    });
+    rehash(&mut e);
+    let broken = dir.path().join("broken.fcraft");
+    fs::write(&broken, build(&e)).unwrap();
+    let error = fcraft::open_in(&broken, &root).err().unwrap();
+    assert!(error.contains("not in the archive"), "{error}");
+    // Refused half-way through extracting: a damaged asset.
+    let mut e = original.clone();
+    let avatar = avatar_entry(&e);
+    e.iter_mut().find(|(n, _)| *n == avatar).unwrap().1[3] ^= 1;
+    fs::write(&broken, build(&e)).unwrap();
+    assert!(fcraft::open_in(&broken, &root).is_err());
+    assert_eq!(extraction_folders(&root), Vec::<PathBuf>::new());
+
+    let opened = fcraft::open_in(&file, &root).unwrap();
+    assert_eq!(
+        extraction_folders(&root),
+        std::slice::from_ref(&opened.folder)
+    );
+    assert!(opened.project.avatar_path.starts_with(&opened.folder));
+    fcraft::release_extractions_in(&root);
+}
+
+#[test]
+fn saving_still_works_when_the_extracted_files_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.fcraft");
+    let p = project_with_state(dir.path());
+    p.save(&file).unwrap();
+    let root = dir.path().join("root");
+    let opened = fcraft::open_in(&file, &root).unwrap();
+    // A cleaning tool takes the extracted files while the project is open.
+    fs::remove_dir_all(opened.folder.join("assets")).unwrap();
+    assert!(!opened.project.avatar_path.exists());
+
+    let archive = dir.path().join("again.fcraft");
+    opened.project.save(&archive).unwrap();
+    let json = dir.path().join("again.json");
+    opened.project.save(&json).unwrap();
+    for saved in [&archive, &json] {
+        let back = load(saved).unwrap();
+        assert_eq!(fs::read_to_string(&back.avatar_path).unwrap(), BOX_OBJ);
+        assert!(back.state.is_some());
+    }
+
+    // With the archive gone too, saving says what happened instead of writing a broken file.
+    fs::remove_dir_all(opened.folder.join("assets")).unwrap();
+    fs::remove_file(&file).unwrap();
+    let error = opened
+        .project
+        .save(&dir.path().join("lost.json"))
+        .err()
+        .unwrap();
+    assert!(error.contains("cannot be restored"), "{error}");
+    fcraft::release_extractions_in(&root);
+}
+
+#[test]
+fn stale_extraction_folders_are_removed_unless_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let file = dir.path().join("source.fcraft");
+    project_with_state(dir.path()).save(&file).unwrap();
+    let ours = fcraft::open_in(&file, &root).unwrap().folder;
+    let left = root.join(format!("{}left", fcraft::EXTRACTION_PREFIX));
+    fs::create_dir_all(left.join("assets")).unwrap();
+    fs::write(left.join(".in-use"), b"").unwrap();
+    let busy = root.join(format!("{}busy", fcraft::EXTRACTION_PREFIX));
+    fs::create_dir_all(&busy).unwrap();
+    let held = fs::File::create(busy.join(".in-use")).unwrap();
+    held.try_lock().unwrap();
+    let other = root.join("someone-else");
+    fs::create_dir_all(&other).unwrap();
+
+    let removed = fcraft::remove_stale_extractions(&root, std::time::Duration::ZERO);
+    assert_eq!(removed, 1);
+    assert!(!left.exists());
+    assert!(busy.exists() && ours.exists() && other.exists());
+    // Recent folders stay whatever their state.
+    drop(held);
+    assert_eq!(
+        fcraft::remove_stale_extractions(&root, fcraft::STALE_EXTRACTION),
+        0
+    );
+    fcraft::release_extractions_in(&root);
+}
+
+#[test]
+fn unreadable_provenance_and_manifest_extras_do_not_stop_an_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_with_state(dir.path());
+    let name = p.template.fabrics[0].name.clone();
+    let file = dir.path().join("source.json");
+    p.save(&file).unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+
+    // A kind a later version may add: the file opens, says so, and the fabric's source is
+    // unknown from then on.
+    let mut value = original.clone();
+    value["template"]["fabrics"][0]["provenance"] =
+        serde_json::json!({"kind": "lab_tested", "lab": "somewhere", "report": 7});
+    fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+    let (loaded, warnings) = load_with_warnings(&file).unwrap();
+    assert_eq!(warnings, [fitting::unrecognized_provenance_warning(&name)]);
+    assert_eq!(loaded.template.fabrics[0].provenance, None);
+    assert!(loaded.state.is_some());
+    let out = dir.path().join("out.json");
+    loaded.save(&out).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert!(json["template"]["fabrics"][0].get("provenance").is_none());
+
+    // A field a later version may add to a known kind is ignored.
+    let mut value = original.clone();
+    value["template"]["fabrics"][0]["provenance"] =
+        serde_json::json!({"kind": "preset", "preset": "cotton", "edited": false, "lot": "A7"});
+    fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+    let (loaded, warnings) = load_with_warnings(&file).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        loaded.template.fabrics[0].provenance,
+        Some(FabricProvenance::preset("cotton"))
+    );
+
+    // The same inside an archive.
+    let archive = dir.path().join("source.fcraft");
+    p.save(&archive).unwrap();
+    let mut e = entries(&fs::read(&archive).unwrap());
+    edit_json(&mut e, "project.json", |v| {
+        v["template"]["fabrics"][0]["provenance"] = serde_json::json!({"kind": "lab_tested"})
+    });
+    // Descriptive manifest parts are optional; a listed entry still needs its hash.
+    edit_json(&mut e, "manifest.json", |v| {
+        let m = v.as_object_mut().unwrap();
+        m.remove("writer");
+        m.remove("axes");
+        m["units"] = serde_json::json!({"length": "m"});
+    });
+    rehash(&mut e);
+    let opened = open_bytes(dir.path(), &build(&e)).unwrap();
+    assert_eq!(
+        opened.warnings,
+        [fitting::unrecognized_provenance_warning(&name)]
+    );
+    assert!(opened.project.state.is_some());
+    edit_json(&mut e, "manifest.json", |v| {
+        v["entries"]["project.json"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sha256");
+    });
+    let error = open_bytes(dir.path(), &build(&e)).err().unwrap();
+    assert!(error.contains("manifest.json is not valid"), "{error}");
+}
+
+#[test]
+fn unsafe_paths_in_the_manifest_or_the_project_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.fcraft");
+    project_with_state(dir.path()).save(&file).unwrap();
+    let original = entries(&fs::read(&file).unwrap());
+    for bad in ["/etc/passwd", "assets/../x", "../x"] {
+        // As a manifest key.
+        let mut e = original.clone();
+        edit_json(&mut e, "manifest.json", |v| {
+            v["entries"][bad] = serde_json::json!({"role": "asset", "bytes": 1, "sha256": "00"})
+        });
+        let error = open_bytes(dir.path(), &build(&e)).err().unwrap();
+        assert!(error.contains("unsafe entry"), "{bad}: {error}");
+        // As the avatar's path and as another file's path in project.json.
+        for field in ["avatar_path", "board_background"] {
+            let mut e = original.clone();
+            edit_json(&mut e, "project.json", |v| {
+                v[field] = if field == "avatar_path" {
+                    bad.into()
+                } else {
+                    serde_json::json!({
+                        "path": bad, "origin_m": [0.0, 0.0], "width_m": 1.0, "opacity": 0.5
+                    })
+                }
+            });
+            rehash(&mut e);
+            let error = open_bytes(dir.path(), &build(&e)).err().unwrap();
+            assert!(error.contains("unsafe entry"), "{bad} in {field}: {error}");
+        }
+    }
+    // A path inside assets/ the archive does not hold.
+    let mut e = original.clone();
+    edit_json(&mut e, "project.json", |v| {
+        v["board_background"] = serde_json::json!({
+            "path": "assets/not-here.png", "origin_m": [0.0, 0.0], "width_m": 1.0, "opacity": 0.5
+        })
+    });
+    rehash(&mut e);
+    let error = open_bytes(dir.path(), &build(&e)).err().unwrap();
+    assert!(error.contains("not in the archive"), "{error}");
+}
+
+#[test]
+fn entry_headers_that_lie_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.fcraft");
+    project_with_state(dir.path()).save(&file).unwrap();
+    let original = entries(&fs::read(&file).unwrap());
+    let avatar = avatar_entry(&original);
+    let good = build(&original);
+
+    // A deflate stream that expands past the size its headers declare.
+    let declared = 50u32;
+    let mut e = original.clone();
+    let data = e.iter().find(|(n, _)| *n == avatar).unwrap().1.clone();
+    assert!(data.len() > declared as usize * 2);
+    edit_json(&mut e, "manifest.json", |v| {
+        v["entries"][&avatar] = serde_json::json!({
+            "role": "asset",
+            "bytes": declared,
+            "sha256": sha256_hex(&data[..declared as usize]),
+        })
+    });
+    let mut bytes = build(&e);
+    patch_header(
+        &mut bytes,
+        &avatar,
+        Some(22),
+        Some(24),
+        &declared.to_le_bytes(),
+    );
+    let error = open_bytes(dir.path(), &bytes).err().unwrap();
+    assert!(
+        error.contains(&avatar) && error.contains("corrupt"),
+        "{error}"
+    );
+
+    // A central-directory size past the entry limit, refused before anything is read.
+    let mut bytes = good.clone();
+    let huge = u32::try_from(fcraft::MAX_ENTRY_BYTES + 1).unwrap();
+    patch_header(&mut bytes, &avatar, None, Some(24), &huge.to_le_bytes());
+    let error = open_bytes(dir.path(), &bytes).err().unwrap();
+    assert!(error.contains("limits"), "{error}");
+
+    // Encrypted, and a compression FashionCraft does not read.
+    let mut bytes = good.clone();
+    patch_header(&mut bytes, &avatar, Some(6), Some(8), &1u16.to_le_bytes());
+    let error = open_bytes(dir.path(), &bytes).err().unwrap();
+    assert!(error.contains("encrypted"), "{error}");
+    let mut bytes = good.clone();
+    patch_header(&mut bytes, &avatar, Some(8), Some(10), &12u16.to_le_bytes());
+    let error = open_bytes(dir.path(), &bytes).err().unwrap();
+    assert!(error.contains("unsupported compression"), "{error}");
+}
+
+#[test]
+fn the_mimetype_must_be_first_stored_and_exact() {
+    use zip::{CompressionMethod, write::SimpleFileOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.fcraft");
+    project_with_state(dir.path()).save(&file).unwrap();
+    let original = entries(&fs::read(&file).unwrap());
+    let not_ours = |bytes: &[u8]| {
+        let error = open_bytes(dir.path(), bytes).err().unwrap();
+        assert!(
+            error.contains("not a FashionCraft project archive")
+                || error.contains("damaged or incomplete"),
+            "{error}"
+        );
+    };
+    // Deflated.
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in &original {
+        zip.start_file(
+            name.as_str(),
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    not_ours(&zip.finish().unwrap().into_inner());
+    // The right type with something after it.
+    let mut e = original.clone();
+    e[0].1 = format!("{}x", fcraft::MIMETYPE).into_bytes();
+    not_ours(&build(&e));
+    // Not at the start of the file.
+    let mut bytes = b"PK-junk-".to_vec();
+    bytes.extend(build(&original));
+    not_ours(&bytes);
+}
+
+#[test]
+fn the_cache_is_raw_little_endian_and_a_bad_one_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = project_with_state(dir.path());
+    let file = dir.path().join("source.fcraft");
+    p.save(&file).unwrap();
+    let original = entries(&fs::read(&file).unwrap());
+    let get = |name: &str| original.iter().find(|(n, _)| n == name).unwrap().1.clone();
+    let state = p.state.as_ref().unwrap();
+    let little_endian: Vec<u8> = state
+        .x
+        .iter()
+        .flat_map(|p| [p.x, p.y, p.z])
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    assert_eq!(get("cache/x.f64"), little_endian);
+    let v: Vec<u8> = state
+        .v
+        .iter()
+        .flat_map(|p| [p.x, p.y, p.z])
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    assert_eq!(get("cache/v.f64"), v);
+
+    let dropped = |e: Vec<(String, Vec<u8>)>, why: &str| {
+        let opened = open_bytes(dir.path(), &build(&e)).unwrap();
+        assert!(opened.project.state.is_none(), "{why}");
+        assert!(
+            opened.warnings.iter().any(|w| w.contains("dropped")),
+            "{why}: {:?}",
+            opened.warnings
+        );
+        opened.project.compile().unwrap();
+    };
+    // One vertex short.
+    let mut e = original.clone();
+    e.iter_mut()
+        .find(|(n, _)| n == "cache/x.f64")
+        .unwrap()
+        .1
+        .truncate(little_endian.len() - 24);
+    rehash(&mut e);
+    dropped(e, "short");
+    // A NaN, consistently hashed.
+    let mut e = original.clone();
+    e.iter_mut().find(|(n, _)| n == "cache/x.f64").unwrap().1[..8]
+        .copy_from_slice(&f64::NAN.to_le_bytes());
+    rehash(&mut e);
+    dropped(e, "non-finite");
+    // A vertex count that disagrees with the arrays and the mesh.
+    let mut e = original.clone();
+    edit_json(&mut e, "cache/state.json", |v| {
+        v["vertex_count"] = (state.x.len() + 1).into()
+    });
+    rehash(&mut e);
+    dropped(e, "vertex count");
+    // The positions missing altogether.
+    let mut e: Vec<_> = original
+        .iter()
+        .filter(|(n, _)| n != "cache/x.f64")
+        .cloned()
+        .collect();
+    edit_json(&mut e, "manifest.json", |v| {
+        v["entries"].as_object_mut().unwrap().remove("cache/x.f64");
+    });
+    dropped(e, "missing");
+}
+
+/// The machine's name as the operating system reports it, not only as the environment says.
+fn host_name() -> Option<String> {
+    let out = std::process::Command::new("hostname").output().ok()?;
+    let name = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (name.len() >= 4).then_some(name)
+}
+
+#[test]
+fn the_archive_holds_no_host_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.fcraft");
+    project_with_state(dir.path()).save(&file).unwrap();
+    let bytes = fs::read(&file).unwrap();
+    let Some(host) = host_name() else {
+        return;
+    };
+    let short = host.split('.').next().unwrap_or(&host).to_owned();
+    for name in [host, short].into_iter().filter(|n| n.len() >= 4) {
+        for (entry, data) in entries(&bytes)
+            .into_iter()
+            .chain([("archive".into(), bytes.clone())])
+        {
+            assert!(!contains_ci(&data, &name), "{entry} contains the host name");
+        }
+    }
 }

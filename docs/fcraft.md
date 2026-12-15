@@ -201,9 +201,13 @@ Manifest fields:
   `format_version` with an acceptable `min_reader_version` opens; additions of that kind may
   only be new entries or new manifest keys, never new fields inside `project.json`, which stays
   strict (`deny_unknown_fields`).
+- `writer`, `units` and `axes` are descriptive. Each may be missing, whole or field by field;
+  a missing field reads as this build's value (format version 1 has only these units and axes).
 - `entries` lists every entry except `mimetype` and `manifest.json`. Roles: `project`, `cache`,
-  `cache-view`, `asset`, `preview`. Readers ignore unknown manifest keys, unknown roles and
-  archive entries not listed in `entries`. Unknown entries are still subject to the path and
+  `cache-view`, `asset`, `preview`. Each entry needs `role`, `bytes` and `sha256`: a listed
+  payload without its size and hash cannot be verified, and the manifest is refused. Readers
+  ignore unknown manifest keys (top level and inside entries), unknown roles and archive entries
+  not listed in `entries`. Unknown entries are still subject to the path and
   size checks, and are never extracted.
 - `avatar` is optional (absent when `avatar_removed`). `entry` names the embedded OBJ.
   `bundled` is a hint added when the avatar's bytes equal a model bundled with the app, with
@@ -301,10 +305,16 @@ fabric may add:
   measurements do not hash to `measurement_sha256`, the file still opens with its values, and
   opening warns once per such fabric (status line and log). `measurements` is optional, so
   provenance written without it (earlier builds of this change) still loads.
-- `Measurements` denies unknown fields and is now part of the file format. Adding a field to it
-  later needs the reader to accept unknown fields there, or a format version bump.
+- `Measurements` denies unknown fields and is now part of the file format. A field added to it
+  later makes this build read that fabric's provenance as unrecognized (below), so a new field
+  needs the reader to accept unknown fields there, or a format version bump, to be kept.
+- Provenance is read leniently, since it is metadata: fields this build does not know are
+  ignored, and a kind it does not know (or a malformed value) loads as unknown provenance with a
+  warning naming the fabric. It is never written back, and never refuses the document.
 - `custom` is set when values are typed in for a fabric that has no provenance. Typing values
-  into a fabric that has one keeps it; `edited` then tells the difference. Renaming alone, or
+  into a fabric that has one keeps it; `edited` then tells the difference. Picking a preset in
+  the fabric panel and then changing values records that preset, `edited` on save, whatever the
+  fabric was before. Renaming alone, or
   values that happen to equal a preset, set nothing.
 - `Command::Fabric` carries the provenance as `#[serde(skip)]`: agent and session-protocol
   command JSON cannot set it.
@@ -337,24 +347,40 @@ fabric may add:
 4. Parse `manifest.json` (≤ 4 MiB). Check `format`. Refuse a `min_reader_version` above 1.
 5. Every entry that is read must match its declared `bytes` and the central directory's
    uncompressed size. Listed entries that are never read (`cache-view`, unknown roles) are not
-   checked. Declared sizes must stay within 1 GiB per entry and 2 GiB in total. Decompression is
-   capped at the declared size plus one byte, so a lying header cannot expand without bound.
+   checked. Declared sizes must stay within 512 MiB per entry, 512 MiB for all `asset` entries
+   together and 1 GiB in total. Decompression is capped at the declared size plus one byte, so a
+   lying header cannot expand without bound. The asset budget is what one open may write to
+   disk: avatars, props, textures and takes are tens of megabytes in practice, and since deflate
+   expands at most about 1000:1, a crafted archive of half a megabyte reaches the budget and no
+   more. Entries are hashed as they stream, so the preview is never held whole in memory.
 6. Verify the SHA-256 of `project.json` and every `asset` entry before use. Failure is a
    corrupt-file error naming the entry.
 7. Parse `project.json` as a JSON value. Refuse any `format` string anywhere in it that is a
    legacy alias, naming the JSON path. Then deserialize it into `FittingProject` with the
    normal validation.
-8. Extract every `asset` entry, through `atomic_write`, into a new folder for this open:
-   `document::temp_dir()/fashioncraft-open-<random>/`, created by `tempfile` with mode 0700 set explicitly on
-   Unix. A predictable shared folder would let another account on the machine prepare it with
-   links. These folders are not removed on exit. Rewrite path fields to point there. Every path field must be
-   a safe `assets/…` name that the manifest lists as an asset. The one exception is the avatar,
-   which may instead resolve through `avatar.bundled`, or be left for relinking with a warning.
+8. Extract every `asset` entry, checking it as it streams, into a new folder for this open:
+   `fashioncraft-open-<random>/` below `open-archives` in FashionCraft's session folder,
+   created by `tempfile` with mode 0700 set explicitly on Unix. It is not the OS temporary
+   folder, which the OS may clean while the project is still open. A predictable shared folder
+   would let another account on the machine prepare it with links. Rewrite path fields to point
+   there. Every path field must be a safe `assets/…` name that the manifest lists as an asset.
+   The one exception is the avatar, which may instead resolve through `avatar.bundled`, or be
+   left for relinking with a warning. If any later step fails, the folder is removed; only an
+   open that succeeds keeps it, with a `.in-use` file the process holds locked.
 9. Load the cache under the non-fatal rules above.
 10. Return the project and a list of warnings: cache dropped, preview ignored, unknown
     `format_version`.
 
 Opened archives are never modified in place.
+
+Extraction folders:
+
+- The desktop removes, at startup, `fashioncraft-open-*` folders older than three days whose
+  `.in-use` lock no running FashionCraft holds. The CLI and the agent server do not clean.
+- If files of an open project's folder disappear anyway (removed by hand or by a cleaning tool),
+  saving puts them back from the archive they came from, each checked against the size and
+  SHA-256 read at open, before anything is written. If that archive is gone or changed, the save
+  fails with a message and the previous file is untouched.
 
 ### Errors
 
@@ -449,8 +475,9 @@ that fixture is a genuine file with that tag. The checks run are recorded in `do
 ### Known limits of this version
 
 - Projects saved by this version do not open in FashionCraft ≤ 0.2.8 or in ClothCraft.
-- Assets extracted from an open `.fcraft` live in the temp folder. If the OS cleans them while
-  the document is open, Save reports the missing file; reopening fixes it.
+- Saving after extracted files were removed needs the source archive in place and unchanged.
+- A deflate bomb is bounded by the 512 MiB asset budget of one open, not by a compression-ratio
+  limit.
 - No in-place partial update: every save rewrites the whole archive.
 - No digital signature. SHA-256 detects corruption, not tampering by someone who also edits the
   manifest.

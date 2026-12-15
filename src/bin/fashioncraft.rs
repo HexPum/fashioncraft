@@ -170,6 +170,11 @@ fn start(source: Option<PathBuf>) -> Result<(), String> {
     )?;
     let output = data_dir();
     std::fs::create_dir_all(&output).map_err(|e| format!("{}: {e}", output.display()))?;
+    // Files `.fcraft` opens extracted for projects no FashionCraft has open any more.
+    fashioncraft::fcraft::remove_stale_extractions(
+        &fashioncraft::fcraft::extraction_root(),
+        fashioncraft::fcraft::STALE_EXTRACTION,
+    );
     // A project given on the command line, as a double-clicked file is. One that cannot be read
     // is an error, not a reason to open the T-shirt in its place.
     let source = match source {

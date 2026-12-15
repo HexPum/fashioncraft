@@ -16,8 +16,9 @@ pub(super) struct FabricDraft {
     properties: FabricProperties,
     extension: [f64; 2],
     preset: Option<usize>,
-    /// The preset the person chose in this draft, kept while its values are untouched. Only this
-    /// records `preset` provenance: values that merely equal a preset say nothing of their source.
+    /// The preset the person chose in this draft. Only this records `preset` provenance: values
+    /// that merely equal a preset say nothing of their source. It stays when values are edited
+    /// afterwards, since they still started from that preset; saving then marks it `edited`.
     picked_preset: Option<usize>,
     all_panels: bool,
     this_piece_only: bool,
@@ -28,6 +29,20 @@ pub(super) struct FabricDraft {
 }
 
 impl FabricDraft {
+    /// The edit Apply makes. A preset picked in this draft is the fabric's source, even after
+    /// its values were changed; with none picked, the fabric keeps its own.
+    fn command(&self) -> Command {
+        Command::Fabric {
+            panel: self.panel.clone(),
+            name: self.name.clone(),
+            properties: self.properties.clone(),
+            all_panels: self.all_panels,
+            provenance: self
+                .picked_preset
+                .map(|i| fashioncraft::garment::template::FabricProvenance::preset(PRESETS[i].id)),
+        }
+    }
+
     fn for_panel(
         template: &fashioncraft::garment::GarmentTemplate,
         panel: &Panel,
@@ -388,7 +403,7 @@ impl Atelier {
                     ui.small(i18n::tr(ui_lang, "Without its own collision distance a fabric uses the scene's, in Simulation."));
                     ui.small(i18n::tr(ui_lang, "Without its own friction a fabric uses the scene's, in Simulation."));
                 });
-                if d.properties != before_properties { d.preset = None; d.picked_preset = None; }
+                if d.properties != before_properties { d.preset = None; }
                 let all = ui.checkbox(&mut d.all_panels, i18n::tr(ui_lang, "Apply to all panels"));
                 targets.push(("fabric_all".into(), all.rect.center()));
                 let button = ui.button(i18n::tr(ui_lang, "Apply fabric"));
@@ -401,16 +416,8 @@ impl Atelier {
             self.smoke_target(&name, p);
         }
         if apply {
-            let d = self.authoring.fabric_draft.as_ref().unwrap();
-            self.edit(Command::Fabric {
-                panel: d.panel.clone(),
-                name: d.name.clone(),
-                properties: d.properties.clone(),
-                all_panels: d.all_panels,
-                provenance: d.picked_preset.map(|i| {
-                    fashioncraft::garment::template::FabricProvenance::preset(PRESETS[i].id)
-                }),
-            });
+            let command = self.authoring.fabric_draft.as_ref().unwrap().command();
+            self.edit(command);
         } else if discard {
             self.authoring.fabric_draft = None;
         }
@@ -1259,6 +1266,54 @@ mod appearance_tests {
                 .fabric_appearance
                 .get(&shared_fabric_id),
             Some(&crimson)
+        );
+    }
+
+    #[test]
+    fn picking_another_preset_then_editing_records_that_preset_as_edited() {
+        use fashioncraft::{
+            authoring,
+            fitting::FittingProject,
+            garment::{GarmentTemplate, presets::GarmentKind, template::FabricProvenance},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let avatar = dir.path().join("avatar.obj");
+        std::fs::write(&avatar, "v 10 0 -10\nv 11 0 -10\nv 10 1 -10\nf 1 2 3\n").unwrap();
+        let mut project = FittingProject::basic(GarmentKind::Tshirt, 0, avatar);
+        project.template = GarmentTemplate::two_panel_demo();
+        let index = |id: &str| PRESETS.iter().position(|p| p.id == id).unwrap();
+        // The fabric is denim, from the library.
+        let denim = &PRESETS[index("denim")];
+        project.template.fabrics[0].properties = denim.properties();
+        project.template.fabrics[0].provenance = Some(FabricProvenance::preset("denim"));
+        let panel = project.template.panels[0].clone();
+        let fabric = project.template.fabrics[0].clone();
+
+        // The person picks cotton, as the preset menu does, then changes one value.
+        let mut draft = FabricDraft::for_panel(&project.template, &panel, &fabric);
+        let cotton = index("cotton");
+        draft.preset = Some(cotton);
+        draft.properties = PRESETS[cotton].properties();
+        draft.picked_preset = Some(cotton);
+        draft.properties.density *= 1.2;
+        draft.preset = None;
+        draft.all_panels = true;
+        project.template = authoring::apply(&project.template, draft.command())
+            .unwrap()
+            .template;
+        assert_eq!(
+            project.template.fabrics[0].provenance,
+            Some(FabricProvenance::preset("cotton"))
+        );
+
+        // Saved, the file names cotton and says the values were changed from it.
+        let path = dir.path().join("cotton.json");
+        project.save(&path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            json["template"]["fabrics"][0]["provenance"],
+            serde_json::json!({"kind": "preset", "preset": "cotton", "edited": true})
         );
     }
 }

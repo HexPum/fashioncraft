@@ -86,15 +86,33 @@ pub struct Fabric {
     pub name: String,
     pub properties: FabricProperties,
     /// Where the properties came from. Metadata only: physics never reads it and it does not
-    /// invalidate a saved drape. Absent means unknown (every older document).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// invalidate a saved drape. Absent means unknown (every older document). Read leniently:
+    /// provenance this build cannot read (a newer kind, a malformed value) becomes
+    /// [`FabricProvenance::Unrecognized`] instead of refusing the whole document.
+    #[serde(
+        default,
+        deserialize_with = "lenient_provenance",
+        skip_serializing_if = "provenance_is_unknown"
+    )]
     pub provenance: Option<FabricProvenance>,
 }
 
+fn lenient_provenance<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<FabricProvenance>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.map(|v| FabricProvenance::deserialize(v).unwrap_or(FabricProvenance::Unrecognized)))
+}
+
+fn provenance_is_unknown(provenance: &Option<FabricProvenance>) -> bool {
+    matches!(provenance, None | Some(FabricProvenance::Unrecognized))
+}
+
 /// Where a fabric's physical values came from. The complete values always stay in
-/// [`Fabric::properties`]; this only records their origin.
+/// [`Fabric::properties`]; this only records their origin. Fields this build does not know are
+/// ignored, so a later build can add some.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FabricProvenance {
     /// Taken from the fabric library preset `preset` (an id of `fabrics::PRESETS`).
     Preset {
@@ -122,6 +140,10 @@ pub enum FabricProvenance {
     },
     /// Typed in by hand.
     Custom,
+    /// Provenance this build cannot read, written by a newer one or damaged. Opening says so;
+    /// it is never written back, which leaves the fabric's source unknown.
+    #[serde(skip)]
+    Unrecognized,
 }
 
 /// Lowercase hex SHA-256 of `value`'s canonical JSON (serde_json's field order).
@@ -180,7 +202,7 @@ impl FabricProvenance {
                 edited,
                 ..
             } => *edited = canonical_sha256(properties) != *values_sha256,
-            Self::Custom => {}
+            Self::Custom | Self::Unrecognized => {}
         }
     }
 }

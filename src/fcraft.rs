@@ -19,6 +19,8 @@ use std::{
     fs,
     io::{Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
 };
 
 /// File extension of a project archive.
@@ -31,15 +33,30 @@ pub const MANIFEST_FORMAT: &str = "fashioncraft-project";
 pub const FORMAT_VERSION: u32 = 1;
 /// The newest `min_reader_version` this build can open.
 pub const READER_VERSION: u32 = 1;
+/// The `min_reader_version` this build writes: the oldest archive reader that can open what it
+/// writes.
+pub const MIN_READER_VERSION: u32 = 1;
 
-/// Largest archive file opened.
+/// Largest archive file opened, and written.
 pub const MAX_ARCHIVE_BYTES: u64 = 2 << 30;
 /// Most entries an archive may hold.
 pub const MAX_ENTRIES: usize = 10_000;
 /// Largest uncompressed entry.
-pub const MAX_ENTRY_BYTES: u64 = 1 << 30;
+pub const MAX_ENTRY_BYTES: u64 = 512 << 20;
 /// Largest sum of uncompressed entries.
-pub const MAX_TOTAL_BYTES: u64 = 2 << 30;
+pub const MAX_TOTAL_BYTES: u64 = 1 << 30;
+/// Largest sum of the assets one open writes to disk. Avatars, props, textures and takes are
+/// tens of megabytes in practice, so this leaves room for several high-resolution scans while
+/// bounding what a crafted archive can make an open write: deflate expands at most about
+/// 1000:1, so half a megabyte of hostile data reaches this limit and no further.
+pub const MAX_ASSET_BYTES: u64 = 512 << 20;
+/// How long a folder an open extracted stays after its process ends; see
+/// [`remove_stale_extractions`].
+pub const STALE_EXTRACTION: Duration = Duration::from_secs(3 * 24 * 3600);
+/// Name prefix of the folders opens extract into.
+pub const EXTRACTION_PREFIX: &str = "fashioncraft-open-";
+/// Lock file inside an extraction folder, held by the process that uses the folder.
+const IN_USE: &str = ".in-use";
 const MAX_MANIFEST_BYTES: u64 = 4 << 20;
 const MAX_PROJECT_BYTES: u64 = 64 << 20;
 const MAX_CACHE_META_BYTES: u64 = 1 << 20;
@@ -81,7 +98,9 @@ pub struct Manifest {
     pub entries: BTreeMap<String, Entry>,
 }
 
+/// Descriptive: who wrote the archive. Missing fields take this build's values.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Writer {
     pub app: String,
     pub version: String,
@@ -96,7 +115,9 @@ impl Default for Writer {
 }
 
 /// Base units. Fields whose names carry a unit (`*_m`, `*_degrees`, `time_s`) say their own.
+/// Descriptive: format version 1 has these units only, so a missing field means its default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Units {
     pub length: String,
     pub mass: String,
@@ -114,7 +135,9 @@ impl Default for Units {
     }
 }
 
+/// Descriptive, like [`Units`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Axes {
     pub board_2d: String,
     pub world_3d: String,
@@ -145,6 +168,8 @@ pub struct Bundled {
     pub sha256: String,
 }
 
+/// A listed payload. Every field is required: an entry without its size and SHA-256 cannot be
+/// verified, and is refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     pub role: String,
@@ -175,6 +200,8 @@ struct ArrayRef {
 pub struct Opened {
     pub project: FittingProject,
     pub warnings: Vec<String>,
+    /// The folder its assets were extracted into.
+    pub folder: PathBuf,
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -294,7 +321,7 @@ pub fn pack(project: &FittingProject) -> Result<Vec<u8>, String> {
     let manifest = Manifest {
         format: MANIFEST_FORMAT.into(),
         format_version: FORMAT_VERSION,
-        min_reader_version: 1,
+        min_reader_version: MIN_READER_VERSION,
         writer: Writer::default(),
         units: Units::default(),
         axes: Axes::default(),
@@ -315,7 +342,13 @@ pub fn pack(project: &FittingProject) -> Result<Vec<u8>, String> {
     };
     let manifest = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     within_reader_limits(&manifest, &files)?;
-    write_zip(&manifest, &files)
+    let bytes = write_zip(&manifest, &files)?;
+    if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err(
+            "The archive is too large for a .fcraft file; save the project as JSON instead".into(),
+        );
+    }
+    Ok(bytes)
 }
 
 /// Refuses to write what [`open`] would refuse to read, before the previous file is replaced.
@@ -333,7 +366,11 @@ pub fn within_reader_limits(
         return Err(too_big("The number of files"));
     }
     let mut total = (MIMETYPE.len() + manifest.len()) as u64;
+    let mut assets = 0u64;
     for (name, bytes, role) in files {
+        if *role == "asset" {
+            assets += bytes.len() as u64;
+        }
         let limit = match *role {
             "project" => MAX_PROJECT_BYTES,
             _ if name == CACHE_META => MAX_CACHE_META_BYTES,
@@ -344,7 +381,7 @@ pub fn within_reader_limits(
         }
         total += bytes.len() as u64;
     }
-    if total > MAX_TOTAL_BYTES {
+    if total > MAX_TOTAL_BYTES || assets > MAX_ASSET_BYTES {
         return Err(too_big("The project with its assets"));
     }
     Ok(())
@@ -520,10 +557,22 @@ fn preview_png(template: &GarmentTemplate) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------------------------
 // Reading
 
-/// Opens the archive at `path`. Hashes are verified before anything is used; a cache that
-/// does not match is dropped with a warning, anything else wrong is an error and nothing of
-/// the archive is used.
+/// Opens the archive at `path`, extracting its assets below [`extraction_root`]. Hashes are
+/// verified before anything is used; a cache that does not match is dropped with a warning,
+/// anything else wrong is an error, and then nothing of the archive is used or left on disk.
 pub fn open(path: &Path) -> Result<Opened, String> {
+    open_in(path, &extraction_root())
+}
+
+/// Where opens extract assets: `open-archives` in FashionCraft's own data folder, which the
+/// operating system does not clean the way it cleans temporary folders, so an open project
+/// keeps its files for as long as it is open.
+pub fn extraction_root() -> PathBuf {
+    crate::agent::session_dir().join("open-archives")
+}
+
+/// [`open`], extracting into a new folder below `root`.
+pub fn open_in(path: &Path, root: &Path) -> Result<Opened, String> {
     let shown = path.display();
     let damaged = || format!("{shown}: this .fcraft file is damaged or incomplete");
     let length = fs::metadata(path)
@@ -569,16 +618,22 @@ pub fn open(path: &Path) -> Result<Opened, String> {
             manifest.format_version
         ));
     }
-    let mut declared = 0u64;
+    let (mut declared, mut assets) = (0u64, 0u64);
     for (name, entry) in &manifest.entries {
         check_name(name).map_err(|e| format!("{shown}: {e}"))?;
         if entry.bytes > MAX_ENTRY_BYTES {
-            return Err(limits(&shown, &format!("{name} is larger than 1 GiB")));
+            return Err(limits(&shown, &format!("{name} is larger than 512 MiB")));
         }
         declared = declared.saturating_add(entry.bytes);
+        if entry.role == "asset" {
+            assets = assets.saturating_add(entry.bytes);
+        }
     }
     if declared > MAX_TOTAL_BYTES {
-        return Err(limits(&shown, "its entries add up to more than 2 GiB"));
+        return Err(limits(&shown, "its entries add up to more than 1 GiB"));
+    }
+    if assets > MAX_ASSET_BYTES {
+        return Err(limits(&shown, "its assets add up to more than 512 MiB"));
     }
 
     let project_bytes = read_listed(
@@ -600,40 +655,28 @@ pub fn open(path: &Path) -> Result<Opened, String> {
         ));
     }
 
-    // Every asset is verified, then extracted into a new folder only this user can reach
+    // Every asset is verified while it is extracted into a new folder only this user can reach
     // (0700 on Unix, a random name), never a predictable shared path another account could
-    // prepare with links.
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("fashioncraft-open-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let folder = builder
-        .tempdir_in(document::temp_dir())
-        .map_err(|e| format!("{shown}: cannot create a folder for its assets: {e}"))?
-        .keep();
-    let asset_names: Vec<String> = manifest
+    // prepare with links. The folder is removed again unless the whole open succeeds.
+    let dir = new_extraction_folder(root)
+        .map_err(|e| format!("{shown}: cannot create a folder for its assets: {e}"))?;
+    let folder = dir.path().to_path_buf();
+    let assets: Vec<(String, Entry)> = manifest
         .entries
         .iter()
         .filter(|(_, e)| e.role == "asset")
-        .map(|(name, _)| name.clone())
+        .map(|(name, e)| (name.clone(), e.clone()))
         .collect();
-    for name in &asset_names {
+    for (name, entry) in &assets {
         if !name.starts_with(ASSETS) {
             return Err(format!("{shown}: asset {name} is outside assets/"));
         }
-        let bytes = read_listed(&mut zip, &manifest, name, &["asset"], MAX_ENTRY_BYTES)
-            .map_err(|e| format!("{shown}: {e}"))?;
-        let target = folder.join(name);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        document::atomic_write(&target, &bytes)?;
+        extract(&mut zip, name, entry, &folder.join(name)).map_err(|e| format!("{shown}: {e}"))?;
     }
+    let asset_names: Vec<&String> = assets.iter().map(|(name, _)| name).collect();
     let avatar_removed = project.avatar_removed;
-    for (k, path) in project.file_paths_mut().into_iter().enumerate() {
+    let (avatar, others) = project.avatar_and_other_paths_mut();
+    let checked = |path: &PathBuf| -> Result<String, String> {
         let text = path
             .to_str()
             .ok_or_else(|| format!("{shown}: an asset path is not valid UTF-8"))?
@@ -642,27 +685,29 @@ pub fn open(path: &Path) -> Result<Opened, String> {
         if !text.starts_with(ASSETS) {
             return Err(format!("{shown}: path {text} is outside assets/"));
         }
-        let is_avatar = k == 0;
-        if asset_names.contains(&text) || (is_avatar && avatar_removed) {
-            continue;
+        Ok(text)
+    };
+    let text = checked(avatar)?;
+    if !asset_names.contains(&&text) && !avatar_removed {
+        let bundled = manifest
+            .avatar
+            .as_ref()
+            .and_then(|a| a.bundled.as_ref())
+            .and_then(bundled_path);
+        match bundled {
+            Some(found) => *avatar = found,
+            None => warnings.push(format!(
+                "The avatar {text} is not in the archive; choose an avatar to continue."
+            )),
         }
-        if is_avatar {
-            let bundled = manifest
-                .avatar
-                .as_ref()
-                .and_then(|a| a.bundled.as_ref())
-                .and_then(bundled_path);
-            match bundled {
-                Some(found) => *path = found,
-                None => warnings.push(format!(
-                    "The avatar {text} is not in the archive; choose an avatar to continue."
-                )),
-            }
-            continue;
+    }
+    for path in others {
+        let text = checked(path)?;
+        if !asset_names.contains(&&text) {
+            return Err(format!(
+                "{shown}: {text} is referenced by the project but not in the archive"
+            ));
         }
-        return Err(format!(
-            "{shown}: {text} is referenced by the project but not in the archive"
-        ));
     }
     warnings.extend(project.provenance_warnings());
     let mut project = project.resolved_in(&folder)?;
@@ -677,12 +722,194 @@ pub fn open(path: &Path) -> Result<Opened, String> {
             "The saved drape was dropped ({reason}); simulate again."
         )),
     }
-    if manifest.entries.contains_key(PREVIEW)
-        && read_listed(&mut zip, &manifest, PREVIEW, &["preview"], MAX_ENTRY_BYTES).is_err()
-    {
-        warnings.push("The preview picture is damaged and was ignored.".into());
+    if manifest.entries.contains_key(PREVIEW) {
+        // Hashed as it streams: the picture is never held in memory just to check it.
+        let intact = listed(&manifest, PREVIEW, &["preview"]).and_then(|entry| {
+            copy_checked(
+                &mut zip,
+                PREVIEW,
+                entry,
+                MAX_ENTRY_BYTES,
+                &mut std::io::sink(),
+            )
+        });
+        if intact.is_err() {
+            warnings.push("The preview picture is damaged and was ignored.".into());
+        }
     }
-    Ok(Opened { project, warnings })
+    // Only now is the folder kept, marked as in use by this process.
+    let lock = lock_folder(&folder).ok();
+    let folder = dir.keep();
+    registry().push(Extraction {
+        folder: folder.clone(),
+        archive: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+        assets,
+        _lock: lock,
+    });
+    Ok(Opened {
+        project,
+        warnings,
+        folder,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extraction folders
+
+/// A folder an open of this process extracted into, and where its files came from.
+struct Extraction {
+    folder: PathBuf,
+    archive: PathBuf,
+    assets: Vec<(String, Entry)>,
+    /// Held while the process runs, so [`remove_stale_extractions`] in another FashionCraft
+    /// leaves the folder alone.
+    _lock: Option<fs::File>,
+}
+
+static EXTRACTIONS: Mutex<Vec<Extraction>> = Mutex::new(Vec::new());
+
+fn registry() -> std::sync::MutexGuard<'static, Vec<Extraction>> {
+    EXTRACTIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn new_extraction_folder(root: &Path) -> std::io::Result<tempfile::TempDir> {
+    fs::create_dir_all(root)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(EXTRACTION_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(root)
+}
+
+/// Creates the folder's [`IN_USE`] file and locks it for as long as the returned file lives.
+fn lock_folder(folder: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.join(IN_USE))?;
+    file.try_lock().map_err(std::io::Error::other)?;
+    Ok(file)
+}
+
+/// Puts back, from the archive they came from, the extracted files of any folder that holds one
+/// of `paths` and lost some of them: deleted by hand, by a cleaning tool, or by an operating
+/// system that cleans its temporary folder. Each file is checked against the hashes read when
+/// the archive was opened. Paths no open of this process extracted are left alone.
+pub fn restore_missing<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<(), String> {
+    let mut extractions = registry();
+    for path in paths {
+        let Some(x) = extractions.iter_mut().find(|x| path.starts_with(&x.folder)) else {
+            continue;
+        };
+        let missing: Vec<&(String, Entry)> = x
+            .assets
+            .iter()
+            .filter(|(name, _)| !x.folder.join(name).exists())
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let shown = x.archive.display();
+        let gone = |e: String| {
+            format!(
+                "Files of {shown} were removed while it was open, and cannot be restored from it \
+                 ({e}). Open the archive again."
+            )
+        };
+        let file = fs::File::open(&x.archive).map_err(|e| gone(e.to_string()))?;
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| gone(e.to_string()))?;
+        fs::create_dir_all(&x.folder).map_err(|e| gone(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&x.folder, fs::Permissions::from_mode(0o700));
+        }
+        for (name, entry) in missing {
+            extract(&mut zip, name, entry, &x.folder.join(name)).map_err(gone)?;
+        }
+        if !x.folder.join(IN_USE).exists() {
+            x._lock = lock_folder(&x.folder).ok();
+        }
+    }
+    Ok(())
+}
+
+/// Forgets the extraction folders of this process below `root` and releases their locks, so
+/// they can be removed (tests, which remove their own folders; a lock held open would keep
+/// Windows from deleting them).
+pub fn release_extractions_in(root: &Path) {
+    registry().retain(|x| !x.folder.starts_with(root));
+}
+
+/// Removes extraction folders below `root` older than `older_than` that no running FashionCraft
+/// uses (their [`IN_USE`] lock is free) and that this process did not make. Returns how many
+/// were removed. Run at startup: an open project's files live as long as its process, and a few
+/// days more in case it ended without saving.
+pub fn remove_stale_extractions(root: &Path, older_than: Duration) -> usize {
+    let Ok(items) = fs::read_dir(root) else {
+        return 0;
+    };
+    let ours: Vec<PathBuf> = registry().iter().map(|x| x.folder.clone()).collect();
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for item in items.flatten() {
+        let path = item.path();
+        let named = item
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(EXTRACTION_PREFIX));
+        // Never followed: a link here is left alone.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !named || !meta.is_dir() || ours.contains(&path) {
+            continue;
+        }
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= older_than);
+        if !old {
+            continue;
+        }
+        let lock = path.join(IN_USE);
+        if lock.exists() {
+            match fs::OpenOptions::new().write(true).open(&lock) {
+                Ok(file) if file.try_lock().is_ok() => drop(file),
+                _ => continue,
+            }
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Writes entry `name` to `target`, checking its size and SHA-256 against `entry` as it
+/// streams. A failed copy leaves no file behind.
+fn extract<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    entry: &Entry,
+    target: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{name}: {e}"))?;
+    }
+    let mut file = fs::File::create(target).map_err(|e| format!("{name}: {e}"))?;
+    let copied = copy_checked(zip, name, entry, MAX_ENTRY_BYTES, &mut file)
+        .and_then(|()| file.sync_all().map_err(|e| format!("{name}: {e}")));
+    if copied.is_err() {
+        drop(file);
+        let _ = fs::remove_file(target);
+    }
+    copied
 }
 
 fn limits(shown: &impl std::fmt::Display, what: &str) -> String {
@@ -801,11 +1028,11 @@ fn check_entries<R: Read + Seek>(
             return Err(format!("{shown}: directory entry {name} has contents"));
         }
         if entry.size() > MAX_ENTRY_BYTES {
-            return Err(limits(shown, &format!("{name} is larger than 1 GiB")));
+            return Err(limits(shown, &format!("{name} is larger than 512 MiB")));
         }
         total = total.saturating_add(entry.size());
         if total > MAX_TOTAL_BYTES {
-            return Err(limits(shown, "its entries add up to more than 2 GiB"));
+            return Err(limits(shown, "its entries add up to more than 1 GiB"));
         }
     }
     Ok(())
@@ -865,6 +1092,65 @@ fn read_entry<R: Read + Seek>(
     Ok(bytes)
 }
 
+/// The manifest's record of `name`, which must have one of `roles`.
+fn listed<'m>(manifest: &'m Manifest, name: &str, roles: &[&str]) -> Result<&'m Entry, String> {
+    manifest
+        .entries
+        .get(name)
+        .filter(|e| roles.contains(&e.role.as_str()))
+        .ok_or_else(|| format!("{name} is not listed in the manifest"))
+}
+
+/// Streams entry `name` into `out`, at most `limit` bytes, and checks it against `entry`'s
+/// size and SHA-256; decompression stops past the declared size.
+fn copy_checked<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    entry: &Entry,
+    limit: u64,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let mut file = zip
+        .by_name(name)
+        .map_err(|_| format!("{name} is missing from the archive"))?;
+    let size = file.size();
+    if size > limit {
+        return Err(format!("{name} is larger than FashionCraft accepts"));
+    }
+    let corrupt = || format!("{name} is corrupt: its SHA-256 does not match the manifest");
+    if size != entry.bytes {
+        return Err(corrupt());
+    }
+    let mut hasher = Sha256::new();
+    let mut reader = (&mut file).take(size + 1);
+    let mut buffer = vec![0; 64 << 10];
+    let mut total = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buffer)
+            .map_err(|e| format!("{name} is corrupt: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > size {
+            return Err(format!("{name} is corrupt: its length does not match"));
+        }
+        hasher.update(&buffer[..n]);
+        out.write_all(&buffer[..n])
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
+    let sum: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if total != size || sum != entry.sha256.to_ascii_lowercase() {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 /// Entry `name`, which the manifest must list with one of `roles`, checked against its
 /// declared size and SHA-256.
 fn read_listed<R: Read + Seek>(
@@ -874,11 +1160,7 @@ fn read_listed<R: Read + Seek>(
     roles: &[&str],
     limit: u64,
 ) -> Result<Vec<u8>, String> {
-    let entry = manifest
-        .entries
-        .get(name)
-        .filter(|e| roles.contains(&e.role.as_str()))
-        .ok_or_else(|| format!("{name} is not listed in the manifest"))?;
+    let entry = listed(manifest, name, roles)?;
     let bytes = read_entry(zip, name, limit.min(entry.bytes))?;
     if bytes.len() as u64 != entry.bytes || sha256_hex(&bytes) != entry.sha256.to_ascii_lowercase()
     {

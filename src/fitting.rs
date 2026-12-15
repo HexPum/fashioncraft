@@ -4,6 +4,7 @@ use crate::{
     garment::{
         CompiledGarment, GarmentTemplate,
         presets::{self, GarmentKind},
+        template::FabricProvenance,
     },
     model::State,
     solver::{Metrics, ReferenceSolver, SolverSettings},
@@ -26,6 +27,15 @@ pub fn measurements_warning(fabric: &str) -> String {
     format!(
         "Fabric {fabric:?}: its recorded measurements do not match their checksum; its values \
          are kept as saved."
+    )
+}
+
+/// What opening says about a fabric whose provenance this build cannot read. The file still
+/// opens; the fabric's source is unknown and is not written back.
+pub fn unrecognized_provenance_warning(fabric: &str) -> String {
+    format!(
+        "Fabric {fabric:?}: its recorded source was written by a newer FashionCraft or is \
+         damaged; it is ignored and will not be saved again."
     )
 }
 
@@ -712,27 +722,29 @@ impl FittingProject {
         } else {
             Vec::new()
         };
+        let mut project = project;
         warnings.extend(project.provenance_warnings());
         Ok((project.resolved_in(directory)?, warnings))
     }
 
-    /// One warning per fabric whose recorded measurements disagree with their hash, also logged.
-    /// Nothing is refitted or changed: the stored properties stay authoritative.
-    pub(crate) fn provenance_warnings(&self) -> Vec<String> {
-        self.template
-            .fabrics
-            .iter()
-            .filter(|f| {
-                f.provenance
-                    .as_ref()
-                    .is_some_and(|p| p.measurements_disagree())
-            })
-            .map(|f| {
-                let warning = measurements_warning(&f.name);
-                tracing::warn!("{warning}");
-                warning
-            })
-            .collect()
+    /// One warning per fabric whose recorded measurements disagree with their hash, and per
+    /// fabric whose provenance could not be read (which then becomes unknown), also logged.
+    /// Nothing is refitted: the stored properties stay authoritative.
+    pub(crate) fn provenance_warnings(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for fabric in &mut self.template.fabrics {
+            let warning = match &fabric.provenance {
+                Some(FabricProvenance::Unrecognized) => {
+                    fabric.provenance = None;
+                    unrecognized_provenance_warning(&fabric.name)
+                }
+                Some(p) if p.measurements_disagree() => measurements_warning(&fabric.name),
+                _ => continue,
+            };
+            tracing::warn!("{warning}");
+            warnings.push(warning);
+        }
+        warnings
     }
 
     /// Validates a freshly read project and resolves its relative paths against `directory`.
@@ -775,7 +787,14 @@ impl FittingProject {
 
     /// Every file path the project refers to, for a `.fcraft` archive to rewrite.
     pub(crate) fn file_paths_mut(&mut self) -> Vec<&mut PathBuf> {
-        let mut paths = vec![&mut self.avatar_path];
+        let (avatar, mut others) = self.avatar_and_other_paths_mut();
+        others.insert(0, avatar);
+        others
+    }
+
+    /// The avatar's path, and every other file path the project refers to.
+    pub(crate) fn avatar_and_other_paths_mut(&mut self) -> (&mut PathBuf, Vec<&mut PathBuf>) {
+        let mut paths = Vec::new();
         if let Some(background) = self.board_background.as_mut() {
             paths.push(&mut background.path);
         }
@@ -784,6 +803,16 @@ impl FittingProject {
         if let Some(take) = self.animation_take.as_mut() {
             paths.push(&mut take.path);
         }
+        (&mut self.avatar_path, paths)
+    }
+
+    /// Every file path the project refers to, avatar first.
+    pub fn file_paths(&self) -> Vec<&Path> {
+        let mut paths = vec![self.avatar_path.as_path()];
+        paths.extend(self.board_background.as_ref().map(|b| b.path.as_path()));
+        paths.extend(self.image_assets.iter().map(|a| a.path.as_path()));
+        paths.extend(self.scene_objects.iter().map(|o| o.path.as_path()));
+        paths.extend(self.animation_take.as_ref().map(|t| t.path.as_path()));
         paths
     }
     /// The avatar's surface as the cloth meets it, posed, without the scene's props; `None`
@@ -930,6 +959,9 @@ impl FittingProject {
         if let Some(settings) = &self.simulation {
             settings.validate()?;
         }
+        // Files a `.fcraft` open extracted may have been removed since; they come back from
+        // the archive, checked against its hashes, before anything is copied.
+        crate::fcraft::restore_missing(self.file_paths())?;
         let mut copy = self.clone();
         for fabric in &mut copy.template.fabrics {
             if let Some(provenance) = fabric.provenance.as_mut() {
