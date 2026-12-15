@@ -49,6 +49,28 @@ const PARALLEL_SIN_TOL: f64 = 1e-12;
 const MIN_COLLINEAR_OVERLAP_M: f64 = 1e-9;
 const EXACT_COINCIDENCE_M: f64 = 1e-12;
 const MAX_EDGE_CELLS: usize = 64;
+const MAX_QUERY_CELLS: usize = MAX_EDGE_CELLS * 4;
+const CELL_COORD_LIMIT: f64 = 4.5e18;
+
+/// Overflow-safe cell-count check over `[x0..=x1] x [y0..=y1]` using `i128`/`u128`.
+#[inline]
+fn cell_span_exceeds(x0: i64, y0: i64, x1: i64, y1: i64, max_cells: usize) -> bool {
+    if x1 < x0 || y1 < y0 {
+        return false;
+    }
+    let nx = (x1 as i128 - x0 as i128 + 1) as u128;
+    let ny = (y1 as i128 - y0 as i128 + 1) as u128;
+    nx.saturating_mul(ny) > max_cells as u128
+}
+
+#[inline]
+fn scaled_cell_in_range(v: f64, cell: f64) -> Option<i64> {
+    let q = (v / cell).floor();
+    if !q.is_finite() || q.abs() > CELL_COORD_LIMIT {
+        return None;
+    }
+    Some(q as i64)
+}
 
 /// Feature-kind precedence in the planar arrangement (`Outer > Hole > Line`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,8 +173,13 @@ pub struct VertexGrid {
 
 impl VertexGrid {
     pub fn new(cell: f64) -> Self {
+        let safe_cell = if cell.is_finite() {
+            cell.max(1e-9)
+        } else {
+            1e-9
+        };
         Self {
-            cell: cell.max(1e-9),
+            cell: safe_cell,
             buckets: BTreeMap::new(),
         }
     }
@@ -189,8 +216,28 @@ impl VertexGrid {
     /// Query all vertex IDs in cells overlapping `[pos - radius, pos + radius]`, sorted & deduplicated.
     pub fn query_radius(&self, pos: DVec2, radius: f64, out: &mut Vec<usize>) {
         out.clear();
-        let (x0, y0) = self.cell_coords(pos - DVec2::splat(radius));
-        let (x1, y1) = self.cell_coords(pos + DVec2::splat(radius));
+        if pos.x.is_nan() || pos.y.is_nan() || radius.is_nan() || radius < 0.0 {
+            return;
+        }
+        let lo = pos - DVec2::splat(radius);
+        let hi = pos + DVec2::splat(radius);
+        let use_fallback = if !lo.is_finite() || !hi.is_finite() {
+            true
+        } else {
+            let (x0, y0) = self.cell_coords(lo);
+            let (x1, y1) = self.cell_coords(hi);
+            cell_span_exceeds(x0, y0, x1, y1, MAX_QUERY_CELLS)
+        };
+        if use_fallback {
+            for bucket in self.buckets.values() {
+                out.extend_from_slice(bucket);
+            }
+            out.sort_unstable();
+            out.dedup();
+            return;
+        }
+        let (x0, y0) = self.cell_coords(lo);
+        let (x1, y1) = self.cell_coords(hi);
         for ix in x0..=x1 {
             for iy in y0..=y1 {
                 if let Some(bucket) = self.buckets.get(&(ix, iy)) {
@@ -214,37 +261,57 @@ pub struct EdgeGrid {
 
 impl EdgeGrid {
     pub fn new(segments: &[(DVec2, DVec2)], min_cell: f64) -> Self {
+        let safe_min_cell = if min_cell.is_finite() {
+            min_cell.max(2.0 * EPS_SNAP_M)
+        } else {
+            2.0 * EPS_SNAP_M
+        };
         let mut lo = DVec2::splat(f64::INFINITY);
         let mut hi = DVec2::splat(f64::NEG_INFINITY);
+        let mut has_finite = false;
         for &(a, b) in segments {
-            lo = lo.min(a).min(b);
-            hi = hi.max(a).max(b);
+            if a.is_finite() && b.is_finite() {
+                lo = lo.min(a).min(b);
+                hi = hi.max(a).max(b);
+                has_finite = true;
+            }
         }
-        let extent = if segments.is_empty() {
-            DVec2::ZERO
-        } else {
-            (hi - lo).max(DVec2::ZERO)
-        };
         let grid_dim = (segments.len().max(1) as f64)
             .sqrt()
             .ceil()
             .clamp(1.0, 256.0);
-        let cell = (extent.x.max(extent.y) / grid_dim)
-            .max(min_cell)
-            .max(2.0 * EPS_SNAP_M);
+        let cell = if has_finite {
+            let half_x = (hi.x * 0.5 - lo.x * 0.5).max(0.0);
+            let half_y = (hi.y * 0.5 - lo.y * 0.5).max(0.0);
+            let raw = (half_x.max(half_y) / grid_dim) * 2.0;
+            if raw.is_finite() {
+                raw.max(safe_min_cell)
+            } else {
+                safe_min_cell
+            }
+        } else {
+            safe_min_cell
+        };
 
         let mut buckets: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
         let mut wide = Vec::new();
         for (idx, &(a, b)) in segments.iter().enumerate() {
+            if !a.is_finite() || !b.is_finite() {
+                wide.push(idx);
+                continue;
+            }
             let s_lo = a.min(b);
             let s_hi = a.max(b);
-            let x0 = (s_lo.x / cell).floor() as i64;
-            let y0 = (s_lo.y / cell).floor() as i64;
-            let x1 = (s_hi.x / cell).floor() as i64;
-            let y1 = (s_hi.y / cell).floor() as i64;
-            let nx = (x1 - x0 + 1).max(1) as usize;
-            let ny = (y1 - y0 + 1).max(1) as usize;
-            if nx.saturating_mul(ny) > MAX_EDGE_CELLS {
+            let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                scaled_cell_in_range(s_lo.x, cell),
+                scaled_cell_in_range(s_lo.y, cell),
+                scaled_cell_in_range(s_hi.x, cell),
+                scaled_cell_in_range(s_hi.y, cell),
+            ) else {
+                wide.push(idx);
+                continue;
+            };
+            if cell_span_exceeds(x0, y0, x1, y1, MAX_EDGE_CELLS) {
                 wide.push(idx);
             } else {
                 for ix in x0..=x1 {
@@ -269,13 +336,29 @@ impl EdgeGrid {
     /// Collect all segment indices whose bounding cells overlap `[lo, hi]`, in ascending index order.
     pub fn query_aabb(&self, lo: DVec2, hi: DVec2, out: &mut Vec<usize>) {
         out.clear();
-        let x0 = (lo.x / self.cell).floor() as i64;
-        let y0 = (lo.y / self.cell).floor() as i64;
-        let x1 = (hi.x / self.cell).floor() as i64;
-        let y1 = (hi.y / self.cell).floor() as i64;
-        let nx = (x1 - x0 + 1).max(1) as usize;
-        let ny = (y1 - y0 + 1).max(1) as usize;
-        if nx.saturating_mul(ny) > MAX_EDGE_CELLS * 4 {
+        if lo.x.is_nan()
+            || lo.y.is_nan()
+            || hi.x.is_nan()
+            || hi.y.is_nan()
+            || hi.x < lo.x
+            || hi.y < lo.y
+        {
+            return;
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            out.extend(0..self.count);
+            return;
+        }
+        let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+            scaled_cell_in_range(lo.x, self.cell),
+            scaled_cell_in_range(lo.y, self.cell),
+            scaled_cell_in_range(hi.x, self.cell),
+            scaled_cell_in_range(hi.y, self.cell),
+        ) else {
+            out.extend(0..self.count);
+            return;
+        };
+        if cell_span_exceeds(x0, y0, x1, y1, MAX_QUERY_CELLS) {
             out.extend(0..self.count);
             return;
         }
@@ -528,10 +611,11 @@ impl PlanarArrangement {
 
         check_vertex_budget(count_active_vertices(&source_paths), settings.max_vertices)?;
 
-        // Pre-pass exact-coincidence check among immovable vertices:
+        // Pre-pass exact-coincidence check among immovable vertices (<= EXACT_COINCIDENCE_M = 1e-12 m):
         // - Exact coincidence between Outer/Hole or distinct Holes -> immediate hole-touch rejection.
-        // - Exact coincidence (<= EPS_MERGE_M) between two interior curve samples of distinct Lines ->
-        //   canonical deduplication without moving either past EPS_MERGE_M.
+        // - Exact coincidence between an Outer/Hole vertex and an immovable Line vertex (e.g. curve
+        //   sample) -> deduplicate onto the immovable contour vertex without moving the contour.
+        // - Exact coincidence between two immovable Line vertices -> canonical deduplication.
         resolve_exact_immovable_coincidences(&vertices, &mut source_paths)?;
 
         // 4. Bounded deterministic snap-and-split convergence loop (<= MAX_ARRANGE_ITERS passes).
@@ -542,12 +626,12 @@ impl PlanarArrangement {
             let mut changed = false;
 
             // Step 1: Deterministic vertex-vertex clustering (authored Line anchors only).
-            if run_step1_vertex_clustering(&mut vertices, &mut source_paths) {
+            if run_step1_vertex_clustering(&mut vertices, &mut source_paths)? {
                 changed = true;
             }
 
             // Step 2: Deterministic unconnected-near-miss T-junction snap (ONE canonical target per vertex).
-            if run_step2_t_junction_snap(&mut vertices, &mut source_paths) {
+            if run_step2_t_junction_snap(&mut vertices, &mut source_paths)? {
                 changed = true;
             }
 
@@ -569,6 +653,9 @@ impl PlanarArrangement {
                     converged = true;
                     break;
                 }
+                if !changed {
+                    break;
+                }
             }
         }
 
@@ -577,7 +664,7 @@ impl PlanarArrangement {
         }
 
         // 5. Compact vertices & build canonical atomic edge list and chains.
-        let mut arrangement = finalize_pslg(
+        let arrangement = finalize_pslg(
             &vertices,
             &source_paths,
             outer_segment_names.to_vec(),
@@ -742,7 +829,7 @@ impl PlanarArrangement {
         if a <= b { (a, b) } else { (b, a) }
     }
 
-    fn validate_regions_and_manifold(&mut self) -> Result<(), String> {
+    fn validate_regions_and_manifold(&self) -> Result<(), String> {
         let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
         let mut v_to_handle = Vec::with_capacity(self.vertices.len());
         let mut handle_to_v: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1153,6 +1240,19 @@ fn build_vertex_sources(
     out
 }
 
+fn build_vertex_source_segments(
+    num_vertices: usize,
+    source_paths: &[SourceSegmentChain],
+) -> Vec<BTreeSet<(SourceId, usize)>> {
+    let mut out = vec![BTreeSet::new(); num_vertices];
+    for sp in source_paths {
+        for &v in &sp.verts {
+            out[v].insert((sp.source, sp.segment_idx));
+        }
+    }
+    out
+}
+
 fn build_adjacency(num_vertices: usize, edges: &[WorkingEdge]) -> Vec<BTreeSet<usize>> {
     let mut adj = vec![BTreeSet::new(); num_vertices];
     for e in edges {
@@ -1162,30 +1262,48 @@ fn build_adjacency(num_vertices: usize, edges: &[WorkingEdge]) -> Vec<BTreeSet<u
     adj
 }
 
-fn apply_vertex_remap(source_paths: &mut [SourceSegmentChain], remap: &BTreeMap<usize, usize>) {
+/// Resolve `x` to its root in `remap` with a strict hop bound (`<= remap.len()`).
+/// Returns an explicit error rather than looping forever if a cycle is ever present.
+fn resolve_remap_root(mut x: usize, remap: &BTreeMap<usize, usize>) -> Result<usize, String> {
+    let max_hops = remap.len();
+    let mut hops = 0usize;
+    while let Some(&next) = remap.get(&x) {
+        if next == x {
+            break;
+        }
+        hops += 1;
+        if hops > max_hops {
+            return Err("Cycle detected in planar arrangement vertex remap".into());
+        }
+        x = next;
+    }
+    Ok(x)
+}
+
+fn apply_vertex_remap(
+    source_paths: &mut [SourceSegmentChain],
+    remap: &BTreeMap<usize, usize>,
+) -> Result<(), String> {
     if remap.is_empty() {
-        return;
+        return Ok(());
     }
     for sp in source_paths.iter_mut() {
         for v in &mut sp.verts {
-            let mut cur = *v;
-            while let Some(&next) = remap.get(&cur) {
-                if next == cur {
-                    break;
-                }
-                cur = next;
-            }
-            *v = cur;
+            *v = resolve_remap_root(*v, remap)?;
         }
         sp.verts.dedup();
     }
+    Ok(())
 }
 
-/// Resolve exact coincidences among immovable vertices before the snap loop:
-/// - Any `Hole` vertex exactly coincident (`<= 1e-12 m`) with `Outer` or another `Hole` is
-///   immediately rejected.
-/// - Two interior curve samples from distinct `Line`s within `EPS_MERGE_M` are deduplicated
-///   canonically without moving either by more than `EPS_MERGE_M`.
+/// Resolve exact coincidences (`<= EXACT_COINCIDENCE_M = 1e-12 m`) among immovable vertices
+/// before the snap loop:
+/// - Any `Hole` vertex exactly coincident with `Outer` or another `Hole` is immediately rejected.
+/// - Any immovable `Line` vertex (e.g. interior curve sample) exactly coincident with an `Outer`
+///   or `Hole` vertex is deduplicated onto the immovable contour vertex without moving the contour.
+/// - Two immovable `Line` vertices from distinct lines that are exactly coincident (`<= 1e-12 m`)
+///   are canonically deduplicated; disjoint `Line` curve samples separated by `> 1e-12 m` are
+///   never snapped Line-to-Line.
 fn resolve_exact_immovable_coincidences(
     vertices: &[ArrangementVertex],
     source_paths: &mut [SourceSegmentChain],
@@ -1195,17 +1313,20 @@ fn resolve_exact_immovable_coincidences(
     let vert_sources = build_vertex_sources(vertices.len(), source_paths);
 
     let mut neighbors = Vec::new();
-    let mut line_pairs: Vec<(f64, usize, usize)> = Vec::new();
+    let mut merge_pairs: Vec<(f64, usize, usize)> = Vec::new();
     for &(u, pos_u) in &active {
         if vertices[u].is_movable_anchor() {
             continue;
         }
-        grid.query_radius(pos_u, EPS_MERGE_M, &mut neighbors);
+        grid.query_radius(pos_u, EXACT_COINCIDENCE_M, &mut neighbors);
         for &v in &neighbors {
             if v <= u || vertices[v].is_movable_anchor() {
                 continue;
             }
             let d = pos_u.distance(vertices[v].pos);
+            if d > EXACT_COINCIDENCE_M {
+                continue;
+            }
             let shares_source = !vert_sources[u].is_disjoint(&vert_sources[v]);
             if shares_source {
                 continue;
@@ -1214,23 +1335,22 @@ fn resolve_exact_immovable_coincidences(
                 vertices[u].kind == FeatureKind::Hole || vertices[v].kind == FeatureKind::Hole;
             let both_contour =
                 vertices[u].kind != FeatureKind::Line && vertices[v].kind != FeatureKind::Line;
-            if involves_hole && both_contour && d <= EXACT_COINCIDENCE_M {
-                return Err("Holes must not touch or cross another outline".into());
+            if both_contour {
+                if involves_hole {
+                    return Err("Holes must not touch or cross another outline".into());
+                }
+                continue;
             }
-            if vertices[u].kind == FeatureKind::Line
-                && vertices[v].kind == FeatureKind::Line
-                && d <= EPS_MERGE_M
-            {
-                line_pairs.push((d, u, v));
-            }
+            // Either Outer/Hole + immovable Line vertex, or two immovable Line vertices at <= 1e-12 m.
+            merge_pairs.push((d, u, v));
         }
     }
 
-    if line_pairs.is_empty() {
+    if merge_pairs.is_empty() {
         return Ok(());
     }
 
-    line_pairs.sort_by(|a, b| {
+    merge_pairs.sort_by(|a, b| {
         a.0.total_cmp(&b.0).then_with(|| {
             let ka = (
                 vertices[a.1].rep_key().min(vertices[a.2].rep_key()),
@@ -1245,20 +1365,18 @@ fn resolve_exact_immovable_coincidences(
     });
 
     let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
-    let find = |mut x: usize, remap: &BTreeMap<usize, usize>| {
-        while let Some(&p) = remap.get(&x) {
-            if p == x {
-                break;
-            }
-            x = p;
-        }
-        x
-    };
     let mut cluster_sources = vert_sources;
-    for (_, u, v) in line_pairs {
-        let ru = find(u, &remap);
-        let rv = find(v, &remap);
+    for (_, u, v) in merge_pairs {
+        let ru = resolve_remap_root(u, &remap)?;
+        let rv = resolve_remap_root(v, &remap)?;
         if ru == rv || !cluster_sources[ru].is_disjoint(&cluster_sources[rv]) {
+            continue;
+        }
+        // Hard immutability invariant: never merge two contour vertices transitively.
+        if vertices[ru].kind != FeatureKind::Line && vertices[rv].kind != FeatureKind::Line {
+            if vertices[ru].kind == FeatureKind::Hole || vertices[rv].kind == FeatureKind::Hole {
+                return Err("Holes must not touch or cross another outline".into());
+            }
             continue;
         }
         let (winner, loser) = if vertices[ru].rep_key() <= vertices[rv].rep_key() {
@@ -1270,7 +1388,7 @@ fn resolve_exact_immovable_coincidences(
         cluster_sources[winner].extend(moved_sources);
         remap.insert(loser, winner);
     }
-    apply_vertex_remap(source_paths, &remap);
+    apply_vertex_remap(source_paths, &remap)?;
     Ok(())
 }
 
@@ -1278,7 +1396,7 @@ fn resolve_exact_immovable_coincidences(
 fn run_step1_vertex_clustering(
     vertices: &mut [ArrangementVertex],
     source_paths: &mut [SourceSegmentChain],
-) -> bool {
+) -> Result<bool, String> {
     let active = active_vertex_list(vertices, source_paths);
     let grid = VertexGrid::from_vertices(&active, 2.0 * EPS_SNAP_M);
     let vert_sources = build_vertex_sources(vertices.len(), source_paths);
@@ -1307,7 +1425,7 @@ fn run_step1_vertex_clustering(
     }
 
     if candidate_set.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     let mut candidates: Vec<(f64, usize, usize)> = candidate_set
@@ -1333,17 +1451,22 @@ fn run_step1_vertex_clustering(
     let mut cluster_sources = vert_sources;
     let orig_pos: Vec<DVec2> = vertices.iter().map(|v| v.pos).collect();
 
-    let find = |mut x: usize, parent: &[usize]| {
+    let find = |mut x: usize, parent: &[usize]| -> Result<usize, String> {
+        let mut hops = 0usize;
         while parent[x] != x {
+            hops += 1;
+            if hops > parent.len() {
+                return Err("Cycle detected in planar arrangement cluster parent".into());
+            }
             x = parent[x];
         }
-        x
+        Ok(x)
     };
 
     let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
     for (_, u, v) in candidates {
-        let ru = find(u, &parent);
-        let rv = find(v, &parent);
+        let ru = find(u, &parent)?;
+        let rv = find(v, &parent)?;
         if ru == rv {
             continue;
         }
@@ -1402,20 +1525,20 @@ fn run_step1_vertex_clustering(
     }
 
     if remap.is_empty() {
-        return false;
+        return Ok(false);
     }
-    apply_vertex_remap(source_paths, &remap);
-    true
+    apply_vertex_remap(source_paths, &remap)?;
+    Ok(true)
 }
 
 /// Step 2: Deterministic unconnected-near-miss T-junction snap (ONE canonical target per vertex).
 fn run_step2_t_junction_snap(
     vertices: &mut [ArrangementVertex],
     source_paths: &mut [SourceSegmentChain],
-) -> bool {
+) -> Result<bool, String> {
     let working_edges = build_working_edges(source_paths);
     if working_edges.is_empty() {
-        return false;
+        return Ok(false);
     }
     let seg_coords: Vec<(DVec2, DVec2)> = working_edges
         .iter()
@@ -1424,6 +1547,7 @@ fn run_step2_t_junction_snap(
     let edge_grid = EdgeGrid::new(&seg_coords, 2.0 * EPS_SNAP_M);
     let adj = build_adjacency(vertices.len(), &working_edges);
     let vert_sources = build_vertex_sources(vertices.len(), source_paths);
+    let vert_source_segs = build_vertex_source_segments(vertices.len(), source_paths);
 
     // Map each vertex to its incident working edge indices for the equal-priority tie-break.
     let mut vert_edges: Vec<Vec<usize>> = vec![Vec::new(); vertices.len()];
@@ -1443,6 +1567,7 @@ fn run_step2_t_junction_snap(
     let snapshot_pos: Vec<DVec2> = vertices.iter().map(|v| v.pos).collect();
     let mut candidate_edges = Vec::new();
     let mut edge_splits: BTreeMap<usize, Vec<(f64, usize)>> = BTreeMap::new();
+    let mut snapped_to_edge: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     let mut snaps: Vec<(usize, DVec2, usize, f64)> = Vec::new();
 
     for v in active_movable {
@@ -1463,6 +1588,7 @@ fn run_step2_t_junction_snap(
             q: DVec2,
         }
         let mut best: Option<SnapCandidate> = None;
+        let mut already_exact_on_edge = false;
         for &e_idx in &candidate_edges {
             let e = &working_edges[e_idx];
             // Unconnected near-miss filter:
@@ -1470,8 +1596,7 @@ fn run_step2_t_junction_snap(
             if v == e.u || v == e.v {
                 continue;
             }
-            // 2. Not already joined by an existing PSLG edge to either endpoint of `e`
-            //    (prevents collapsing acute wedges).
+            // 2. Not already joined by an existing PSLG edge to either endpoint of `e`.
             if adj[v].contains(&e.u) || adj[v].contains(&e.v) {
                 continue;
             }
@@ -1480,10 +1605,6 @@ fn run_step2_t_junction_snap(
                 .iter()
                 .any(|prov| vert_sources[v].contains(&prov.source))
             {
-                continue;
-            }
-            // 3. Priority guard.
-            if vertices[v].kind.priority() > e.priority {
                 continue;
             }
 
@@ -1503,7 +1624,44 @@ fn run_step2_t_junction_snap(
                 continue;
             }
             let dist = p.distance(q);
+            // Step 2 requires strictly positive near-miss distance (> exact coincidence):
+            // if `v` already lies exactly on some target segment `e` (dist <= EXACT_COINCIDENCE_M),
+            // `v` is already an exact T-junction on `e` (not an unconnected near-miss) and must
+            // NOT be yanked off `e` onto a different farther segment, nor marked `snapped` here;
+            // Step 3 splits `e` at `v` without moving `v`.
+            if dist <= EXACT_COINCIDENCE_M {
+                already_exact_on_edge = true;
+                break;
+            }
             if dist > EPS_SNAP_M {
+                continue;
+            }
+            // 3. Priority guard.
+            if vertices[v].kind.priority() > e.priority {
+                continue;
+            }
+
+            // 2c. Reject when any neighbour of `v` already lies on `e` (including mid-segment
+            //     T-junctions on the same input segment, vertices already snapped to `e` in this
+            //     pass, or a neighbour within EPS_SNAP_M of `e` at least as close as `v`).
+            //     Prevents collapsing acute wedges across mid-segment T-junctions.
+            let neighbor_on_target = adj[v].iter().any(|&nb| {
+                if e.provenance
+                    .iter()
+                    .any(|prov| vert_source_segs[nb].contains(&(prov.source, prov.segment_idx)))
+                {
+                    return true;
+                }
+                if snapped_to_edge
+                    .get(&e_idx)
+                    .is_some_and(|set| set.contains(&nb))
+                {
+                    return true;
+                }
+                let nb_dist = point_segment_distance(snapshot_pos[nb], a, b);
+                nb_dist <= EXACT_COINCIDENCE_M || (nb_dist <= EPS_SNAP_M && nb_dist <= dist)
+            });
+            if neighbor_on_target {
                 continue;
             }
 
@@ -1529,7 +1687,7 @@ fn run_step2_t_junction_snap(
 
             // 5. Moving `v -> q` must not invert/degenerate an incident segment or create a
             //    self-intersection within `v`'s own source polyline.
-            if dist > 0.0 && !move_preserves_polyline_simplicity(source_paths, vertices, v, q) {
+            if !move_preserves_polyline_simplicity(source_paths, vertices, v, q) {
                 continue;
             }
 
@@ -1557,13 +1715,14 @@ fn run_step2_t_junction_snap(
             }
         }
 
-        if let Some(b) = best {
+        if !already_exact_on_edge && let Some(b) = best {
+            snapped_to_edge.entry(b.edge_idx).or_default().insert(v);
             snaps.push((v, b.q, b.edge_idx, b.t));
         }
     }
 
     if snaps.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     // Apply canonical snaps and deduplicate co-located splits on the same target edge.
@@ -1592,8 +1751,8 @@ fn run_step2_t_junction_snap(
     }
 
     apply_edge_splits(source_paths, &working_edges, &edge_splits);
-    apply_vertex_remap(source_paths, &remap);
-    true
+    apply_vertex_remap(source_paths, &remap)?;
+    Ok(true)
 }
 
 /// Step 3 & 4: Segment-segment intersections, collinear overlaps, and atomic edge splitting.
@@ -1620,6 +1779,9 @@ fn run_step3_intersections_and_collinear(
     let sin_collinear_limit = MIN_JUNCTION_ANGLE_DEG.to_radians().sin();
     let mut edge_splits: BTreeMap<usize, Vec<(f64, usize)>> = BTreeMap::new();
     let mut vertex_remap: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut remap_targets: BTreeSet<usize> = BTreeSet::new();
+    let mut moved_in_pass: BTreeSet<usize> = BTreeSet::new();
+    let mut split_vertices_in_pass: BTreeSet<usize> = BTreeSet::new();
     let mut any_change = false;
 
     // Collect proper/endpoint intersection events to process in canonical order.
@@ -1632,6 +1794,7 @@ fn run_step3_intersections_and_collinear(
     let mut crossings: Vec<CrossingEvent> = Vec::new();
     let snapshot_pos: Vec<DVec2> = vertices.iter().map(|v| v.pos).collect();
     let vert_sources = build_vertex_sources(vertices.len(), source_paths);
+    let mut cluster_sources = vert_sources.clone();
 
     for (seg_i, seg_j) in pairs {
         let e_i = &working_edges[seg_i];
@@ -1718,11 +1881,20 @@ fn run_step3_intersections_and_collinear(
 
                     if (lo_is_line && max_perp <= EPS_SNAP_M) || both_immovable_exact {
                         handled_collinear = true;
+                        // If either endpoint of `e_hi` already moved/remapped earlier in this pass,
+                        // defer this pair to the next pass (which sees updated coordinates) so
+                        // `vertex_remap` remains strictly acyclic and never projects onto stale ends.
+                        if moved_in_pass.contains(&e_hi.u) || moved_in_pass.contains(&e_hi.v) {
+                            continue;
+                        }
                         let hi_is_contour = e_hi.priority >= FeatureKind::Hole.priority();
 
                         // Project/split lower-priority endpoints onto higher-priority supporting segment.
                         for &w in &[e_lo.u, e_lo.v] {
                             if w == e_hi.u || w == e_hi.v {
+                                continue;
+                            }
+                            if moved_in_pass.contains(&w) || vertex_remap.contains_key(&w) {
                                 continue;
                             }
                             let uw = (snapshot_pos[w] - p0).dot(dir_hi);
@@ -1733,91 +1905,182 @@ fn run_step3_intersections_and_collinear(
                             let t_clamped = (uw / len_hi).clamp(0.0, 1.0);
                             let proj = p0 + dir_hi * (t_clamped * len_hi);
 
+                            // A vertex already chosen as a remap target or split point in this pass
+                            // stays frozen for the rest of this pass, guaranteeing strict acyclicity.
+                            let is_frozen =
+                                remap_targets.contains(&w) || split_vertices_in_pass.contains(&w);
+
                             // Who is allowed to move here?
-                            // - Authored movable Line anchor (if not yet snapped).
+                            // - Authored movable Line anchor (if not yet snapped and not frozen).
                             // - Interior curve sample ONLY onto Outer/Hole (`hi_is_contour`), at most once (`!snapped`).
-                            let can_move = (vertices[w].is_movable_anchor()
-                                || (hi_is_contour && vertices[w].is_interior_curve_sample))
+                            let can_move = !is_frozen
+                                && (vertices[w].is_movable_anchor()
+                                    || (hi_is_contour && vertices[w].is_interior_curve_sample))
                                 && !vertices[w].snapped;
 
-                            if can_move && perp > 0.0 {
-                                // Check whether `proj` lands at an endpoint of `e_hi`.
-                                if proj.distance(p0) <= EPS_SNAP_M
-                                    && vert_sources[w].is_disjoint(&vert_sources[e_hi.u])
-                                    && move_preserves_polyline_simplicity(
-                                        source_paths,
-                                        vertices,
-                                        w,
-                                        p0,
-                                    )
-                                {
-                                    vertices[w].pos = p0;
-                                    vertices[w].snapped = true;
-                                    vertex_remap.insert(w, e_hi.u);
-                                    any_change = true;
-                                    continue;
+                            if can_move {
+                                // Check whether `proj` lands at an endpoint of `e_hi`, trying the
+                                // closer endpoint first when both are within EPS_SNAP_M.
+                                let mut end_cands =
+                                    [(proj.distance(p0), e_hi.u), (proj.distance(p1), e_hi.v)];
+                                end_cands.sort_by(|a, b| {
+                                    a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                                });
+                                let mut remapped = false;
+                                for &(end_dist, raw_target) in &end_cands {
+                                    if end_dist > EPS_SNAP_M {
+                                        continue;
+                                    }
+                                    let target = resolve_remap_root(raw_target, &vertex_remap)?;
+                                    if target == w
+                                        || moved_in_pass.contains(&target)
+                                        || !cluster_sources[w].is_disjoint(&cluster_sources[target])
+                                    {
+                                        continue;
+                                    }
+                                    let target_pos = vertices[target].pos;
+                                    if proj.distance(target_pos) <= EPS_SNAP_M
+                                        && (snapshot_pos[w].distance(target_pos)
+                                            <= EXACT_COINCIDENCE_M
+                                            || move_preserves_polyline_simplicity(
+                                                source_paths,
+                                                vertices,
+                                                w,
+                                                target_pos,
+                                            ))
+                                    {
+                                        vertices[w].pos = target_pos;
+                                        vertices[w].snapped = true;
+                                        let w_sources: Vec<SourceId> =
+                                            cluster_sources[w].iter().copied().collect();
+                                        cluster_sources[target].extend(w_sources);
+                                        vertex_remap.insert(w, target);
+                                        remap_targets.insert(target);
+                                        moved_in_pass.insert(w);
+                                        any_change = true;
+                                        remapped = true;
+                                        break;
+                                    }
                                 }
-                                if proj.distance(p1) <= EPS_SNAP_M
-                                    && vert_sources[w].is_disjoint(&vert_sources[e_hi.v])
-                                    && move_preserves_polyline_simplicity(
-                                        source_paths,
-                                        vertices,
-                                        w,
-                                        p1,
-                                    )
-                                {
-                                    vertices[w].pos = p1;
-                                    vertices[w].snapped = true;
-                                    vertex_remap.insert(w, e_hi.v);
-                                    any_change = true;
+                                if remapped {
                                     continue;
                                 }
                                 if t_clamped > 0.0
                                     && t_clamped < 1.0
                                     && proj.distance(p0) > EXACT_COINCIDENCE_M
                                     && proj.distance(p1) > EXACT_COINCIDENCE_M
-                                    && move_preserves_polyline_simplicity(
-                                        source_paths,
-                                        vertices,
-                                        w,
-                                        proj,
-                                    )
                                 {
-                                    vertices[w].pos = proj;
-                                    vertices[w].snapped = true;
+                                    if perp > 0.0 {
+                                        if move_preserves_polyline_simplicity(
+                                            source_paths,
+                                            vertices,
+                                            w,
+                                            proj,
+                                        ) {
+                                            vertices[w].pos = proj;
+                                            vertices[w].snapped = true;
+                                            moved_in_pass.insert(w);
+                                            edge_splits
+                                                .entry(hi_idx)
+                                                .or_default()
+                                                .push((t_clamped, w));
+                                            split_vertices_in_pass.insert(w);
+                                            remap_targets.insert(e_hi.u);
+                                            remap_targets.insert(e_hi.v);
+                                            any_change = true;
+                                        }
+                                    } else {
+                                        // Already exactly collinear on `e_hi` interior (perp == 0.0):
+                                        // split `e_hi` without perturbing `w`.
+                                        edge_splits.entry(hi_idx).or_default().push((t_clamped, w));
+                                        split_vertices_in_pass.insert(w);
+                                        any_change = true;
+                                    }
+                                }
+                            } else if perp <= 1e-9 {
+                                // Immovable or already-snapped collinear vertex:
+                                // deduplicate exact (<= 1e-12 m) endpoint coincidences for Line
+                                // vertices, or record an interior topological split on `e_hi`.
+                                let mut remapped = false;
+                                if !is_frozen && vertices[w].kind == FeatureKind::Line {
+                                    let mut end_cands = [
+                                        (snapshot_pos[w].distance(p0), e_hi.u),
+                                        (snapshot_pos[w].distance(p1), e_hi.v),
+                                    ];
+                                    end_cands.sort_by(|a, b| {
+                                        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                                    });
+                                    for &(end_dist, raw_target) in &end_cands {
+                                        if end_dist > EXACT_COINCIDENCE_M {
+                                            continue;
+                                        }
+                                        let target = resolve_remap_root(raw_target, &vertex_remap)?;
+                                        if target != w
+                                            && !moved_in_pass.contains(&target)
+                                            && cluster_sources[w]
+                                                .is_disjoint(&cluster_sources[target])
+                                        {
+                                            let w_sources: Vec<SourceId> =
+                                                cluster_sources[w].iter().copied().collect();
+                                            cluster_sources[target].extend(w_sources);
+                                            vertex_remap.insert(w, target);
+                                            remap_targets.insert(target);
+                                            moved_in_pass.insert(w);
+                                            any_change = true;
+                                            remapped = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !remapped
+                                    && t_clamped > 0.0
+                                    && t_clamped < 1.0
+                                    && snapshot_pos[w].distance(p0) > EXACT_COINCIDENCE_M
+                                    && snapshot_pos[w].distance(p1) > EXACT_COINCIDENCE_M
+                                {
+                                    // Already collinear on `e_hi` — record topological split without moving `w`.
                                     edge_splits.entry(hi_idx).or_default().push((t_clamped, w));
+                                    split_vertices_in_pass.insert(w);
                                     any_change = true;
                                 }
-                            } else if perp <= 1e-9
-                                && t_clamped > 0.0
-                                && t_clamped < 1.0
-                                && snapshot_pos[w].distance(p0) > EXACT_COINCIDENCE_M
-                                && snapshot_pos[w].distance(p1) > EXACT_COINCIDENCE_M
-                            {
-                                // Already collinear on `e_hi` — record topological split without moving `w`.
-                                edge_splits.entry(hi_idx).or_default().push((t_clamped, w));
-                                any_change = true;
                             }
                         }
 
                         // Record splits on `e_lo` at any endpoint of `e_hi` that lies inside `e_lo`.
-                        let len_lo = q0.distance(q1);
-                        let dir_lo = (q1 - q0) / len_lo;
-                        for &h_end in &[e_hi.u, e_hi.v] {
-                            if h_end == e_lo.u || h_end == e_lo.v {
-                                continue;
-                            }
-                            let u_h = (snapshot_pos[h_end] - q0).dot(dir_lo);
-                            let perp_h = (snapshot_pos[h_end] - q0).perp_dot(dir_lo).abs();
-                            let t_lo = u_h / len_lo;
-                            if perp_h <= EPS_SNAP_M
-                                && t_lo > 0.0
-                                && t_lo < 1.0
-                                && snapshot_pos[h_end].distance(q0) > EXACT_COINCIDENCE_M
-                                && snapshot_pos[h_end].distance(q1) > EXACT_COINCIDENCE_M
-                            {
-                                edge_splits.entry(lo_idx).or_default().push((t_lo, h_end));
-                                any_change = true;
+                        // For Line-to-Line pairs, require exact collinearity (<= 1e-9 m) so disjoint
+                        // curved lines never splice into each other; only Outer/Hole onto Line allows
+                        // up to EPS_SNAP_M.
+                        if !moved_in_pass.contains(&e_lo.u) && !moved_in_pass.contains(&e_lo.v) {
+                            let h_tol = if hi_is_contour && lo_is_line {
+                                EPS_SNAP_M
+                            } else {
+                                1e-9
+                            };
+                            let len_lo = q0.distance(q1);
+                            let dir_lo = (q1 - q0) / len_lo;
+                            for &h_end in &[e_hi.u, e_hi.v] {
+                                if h_end == e_lo.u || h_end == e_lo.v {
+                                    continue;
+                                }
+                                if e_lo.provenance.iter().any(|p| {
+                                    matches!(p.source, SourceId::Line(_))
+                                        && vert_sources[h_end].contains(&p.source)
+                                }) {
+                                    continue;
+                                }
+                                let u_h = (snapshot_pos[h_end] - q0).dot(dir_lo);
+                                let perp_h = (snapshot_pos[h_end] - q0).perp_dot(dir_lo).abs();
+                                let t_lo = u_h / len_lo;
+                                if perp_h <= h_tol
+                                    && t_lo > 0.0
+                                    && t_lo < 1.0
+                                    && snapshot_pos[h_end].distance(q0) > EXACT_COINCIDENCE_M
+                                    && snapshot_pos[h_end].distance(q1) > EXACT_COINCIDENCE_M
+                                {
+                                    edge_splits.entry(lo_idx).or_default().push((t_lo, h_end));
+                                    split_vertices_in_pass.insert(h_end);
+                                    any_change = true;
+                                }
                             }
                         }
                     }
@@ -1875,8 +2138,12 @@ fn run_step3_intersections_and_collinear(
             let j_is_contour = e_j.priority >= FeatureKind::Hole.priority();
 
             // Helper: binding to vertex `w` must NEVER bend an Outer or Hole segment off its line,
-            // and must not create a self-pinch on a Line's own polyline.
+            // must not bind to a vertex moved in Case A during this pass, and must not create a
+            // self-pinch on a Line's own polyline.
             let can_bind_to = |w: usize, vertices: &[ArrangementVertex]| -> bool {
+                if moved_in_pass.contains(&w) {
+                    return false;
+                }
                 let pw = vertices[w].pos;
                 if i_is_contour
                     && w != e_i.u
@@ -1916,14 +2183,17 @@ fn run_step3_intersections_and_collinear(
                 true
             };
 
-            // 1. Check existing vertices within EPS_SNAP_M by canonical order:
+            // 1. Check existing vertices strictly within EPS_MERGE_M (0.1 µm) by canonical order:
             //    (dist asc, Reverse(priority), Reverse(is_authored_anchor), source_order asc, vertex_index asc).
-            existing_grid.query_radius(ev.pos, EPS_SNAP_M, &mut nearby_buf);
+            //    Never bind a crossing beyond EPS_MERGE_M to an earlier-pass derived crossing,
+            //    interior curve sample, or third-feature vertex (prevents 5° wedge collapse,
+            //    curved-leg zipping, and pulling crossings onto nearby reflex Outer corners).
+            existing_grid.query_radius(ev.pos, EPS_MERGE_M, &mut nearby_buf);
             let mut chosen_v: Option<usize> = None;
             let mut best_key: Option<(f64, RepKey)> = None;
             for &w in &nearby_buf {
                 let d = ev.pos.distance(vertices[w].pos);
-                if d > EPS_SNAP_M || !can_bind_to(w, vertices) {
+                if d > EPS_MERGE_M || !can_bind_to(w, vertices) {
                     continue;
                 }
                 let key = (d, vertices[w].rep_key());
@@ -2009,7 +2279,7 @@ fn run_step3_intersections_and_collinear(
     }
 
     apply_edge_splits(source_paths, &working_edges, &edge_splits);
-    apply_vertex_remap(source_paths, &vertex_remap);
+    apply_vertex_remap(source_paths, &vertex_remap)?;
     Ok(true)
 }
 
@@ -3880,5 +4150,616 @@ mod tests {
         // 10,400 junction vertices (excluding the 4 ordinary outer corners).
         assert_eq!(arr.junction_vertices.len(), 10_400);
         assert!(arr.passes <= 2);
+    }
+
+    #[test]
+    fn four_line_remap_cycle_terminates_without_hanging() {
+        // Review Finding 1 reproducer: 4 straight lines on [0,1]^2 where Step 1 merges
+        // L0/L3 at w1 and L1/L2 at w2 (12.04 µm apart, snapped=false), and naive Step 3
+        // remaps w2 -> w1 and w1 -> w2 in the same pass, causing an infinite loop.
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+        let lines = vec![
+            straight_line(
+                "l0",
+                vec![DVec2::new(0.20, 0.500000), DVec2::new(0.500000, 0.500000)],
+                false,
+            ),
+            straight_line(
+                "l1",
+                vec![DVec2::new(0.20, 0.500008), DVec2::new(0.500009, 0.500008)],
+                false,
+            ),
+            straight_line(
+                "l2",
+                vec![DVec2::new(0.500009, 0.500008), DVec2::new(0.75, 0.500008)],
+                false,
+            ),
+            straight_line(
+                "l3",
+                vec![DVec2::new(0.500000, 0.500000), DVec2::new(0.75, 0.500000)],
+                false,
+            ),
+        ];
+        // Must terminate promptly and converge cleanly (never hang).
+        let arr = PlanarArrangement::build(&outer, &names, &[], &lines, &settings)
+            .expect("4-line remap-cycle reproducer must converge cleanly without hanging");
+        assert!(arr.passes <= MAX_ARRANGE_ITERS);
+        assert_eq!(arr.line_chains.len(), 4);
+
+        // Defensive cycle-safety check on apply_vertex_remap itself: a cyclic map must return
+        // an explicit Err rather than looping forever.
+        let mut dummy_paths = vec![SourceSegmentChain {
+            source: SourceId::Line(0),
+            segment_idx: 0,
+            source_order: 1,
+            kind: FeatureKind::Line,
+            verts: vec![0, 1],
+        }];
+        let mut cyclic = BTreeMap::new();
+        cyclic.insert(0usize, 1usize);
+        cyclic.insert(1usize, 0usize);
+        let err = apply_vertex_remap(&mut dummy_paths, &cyclic)
+            .expect_err("cyclic vertex remap must return Err rather than hang");
+        assert!(err.contains("Cycle"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn exact_zero_offset_curved_outer_sharing_via_outline_to_shape() {
+        // Review Finding 2a: exact 0.0 m curved contour sharing from shapes2d::outline_to_shape
+        // must converge and keep the Outer contour bit-identical.
+        use crate::garment::{polygon::PolygonPattern, shapes2d};
+
+        // Smooth closed 4-corner curved panel with mirrored handles so outline_to_shape
+        // emits the exact cubic curves at 0.0 m offset.
+        let mut curves_map = BTreeMap::new();
+        let p0 = DVec2::new(0.0, 0.0);
+        let p1 = DVec2::new(1.0, 0.0);
+        let p2 = DVec2::new(1.0, 1.0);
+        let p3 = DVec2::new(0.0, 1.0);
+        let t0 = DVec2::new(0.15, -0.15);
+        let t1 = DVec2::new(0.15, 0.15);
+        let t2 = DVec2::new(-0.15, 0.15);
+        let t3 = DVec2::new(-0.15, -0.15);
+        curves_map.insert("e0".into(), [p0 + t0, p1 - t1]);
+        curves_map.insert("e1".into(), [p1 + t1, p2 - t2]);
+        curves_map.insert("e2".into(), [p2 + t2, p3 - t3]);
+        curves_map.insert("e3".into(), [p3 + t3, p0 - t0]);
+
+        let poly = PolygonPattern {
+            points: vec![p0, p1, p2, p3],
+            edges: vec!["e0".into(), "e1".into(), "e2".into(), "e3".into()],
+            subdivisions: 0,
+            meshing: None,
+            curves: curves_map,
+            holes: vec![],
+            lines: vec![],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+
+        let mut outer = Vec::new();
+        let mut outer_names = Vec::new();
+        for k in 0..poly.points.len() {
+            let pts = poly.edge_points(k).unwrap();
+            assert!(pts.len() >= 5, "curved edge should flatten to >= 5 samples");
+            for &p in &pts[..pts.len() - 1] {
+                outer.push(p);
+                outer_names.push(poly.edges[k].clone());
+            }
+        }
+
+        let exact_shape = shapes2d::outline_to_shape("exact_outline".into(), &poly).unwrap();
+        let settings = MeshingSettings::default();
+        let arr = PlanarArrangement::build(&outer, &outer_names, &[], &[exact_shape], &settings)
+            .expect("exact 0.0 m curved outer sharing from outline_to_shape must converge");
+
+        for &p in &outer {
+            let v = find_vertex_near(&arr, p, 0.0)
+                .expect("outer contour vertex must remain bit-identical");
+            assert_eq!(arr.vertices[v].pos.x.to_bits(), p.x.to_bits());
+            assert_eq!(arr.vertices[v].pos.y.to_bits(), p.y.to_bits());
+        }
+        assert_eq!(arr.outer_cycle.len(), outer.len());
+    }
+
+    #[test]
+    fn curve_sample_coincident_with_outer_vertex_has_no_zero_length_edge() {
+        // Review Finding 2b: a curve sample of a curved Line landing on (within <= 1e-12 m of)
+        // an Outer vertex must deduplicate cleanly onto the Outer vertex without creating a
+        // zero-length edge.
+        let settings = MeshingSettings::default();
+        let curved_line = InternalLine {
+            id: "arc_touch".into(),
+            points: vec![DVec2::new(0.2, 0.4), DVec2::new(0.8, 0.4)],
+            tangents: vec![DVec2::new(0.2, 0.3), DVec2::new(0.2, -0.3)],
+            closed: false,
+            group: None,
+        };
+        let samples = curved_line.samples().unwrap();
+        assert!(samples.len() >= 9);
+        let mid_sample = samples[samples.len() / 2];
+
+        // Place a reflex-like / indented Outer vertex at `mid_sample` (exact 0.0 m) and also
+        // shifted by 5e-13 m (within EXACT_COINCIDENCE_M = 1e-12 m), staying above the curve.
+        for offset in [0.0, 5e-13] {
+            let outer_v = mid_sample + DVec2::new(0.0, offset);
+            let outer = vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(1.0, 0.0),
+                DVec2::new(1.0, 1.0),
+                outer_v,
+                DVec2::new(0.0, 1.0),
+            ];
+            let names = vec![
+                "bottom".into(),
+                "right".into(),
+                "top_r".into(),
+                "top_l".into(),
+                "left".into(),
+            ];
+            let arr = PlanarArrangement::build(
+                &outer,
+                &names,
+                &[],
+                std::slice::from_ref(&curved_line),
+                &settings,
+            )
+            .expect("curve sample within 1e-12 m of Outer vertex must arrange cleanly");
+
+            let ov_idx =
+                find_vertex_near(&arr, outer_v, 0.0).expect("outer vertex must stay bit-identical");
+            assert_eq!(arr.vertices[ov_idx].pos.x.to_bits(), outer_v.x.to_bits());
+            assert_eq!(arr.vertices[ov_idx].pos.y.to_bits(), outer_v.y.to_bits());
+            assert!(arr.junction_vertices.contains(&ov_idx));
+            for e in &arr.edges {
+                let len = arr.vertices[e.u].pos.distance(arr.vertices[e.v].pos);
+                assert!(len > 1e-12, "found degenerate edge of length {len:.3e}");
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_curved_lines_80nm_apart_do_not_snap_or_create_junctions() {
+        // Review Finding 2c: two disjoint curved lines whose interior curve samples pass 80 nm
+        // (8e-8 m <= EPS_MERGE_M = 1e-7 m) apart must NOT snap Line-to-Line and must produce
+        // zero junction vertices.
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+
+        // Two opposite-curving arcs whose apices are 80 nm apart while endpoints are 20 cm apart.
+        let c_top = InternalLine {
+            id: "c_top".into(),
+            points: vec![DVec2::new(0.2, 0.6), DVec2::new(0.8, 0.6)],
+            tangents: vec![DVec2::new(0.2, -0.1 / 0.75), DVec2::new(0.2, 0.1 / 0.75)],
+            closed: false,
+            group: None,
+        };
+        let s_top = c_top.samples().unwrap();
+        let min_top_y = s_top[1..s_top.len() - 1]
+            .iter()
+            .map(|p| p.y)
+            .fold(f64::INFINITY, f64::min);
+
+        let c_bot = InternalLine {
+            id: "c_bot".into(),
+            points: vec![DVec2::new(0.2, 0.4), DVec2::new(0.8, 0.4)],
+            tangents: vec![
+                DVec2::new(0.2, (min_top_y - 8e-8 - 0.4) / 0.75),
+                DVec2::new(0.2, -(min_top_y - 8e-8 - 0.4) / 0.75),
+            ],
+            closed: false,
+            group: None,
+        };
+        let s_bot = c_bot.samples().unwrap();
+        let max_bot_y = s_bot[1..s_bot.len() - 1]
+            .iter()
+            .map(|p| p.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let gap = min_top_y - max_bot_y;
+        assert!(
+            gap > 0.0 && gap <= EPS_MERGE_M,
+            "test setup: expected 0 < gap <= EPS_MERGE_M (100 nm), got {gap:.3e}"
+        );
+
+        let arr = PlanarArrangement::build(&outer, &names, &[], &[c_top, c_bot], &settings)
+            .expect("disjoint curved lines 80 nm apart must arrange cleanly");
+        assert!(
+            arr.junction_vertices.is_empty(),
+            "disjoint curved lines 80 nm apart must produce 0 junction vertices, got {:?}",
+            arr.junction_vertices
+        );
+        for &p in s_top[1..s_top.len() - 1]
+            .iter()
+            .chain(&s_bot[1..s_bot.len() - 1])
+        {
+            let v = find_vertex_near(&arr, p, 0.0)
+                .expect("interior curve sample must stay bit-identical");
+            assert_eq!(arr.vertices[v].pos.x.to_bits(), p.x.to_bits());
+            assert_eq!(arr.vertices[v].pos.y.to_bits(), p.y.to_bits());
+            assert!(!arr.vertices[v].snapped);
+        }
+    }
+
+    #[test]
+    fn five_degree_wedge_dist_bc_under_10um_straight_curved_and_pass1_snap() {
+        // Review Findings 3a & 3b(i): 5° wedge with B at 80 µm from apex A (so dist(B, C) ≈ 9.1 µm
+        // <= EPS_SNAP_M) must not collapse:
+        // (a) straight legs across a pass-1 snap (where B is created in Pass 0 and C in Pass 1),
+        // (b) curved leg having an interior curve sample within 9 µm of C.
+        let settings = MeshingSettings::default();
+        let ang2 = 5.0_f64.to_radians();
+        let dir1 = DVec2::new(1.0, 0.0);
+        let dir2 = DVec2::new(ang2.cos(), ang2.sin());
+        let ang3 = 135.0_f64.to_radians();
+        let dir3 = DVec2::new(ang3.cos(), ang3.sin());
+
+        // --- (a) Straight-leg 5° wedge with B at 80 µm and C created on Pass 1 ---
+        let (outer, names) = unit_square();
+        let apex0 = DVec2::new(0.5, 0.5);
+        let b0 = apex0 + dir1 * 80e-6;
+        let t_c = 80e-6 / (ang2.cos() + ang2.sin());
+        let c0 = apex0 + dir2 * t_c;
+        let dist_bc = b0.distance(c0);
+        assert!(
+            dist_bc < EPS_SNAP_M,
+            "test setup: dist(B, C) must be < EPS_SNAP_M, got {dist_bc:.3e}"
+        );
+        let l1_s = straight_line("l1", vec![apex0 - dir1 * 0.2, apex0 + dir1 * 0.2], false);
+        let l2_s = straight_line("l2", vec![apex0 - dir2 * 0.2, apex0 + dir2 * 0.2], false);
+        let l3_s = straight_line("l3", vec![b0 - dir3 * 0.2, b0 + dir3 * 0.2], false);
+        let arr_a1 =
+            PlanarArrangement::build(&outer, &names, &[], &[l1_s.clone(), l2_s, l3_s], &settings)
+                .expect("straight 5° wedge with B at 80 µm must not collapse");
+        let va1 = find_vertex_near(&arr_a1, apex0, 1e-12).expect("A missing");
+        let vb1 = find_vertex_near(&arr_a1, b0, 1e-12).expect("B missing");
+        let vc1 = find_vertex_near(&arr_a1, c0, 1e-12).expect("C missing");
+        assert_ne!(va1, vb1);
+        assert_ne!(va1, vc1);
+        assert_ne!(vb1, vc1);
+
+        // (a2) Explicit Pass-1 crossing C (9.1 µm from Pass-0 derived crossing B):
+        // L1 (0°) and L3 (135° through B = (0.5 + 80 µm, 0.5)) cross at B in Pass 0.
+        // L3 ends 1.5 µm past C at q_tip, snapping 0.5 µm up onto horizontal cap line l_cap2 in
+        // Pass 0 Step 2. L2 runs 200 µm from apex0 at 5° with its right tip shifted +6 µm in y
+        // so it passes above l_cap2 and misses L3 in Pass 0. In Pass 0 Step 2, l_rail snaps +6 µm
+        // onto l_wall_l/l_wall_r (invisible to Pass 0 Step 2's snapshot_pos for L2). In Pass 1
+        // Step 2, L2's right tip snaps -6 µm onto l_rail, swinging L2 across L3 at C (9.1 µm from
+        // Pass-0 derived crossing B) in Pass 1 Step 3.
+        let q_tip2 = c0 + dir3 * 1.5e-6;
+        // Symmetric downward-opening cubic arch whose middle interior curve sample sits at exact
+        // q_tip2 (immovable!): in Pass 0 Step 1, q_tip2 merges onto that immovable curve sample
+        // without moving (zero pivot of L3, so L3 passes through exact b0 and c0), and Step 2
+        // never drags the immovable curve sample toward pre-snap L2. Every other point of the
+        // arch lies strictly below y = q_tip2.y, so pre-snap L2 misses it completely in Pass 0.
+        let l_cap2 = InternalLine {
+            id: "l_cap2".into(),
+            points: vec![
+                DVec2::new(q_tip2.x - 0.0005, q_tip2.y - 0.02),
+                DVec2::new(q_tip2.x + 0.0005, q_tip2.y - 0.02),
+            ],
+            tangents: vec![
+                DVec2::new(0.0001, 0.02 / 0.75),
+                DVec2::new(0.0001, -0.02 / 0.75),
+            ],
+            closed: false,
+            group: None,
+        };
+        let cap_samples = l_cap2.samples().unwrap();
+        let cap_mid = cap_samples[cap_samples.len() / 2];
+        assert!(
+            cap_mid.distance(q_tip2) < 1e-12,
+            "test setup: arch apex curve sample must coincide with q_tip2"
+        );
+        let l3_p1 = straight_line("l3_p1", vec![b0 - dir3 * 0.05, q_tip2], false);
+        // 30° rail through p_right2_final with normal n_rail = (0.5, -0.866) pointing down-right:
+        // - p_right2_pre starts 6 µm up-left (-n_rail), so pre-snap L2 passes ~3.7 µm above c0
+        //   and misses L3 completely in Pass 0.
+        // - l_rail starts 6 µm down-right (+n_rail), 12 µm (> EPS_SNAP_M) from p_right2_pre, and
+        //   never crosses L2. Its distant endpoints (±0.01 along 30°) snap onto l_wall_l/l_wall_r
+        //   in Pass 0 Step 2, moving l_rail onto p_right2_final.
+        // - In Pass 1 Step 2, p_right2_pre snaps +6 µm * n_rail onto exact p_right2_final (meeting
+        //   l_rail at 25°), swinging L2 across L3 at exact c0 (9.1 µm from Pass-0 crossing b0).
+        let p_right2_final = apex0 + dir2 * 110e-6;
+        let rail_ang = 30.0_f64.to_radians();
+        let t_rail = DVec2::new(rail_ang.cos(), rail_ang.sin());
+        let n_rail = DVec2::new(rail_ang.sin(), -rail_ang.cos());
+        let p_right2_pre = p_right2_final - n_rail * 6e-6;
+        let l2_p1 = straight_line("l2_p1", vec![apex0, p_right2_pre], false);
+        let l_wall_l = straight_line(
+            "l_wall_l",
+            vec![
+                p_right2_final - t_rail * 0.02,
+                p_right2_final - t_rail * 0.005,
+            ],
+            false,
+        );
+        let l_wall_r = straight_line(
+            "l_wall_r",
+            vec![
+                p_right2_final + t_rail * 0.005,
+                p_right2_final + t_rail * 0.02,
+            ],
+            false,
+        );
+        let l_rail = straight_line(
+            "l_rail",
+            vec![
+                p_right2_final + n_rail * 6e-6 - t_rail * 0.01,
+                p_right2_final + n_rail * 6e-6 + t_rail * 0.01,
+            ],
+            false,
+        );
+        let arr_p1 = PlanarArrangement::build(
+            &outer,
+            &names,
+            &[],
+            &[l1_s, l3_p1, l_cap2, l_wall_l, l_wall_r, l_rail, l2_p1],
+            &settings,
+        )
+        .expect("5° wedge with Pass-1 crossing C at 9.1 µm from Pass-0 B must not collapse");
+        assert!(
+            arr_p1.passes >= 2,
+            "test setup: expected >= 2 passes so C is created on Pass 1, got {}",
+            arr_p1.passes
+        );
+        let va_p1 = find_vertex_near(&arr_p1, apex0, 1e-10).expect("Pass-1 wedge vertex A missing");
+        let vb_p1 = find_vertex_near(&arr_p1, b0, 1e-10).expect("Pass-1 wedge vertex B missing");
+        let vc_p1 = find_vertex_near(&arr_p1, c0, 1e-10)
+            .expect("Pass-1 wedge vertex C missing (bound to Pass-0 derived crossing B!)");
+        assert_ne!(va_p1, vb_p1);
+        assert_ne!(va_p1, vc_p1);
+        assert_ne!(vb_p1, vc_p1);
+    }
+
+    #[test]
+    fn five_degree_wedge_with_curved_leg_does_not_bind_crossing_to_curve_sample() {
+        // Review Finding 3b(i): 5° wedge with B at 80 µm from apex A (dist(B, C) ≈ 9.1 µm) whose
+        // curved leg has an interior curve sample within 9 µm of C must not zip C onto the sample.
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+        let ang2 = 5.0_f64.to_radians();
+        let t_c = 80e-6 / (ang2.cos() + ang2.sin());
+
+        let curved_l1 = InternalLine {
+            id: "curved_l1".into(),
+            points: vec![DVec2::new(0.2, 0.5), DVec2::new(0.8, 0.5)],
+            tangents: vec![DVec2::new(0.2, 0.02), DVec2::new(0.2, -0.02)],
+            closed: false,
+            group: None,
+        };
+        let s_l1 = curved_l1.samples().unwrap();
+        assert!(s_l1.len() >= 9);
+        let mid_idx = s_l1.len() / 2;
+        let sample_s = s_l1[mid_idx];
+        let seg_dir1 = (s_l1[mid_idx] - s_l1[mid_idx - 1]).normalize();
+        let rot = |v: DVec2, rad: f64| {
+            let (si, co) = rad.sin_cos();
+            DVec2::new(co * v.x - si * v.y, si * v.x + co * v.y)
+        };
+        let seg_len = s_l1[mid_idx].distance(s_l1[mid_idx - 1]);
+        assert!(seg_len > 100e-6);
+        let apex_c = sample_s - seg_dir1 * 73.56e-6;
+        let dir2_c = rot(seg_dir1, 5.0_f64.to_radians());
+        let dir3_c = rot(seg_dir1, 135.0_f64.to_radians());
+        let b_c = apex_c + seg_dir1 * 80e-6;
+        let c_c = apex_c + dir2_c * t_c;
+        assert!(
+            sample_s.distance(c_c) < 9e-6,
+            "test setup: curve sample s must lie within 9 µm of C, got {:.3e}",
+            sample_s.distance(c_c)
+        );
+
+        let l2_c = straight_line(
+            "l2_c",
+            vec![apex_c - dir2_c * 0.15, apex_c + dir2_c * 0.15],
+            false,
+        );
+        let l3_c = straight_line(
+            "l3_c",
+            vec![b_c - dir3_c * 0.15, b_c + dir3_c * 0.15],
+            false,
+        );
+        let arr_c =
+            PlanarArrangement::build(&outer, &names, &[], &[curved_l1, l2_c, l3_c], &settings)
+                .expect("curved-leg 5° wedge must arrange without zipping");
+
+        // Curve sample `sample_s` must NOT have C bound to it and must remain untouched!
+        let vs = find_vertex_near(&arr_c, sample_s, 0.0).expect("curve sample s must not move");
+        assert_eq!(arr_c.vertices[vs].pos.x.to_bits(), sample_s.x.to_bits());
+        assert_eq!(arr_c.vertices[vs].pos.y.to_bits(), sample_s.y.to_bits());
+        let vc_c = find_vertex_near(&arr_c, c_c, 1e-10)
+            .expect("crossing C must keep its own vertex (not bind to curve sample s)");
+        assert_ne!(vc_c, vs);
+        assert!(
+            !arr_c.junction_vertices.contains(&vs),
+            "untouched curve sample s must not become a junction vertex"
+        );
+    }
+
+    #[test]
+    fn mid_segment_t_junction_five_degree_wedge_and_exact_touch_not_snapped() {
+        // Review Findings 4a & 4b:
+        // (a) L2 starts at a mid-segment T-junction A (1 µm off L1 -> snaps in same pass) and goes
+        //     at 5° to an authored anchor C 80 µm away (6.97 µm <= EPS_SNAP_M from L1): C must NOT
+        //     snap flat onto L1.
+        // (b) Exact dist == 0.0 T-junction on L1 must NOT mark A as `snapped = true` in Step 2,
+        //     and must still keep C from collapsing onto L1.
+        // (c) 3-line mid-segment T-junction 5° wedge where L3 starts at authored anchor B on L1
+        //     (80 µm from A) and crosses L2 at C (9.1 µm from B) preserves all 3 distinct vertices.
+        let (outer, names) = unit_square();
+        let settings = MeshingSettings::default();
+        let ang5 = 5.0_f64.to_radians();
+        let dir5 = DVec2::new(ang5.cos(), ang5.sin());
+
+        let l1 = straight_line(
+            "l1",
+            vec![DVec2::new(0.2, 0.5), DVec2::new(0.8, 0.5)],
+            false,
+        );
+
+        // (a) Same-pass T-junction at A (1 µm above L1), C at 80 µm along 5° (6.97 µm above L1).
+        let a_near = DVec2::new(0.5, 0.5 + 1e-6);
+        let c_anchor = DVec2::new(0.5, 0.5) + dir5 * 80e-6;
+        assert!(c_anchor.y - 0.5 < EPS_SNAP_M);
+        let l2_near = straight_line(
+            "l2_near",
+            vec![a_near, c_anchor, DVec2::new(0.7, 0.6)],
+            false,
+        );
+        let arr_a =
+            PlanarArrangement::build(&outer, &names, &[], &[l1.clone(), l2_near], &settings)
+                .expect("mid-segment T-junction 5° wedge must not collapse");
+        let vc_a = find_vertex_near(&arr_a, c_anchor, 1e-12)
+            .expect("authored anchor C 6.97 µm above L1 must NOT collapse onto L1");
+        assert!(!arr_a.vertices[vc_a].snapped);
+
+        // (b) Exact dist == 0.0 T-junction at A = (0.5, 0.5): A must NOT be marked snapped.
+        let a_exact = DVec2::new(0.5, 0.5);
+        let l2_exact = straight_line(
+            "l2_exact",
+            vec![a_exact, c_anchor, DVec2::new(0.7, 0.6)],
+            false,
+        );
+        let arr_b =
+            PlanarArrangement::build(&outer, &names, &[], &[l1.clone(), l2_exact], &settings)
+                .expect("exact mid-segment T-junction 5° wedge must succeed");
+        let va_b = find_vertex_near(&arr_b, a_exact, 0.0).expect("exact T-junction A missing");
+        assert!(
+            !arr_b.vertices[va_b].snapped,
+            "dist == 0.0 T-junction must NOT be marked snapped in Step 2"
+        );
+        let vc_b = find_vertex_near(&arr_b, c_anchor, 1e-12)
+            .expect("authored anchor C must remain at exact 5° position");
+        assert!(!arr_b.vertices[vc_b].snapped);
+
+        // (c) 3-line mid-segment T-junction 5° wedge with B at 80 µm (authored anchor on L1).
+        let ang3 = 135.0_f64.to_radians();
+        let dir3 = DVec2::new(ang3.cos(), ang3.sin());
+        let b_pt = DVec2::new(0.5 + 80e-6, 0.5);
+        let t_c = 80e-6 / (ang5.cos() + ang5.sin());
+        let c_pt = a_exact + dir5 * t_c;
+        let l2_full = straight_line("l2_full", vec![a_exact, a_exact + dir5 * 0.2], false);
+        let l3_t = straight_line("l3_t", vec![b_pt, b_pt + dir3 * 0.1], false);
+        let arr_c = PlanarArrangement::build(&outer, &names, &[], &[l1, l2_full, l3_t], &settings)
+            .expect("3-line mid-segment T-junction 5° wedge must not collapse");
+        let va_c = find_vertex_near(&arr_c, a_exact, 1e-12).expect("A missing");
+        let vb_c = find_vertex_near(&arr_c, b_pt, 1e-12).expect("B missing");
+        let vc_c = find_vertex_near(&arr_c, c_pt, 1e-12).expect("C missing");
+        assert_ne!(va_c, vb_c);
+        assert_ne!(va_c, vc_c);
+        assert_ne!(vb_c, vc_c);
+    }
+
+    #[test]
+    fn crossing_8_5um_from_reflex_outer_corner_keeps_own_vertex_and_passes_angle_floor() {
+        // Review Finding 3b(ii): two internal lines crossing 8.49 µm (< EPS_SNAP_M) from a reflex
+        // Outer corner must keep their own derived crossing vertex (never pulled onto the corner)
+        // and pass the 2.0° angle floor.
+        let outer = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(1.0, 0.0),
+            DVec2::new(1.0, 0.5),
+            DVec2::new(0.5, 0.5),
+            DVec2::new(0.5, 1.0),
+            DVec2::new(0.0, 1.0),
+        ];
+        let names: Vec<String> = (0..6).map(|i| format!("e{i}")).collect();
+        let settings = MeshingSettings::default();
+
+        let reflex = DVec2::new(0.5, 0.5);
+        let cross_pt = DVec2::new(0.5 - 6e-6, 0.5 - 6e-6);
+        let dist = reflex.distance(cross_pt);
+        assert!(
+            (dist - 8.485e-6).abs() < 1e-7 && dist < EPS_SNAP_M,
+            "test setup: crossing must be ~8.5 µm from reflex corner, got {dist:.3e}"
+        );
+
+        // L1 passes through cross_pt sloping -0.5° downward to the right, and L2 passes through
+        // cross_pt tilted 5° off vertical (so neither line's endpoints lie within EPS_SNAP_M of
+        // Outer, and they cross cleanly at 84.5° at cross_pt). If cross_pt is erroneously pulled
+        // onto the reflex corner (0.5, 0.5), L1's right arm meets the horizontal Outer edge e2 at
+        // ~0.5° < 2.0° and falsely trips the junction-angle floor.
+        let dy = 0.4 * 0.5_f64.to_radians().tan();
+        let l1 = straight_line(
+            "horiz_near_reflex",
+            vec![
+                cross_pt + DVec2::new(-0.4, dy),
+                cross_pt + DVec2::new(0.4, -dy),
+            ],
+            false,
+        );
+        let dx2 = 0.4 * 5.0_f64.to_radians().tan();
+        let l2 = straight_line(
+            "vert_near_reflex",
+            vec![
+                cross_pt + DVec2::new(dx2, -0.4),
+                cross_pt + DVec2::new(-dx2, 0.4),
+            ],
+            false,
+        );
+
+        let arr = PlanarArrangement::build(&outer, &names, &[], &[l1, l2], &settings).expect(
+            "crossing 8.5 µm from reflex corner must keep its own vertex and pass angle floor",
+        );
+        let vr = find_vertex_near(&arr, reflex, 0.0).expect("reflex corner missing");
+        let vp = find_vertex_near(&arr, cross_pt, 1e-12)
+            .expect("crossing must keep its own vertex at cross_pt");
+        assert_ne!(vr, vp);
+        assert!(arr.vertices[vp].is_derived_crossing);
+        assert!(arr.junction_vertices.contains(&vp));
+        assert!(!arr.junction_vertices.contains(&vr));
+    }
+
+    #[test]
+    fn edge_grid_and_vertex_grid_huge_spans_do_not_overflow_or_loop() {
+        // Review Finding 5: EdgeGrid::new, EdgeGrid::query_aabb, and VertexGrid::query_radius
+        // must not overflow i64 or loop excessively on huge coordinate spans or radii.
+        let segs_huge = vec![
+            (DVec2::new(-1e15, -1e15), DVec2::new(1e15, 1e15)),
+            (DVec2::new(0.0, 0.0), DVec2::new(1.0, 1.0)),
+        ];
+        let eg = EdgeGrid::new(&segs_huge, 1e-5);
+        let mut out = Vec::new();
+        eg.query_aabb(DVec2::new(-1e15, -1e15), DVec2::new(1e15, 1e15), &mut out);
+        assert_eq!(out, vec![0, 1]);
+
+        // Extreme f64 coordinates where hi - lo overflows f64 and x1 - x0 overflows i64.
+        let segs_extreme = vec![
+            (DVec2::new(-1e300, -1e300), DVec2::new(1e300, 1e300)),
+            (DVec2::new(0.0, 0.0), DVec2::new(1e-3, 1e-3)),
+        ];
+        let eg_ext = EdgeGrid::new(&segs_extreme, 1e-5);
+        eg_ext.query_aabb(
+            DVec2::new(-1e308, -1e308),
+            DVec2::new(1e308, 1e308),
+            &mut out,
+        );
+        assert_eq!(out, vec![0, 1]);
+
+        // Small-cell EdgeGrid queried with huge AABB.
+        let segs_small = vec![
+            (DVec2::new(0.0, 0.0), DVec2::new(1e-3, 0.0)),
+            (DVec2::new(0.0, 1e-3), DVec2::new(1e-3, 1e-3)),
+        ];
+        let eg_small = EdgeGrid::new(&segs_small, 1e-5);
+        eg_small.query_aabb(DVec2::new(-1e15, -1e15), DVec2::new(1e15, 1e15), &mut out);
+        assert_eq!(out, vec![0, 1]);
+
+        // VertexGrid queried with huge radius (1e9 / 2e-5 = 5e13 cells per axis without a cap).
+        let vg = VertexGrid::from_vertices(
+            &[
+                (0, DVec2::new(0.0, 0.0)),
+                (1, DVec2::new(10.0, -5.0)),
+                (2, DVec2::new(1e15, 1e15)),
+            ],
+            2.0 * EPS_SNAP_M,
+        );
+        vg.query_radius(DVec2::ZERO, 1e9, &mut out);
+        assert!(out.contains(&0) && out.contains(&1));
+        vg.query_radius(DVec2::ZERO, 1e308, &mut out);
+        assert_eq!(out, vec![0, 1, 2]);
     }
 }
