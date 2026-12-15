@@ -3,8 +3,8 @@
 //!   `CompiledGarment::contact_exclusions()` matches the legacy exclusion loop identically
 //!   on all existing templates, rewrite fixtures, built-in `garment_spec` presets, and
 //!   synthetic v0.2.8 cases.
-//! - End-to-end CPU VBD & OGC determinism and consumer parity check across `VbdSolver::new`
-//!   and `body_comfort::contact_world`.
+//! - End-to-end CPU VBD & OGC old-vs-new exclusion parity check across `VbdSolver::new`
+//!   (new exclusions vs installed legacy-exclusion `OgcWorld`) and `body_comfort::contact_world`.
 
 use fashioncraft::{
     authoring::{self, Command},
@@ -685,29 +685,48 @@ fn vbd_and_ogc_determinism_match_legacy_exclusions_on_existing_templates() {
             assert_eq!(a.mollifier_epsilon.to_bits(), b.mollifier_epsilon.to_bits());
         }
 
-        // Run two independent VbdSolver instances for 5 CPU steps and assert bit-identical
-        // positions and velocities (and re-check OgcWorld parity on the stepped state).
+        // Build one VbdSolver normally (using `CompiledGarment::contact_exclusions()`) and
+        // install a legacy-exclusion OgcWorld (constructed from `legacy_contact_exclusions`
+        // with the exact same `set_inert`, `validate_start`, and `directional_bounds` settings
+        // as `VbdSolver::new`) into the second solver, then run 5 CPU steps and assert
+        // bit-identical positions and velocities (and re-check OgcWorld parity on the stepped state).
         let settings = VbdSettings {
             dt: 1.0 / 60.0,
             iterations: 8,
             max_substeps: 1,
             ..Default::default()
         };
-        let mut solver_a = VbdSolver::new(Arc::clone(&garment), None, &garment.initial_state)
-            .expect("VbdSolver::new A");
-        let mut solver_b = VbdSolver::new(Arc::clone(&garment), None, &garment.initial_state)
-            .expect("VbdSolver::new B");
-        let mut state_a = garment.initial_state.clone();
-        let mut state_b = garment.initial_state.clone();
+        let mut solver_new = VbdSolver::new(Arc::clone(&garment), None, &garment.initial_state)
+            .expect("VbdSolver::new (new exclusions)");
+        let mut solver_legacy = VbdSolver::new(Arc::clone(&garment), None, &garment.initial_state)
+            .expect("VbdSolver::new (legacy exclusions)");
+        let mut legacy_solver_world = OgcWorld::new(
+            &garment.initial_state.x,
+            faces.clone(),
+            n,
+            legacy_excluded.clone(),
+        )
+        .unwrap();
+        legacy_solver_world
+            .set_inert(garment.inert.clone())
+            .unwrap();
+        legacy_solver_world
+            .validate_start(&garment.initial_state.x)
+            .unwrap();
+        legacy_solver_world.directional_bounds = solver_new.world.directional_bounds;
+        assert!(legacy_solver_world.directional_bounds);
+        solver_legacy.world = legacy_solver_world;
+        let mut state_new = garment.initial_state.clone();
+        let mut state_legacy = garment.initial_state.clone();
         for step in 0..5 {
-            solver_a
-                .step(&mut state_a, &settings, None)
-                .unwrap_or_else(|e| panic!("{} step {step} A failed: {e}", path.display()));
-            solver_b
-                .step(&mut state_b, &settings, None)
-                .unwrap_or_else(|e| panic!("{} step {step} B failed: {e}", path.display()));
+            solver_new
+                .step(&mut state_new, &settings, None)
+                .unwrap_or_else(|e| panic!("{} step {step} new failed: {e}", path.display()));
+            solver_legacy
+                .step(&mut state_legacy, &settings, None)
+                .unwrap_or_else(|e| panic!("{} step {step} legacy failed: {e}", path.display()));
         }
-        for (i, (pa, pb)) in state_a.x.iter().zip(&state_b.x).enumerate() {
+        for (i, (pa, pb)) in state_new.x.iter().zip(&state_legacy.x).enumerate() {
             assert_eq!(
                 pa.to_array().map(f64::to_bits),
                 pb.to_array().map(f64::to_bits),
@@ -715,7 +734,7 @@ fn vbd_and_ogc_determinism_match_legacy_exclusions_on_existing_templates() {
                 path.display()
             );
         }
-        for (i, (va, vb)) in state_a.v.iter().zip(&state_b.v).enumerate() {
+        for (i, (va, vb)) in state_new.v.iter().zip(&state_legacy.v).enumerate() {
             assert_eq!(
                 va.to_array().map(f64::to_bits),
                 vb.to_array().map(f64::to_bits),
@@ -725,10 +744,10 @@ fn vbd_and_ogc_determinism_match_legacy_exclusions_on_existing_templates() {
         }
 
         let det_step_old = world_old
-            .detect(&state_a.x, query_radius, &ogc_settings)
+            .detect(&state_new.x, query_radius, &ogc_settings)
             .unwrap();
         let det_step_new = world_new
-            .detect(&state_a.x, query_radius, &ogc_settings)
+            .detect(&state_new.x, query_radius, &ogc_settings)
             .unwrap();
         assert_eq!(det_step_old.radii, det_step_new.radii);
         assert_eq!(det_step_old.contacts.len(), det_step_new.contacts.len());

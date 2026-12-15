@@ -11,7 +11,7 @@
 
 use super::{BoundaryCurve, CompiledSeam, interpolate};
 use crate::model::Mesh;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 pub(crate) const EPS: f64 = 1e-12;
 const MAX_EPS_ALPHA: f64 = 1e-4;
@@ -719,32 +719,37 @@ pub(crate) fn extract_cycle_seam_sets(comp: &Component1d, seam_ids: &[&str]) -> 
         .collect()
 }
 
-fn build_tri_neighbors(mesh: &Mesh) -> Vec<Vec<usize>> {
-    let mut adj = vec![Vec::new(); mesh.uv.len()];
+/// Collects canonical mesh triangle edges whose endpoints both belong to `candidates`
+/// in a single pass over `mesh.triangles`, without allocating a per-vertex `Vec`.
+fn build_tri_neighbors(mesh: &Mesh, candidates: &HashSet<usize>) -> HashSet<[usize; 2]> {
+    let mut edges = HashSet::new();
+    if candidates.is_empty() {
+        return edges;
+    }
     for t in &mesh.triangles {
         let [a, b, c] = t.vertices;
-        adj[a].push(b);
-        adj[a].push(c);
-        adj[b].push(a);
-        adj[b].push(c);
-        adj[c].push(a);
-        adj[c].push(b);
+        let ha = candidates.contains(&a);
+        let hb = candidates.contains(&b);
+        let hc = candidates.contains(&c);
+        if ha && hb {
+            edges.insert([a.min(b), a.max(b)]);
+        }
+        if hb && hc {
+            edges.insert([b.min(c), b.max(c)]);
+        }
+        if ha && hc {
+            edges.insert([a.min(c), a.max(c)]);
+        }
     }
-    for row in &mut adj {
-        row.sort_unstable();
-        row.dedup();
-    }
-    adj
+    edges
 }
 
-fn same_panel_triangle(tri_neighbors: &[Vec<usize>], u: usize, w: usize) -> bool {
-    tri_neighbors
-        .get(u)
-        .is_some_and(|row| row.binary_search(&w).is_ok())
+fn same_panel_triangle(tri_edges: &HashSet<[usize; 2]>, u: usize, w: usize) -> bool {
+    tri_edges.contains(&[u.min(w), u.max(w)])
 }
 
-fn emit_pair(out: &mut Vec<[usize; 2]>, tri_neighbors: &[Vec<usize>], u: usize, w: usize) {
-    if u != w && !same_panel_triangle(tri_neighbors, u, w) {
+fn emit_pair(out: &mut Vec<[usize; 2]>, tri_edges: &HashSet<[usize; 2]>, u: usize, w: usize) {
+    if u != w && !same_panel_triangle(tri_edges, u, w) {
         out.push([u.min(w), u.max(w)]);
     }
 }
@@ -837,7 +842,6 @@ pub(crate) fn compute_extra_exclusions(
     }
 
     let cuts = build_initial_cuts(&links, &eps_alpha);
-    let tri_neighbors = build_tri_neighbors(mesh);
 
     let mut key_to_id: BTreeMap<PointKey, usize> = BTreeMap::new();
     let mut keys: Vec<PointKey> = Vec::new();
@@ -908,7 +912,8 @@ pub(crate) fn compute_extra_exclusions(
         components.entry(root).or_default().push(id);
     }
 
-    let mut extra: Vec<[usize; 2]> = Vec::new();
+    let mut qualifying_groups: Vec<Vec<usize>> = Vec::new();
+    let mut candidate_vertices: HashSet<usize> = HashSet::new();
     for nodes in components.values() {
         let has_junction_vertex = nodes
             .iter()
@@ -933,10 +938,20 @@ pub(crate) fn compute_extra_exclusions(
         if distinct_branches.len() < 2 {
             continue;
         }
-        let verts: Vec<usize> = support_vertices.into_iter().collect();
+        candidate_vertices.extend(support_vertices.iter().copied());
+        qualifying_groups.push(support_vertices.into_iter().collect());
+    }
+
+    if qualifying_groups.is_empty() {
+        return Vec::new();
+    }
+    let tri_edges = build_tri_neighbors(mesh, &candidate_vertices);
+
+    let mut extra: Vec<[usize; 2]> = Vec::new();
+    for verts in &qualifying_groups {
         for (i, &u) in verts.iter().enumerate() {
             for &w in &verts[i + 1..] {
-                emit_pair(&mut extra, &tri_neighbors, u, w);
+                emit_pair(&mut extra, &tri_edges, u, w);
             }
         }
     }
@@ -1359,5 +1374,35 @@ mod tests {
         }];
         let extra_zip = compute_extra_exclusions(&active_zip, &mesh, &junctions, &[compiled_zip]);
         assert!(extra_zip.is_empty());
+    }
+
+    #[test]
+    fn build_tri_neighbors_filters_to_candidate_support_vertices_only() {
+        // Sparse mesh with a large vertex space (50_000 vertices) where only a few vertices
+        // are candidate support vertices: build_tri_neighbors must record only candidate-candidate
+        // triangle edges (no per-vertex Vec over mesh.uv.len()) and match brute-force adjacency.
+        let mut uv = vec![DVec2::ZERO; 50_000];
+        uv[10] = DVec2::new(0.0, 0.0);
+        uv[20] = DVec2::new(0.1, 0.0);
+        uv[30] = DVec2::new(0.05, 0.1);
+        uv[40_000] = DVec2::new(0.0, 0.0);
+        uv[40_001] = DVec2::new(0.1, 0.0);
+        uv[40_002] = DVec2::new(0.05, 0.1);
+        let tris = vec![[10, 20, 30], [40_000, 40_001, 40_002], [100, 101, 102]];
+        let mesh = make_mesh(uv, tris);
+
+        let candidates: HashSet<usize> = [10, 20, 40_000].into_iter().collect();
+        let tri_edges = build_tri_neighbors(&mesh, &candidates);
+        assert_eq!(tri_edges.len(), 1);
+        assert!(same_panel_triangle(&tri_edges, 10, 20));
+        assert!(same_panel_triangle(&tri_edges, 20, 10));
+        assert!(!same_panel_triangle(&tri_edges, 10, 40_000));
+        assert!(!same_panel_triangle(&tri_edges, 20, 40_000));
+        // Non-candidate edges (including [10, 30] and [100, 101]) are not stored.
+        assert!(!same_panel_triangle(&tri_edges, 10, 30));
+        assert!(!same_panel_triangle(&tri_edges, 100, 101));
+
+        // Empty candidates returns empty without scanning.
+        assert!(build_tri_neighbors(&mesh, &HashSet::new()).is_empty());
     }
 }
