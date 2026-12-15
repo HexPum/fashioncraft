@@ -41,6 +41,16 @@ With `holes`/`lines`, a temporary frame two metric units away separates the conv
 
 Legacy `subdivisions` remains accepted (0..4). Without explicit settings, it now maps to `h = 0.1 / 2^subdivisions` m. New examples store `meshing` explicitly. The template remains v2; rectangular v1 is unchanged.
 
+## Standalone planar arrangement (`src/garment/planar_arrangement.rs`)
+
+`src/garment/planar_arrangement.rs` (named separately from the existing 3D avatar-landmark module `src/garment/arrangement.rs`) implements the deterministic material-space planar straight-line graph (PSLG) stage for crossing/touching internal lines and edge-sharing closed internal shapes:
+
+- **Determinism:** sorted-bucket `VertexGrid` and `EdgeGrid` backed by `BTreeMap` (zero `HashMap` iteration), canonical representative keys, and permutation-/reversal-invariant exact intersection coordinates.
+- **Immutability and priority:** `Outer` (3) > `Hole` (2) > `Line` (1). `Outer` and `Hole` vertices never move or merge with each other. Only un-snapped authored `Line` anchors may snap within `EPS_SNAP_M = 10 µm` (unconnected near-misses only, one canonical target per vertex). Interior curve samples and derived crossing vertices never snap in Steps 1–2 or `Line`-to-`Line`; an interior curve sample may project at most once in Step 3 onto a nearly collinear higher-priority `Outer` or `Hole` supporting segment within `EPS_SNAP_M`.
+- **Convergence and validation:** bounded `<= 8`-pass snap-and-split loop (`EPS_MERGE_M = 0.1 µm` for clustering concurrent exact intersections) with an explicit non-convergence error and post-pass sorted-`EdgeGrid` zero-crossing verification; early `max_vertices` guard; minimum junction-angle floor of `2.0°` in material space and `1.0°` in metric space naming both semantic boundary/line IDs and the measured angle; and unrefined-CDT region/manifold validation on post-arrangement cycles (`outer_cycle`, `hole_cycles`) rejecting hole overlaps/nesting/shared edges/pinch vertices and lines leaving material while allowing touching, crossing, and edge-sharing closed internal shapes.
+- **Output metadata:** exports `junction_vertices` containing exclusively interior crossings and T-junctions involving an internal line (excluding ordinary outer-contour corners).
+- **Current wiring status / limitations:** this module is currently standalone and unit-tested in isolation; `domain::validate`, `meshing::triangulate_domain`, `polygon.rs`, `grading`, drafting tools, and importers are unchanged and continue executing the existing disjoint-line pipeline until subsequent integration steps wire it in.
+
 ## Verification
 
 `tests/meshing.rs` checks boundary constraints, the local Delaunay property on internal edges, metric area/angles, reproducibility, mass and seam-length conservation under refinement, and budget failures. Anisotropic cases include an axis rotated by 37°.
