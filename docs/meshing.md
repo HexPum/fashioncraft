@@ -32,6 +32,11 @@ The constant transform is `q = (dot(p,a)/(h*r), dot(p,b)/h)`, where `a,b` are ro
 
 Exhausting the budget produces an explicit error, never a silently incomplete mesh. Fitting caches carry a template/UV/triangle signature: a mesh change invalidates saved positions.
 
+Across an entire `GarmentTemplate`, `compile()` also enforces garment-wide total budgets so lifting per-count caps (up to 1,024 panels, 256 holes/panel, 512 internal lines/panel) cannot be abused by hostile files:
+
+- **250,000 total sample points** (`MAX_TOTAL_SAMPLE_POINTS`) across all outer contours, holes and internal lines.
+- **2,000,000 compiled vertices** (`MAX_TOTAL_VERTICES`) and **4,000,000 compiled triangles** (`MAX_TOTAL_TRIANGLES`), checked both **before meshing** via a conservative lower bound from each panel's net material area, metric constraint spacing and `target_edge_m`/`anisotropy`/`quads` density, and **cumulatively** as each panel finishes meshing. Exceeding either budget fails immediately with an actionable error: single-panel pre-mesh overflows name only that panel, garment-wide pre-mesh overflows name the top 3 dominating panels across the garment, and post-meshing cumulative overflows rank the top 3 panels among those meshed up to and including the failing panel.
+
 With `holes`/`lines`, a temporary frame two metric units away separates the convex hull from cloth constraints, avoiding near-zero angles from rounding. After refinement, faces outside material and frame vertices are removed. An internal line retains cloth on both sides and produces a named chain usable by sewing. Refinement may waste work in empty regions and exhaust the budget; it fails explicitly. Historical inputs without holes/lines retain the previous path. See [drafting-tools.md](drafting-tools.md) and `tests/drafting_tools.rs`.
 
 Legacy `subdivisions` remains accepted (0..4). Without explicit settings, it now maps to `h = 0.1 / 2^subdivisions` m. New examples store `meshing` explicitly. The template remains v2; rectangular v1 is unchanged.

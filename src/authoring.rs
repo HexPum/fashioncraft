@@ -11,7 +11,7 @@ use crate::{
             BoundaryRef, SeamSpec,
             rewrite::{self, Piece},
         },
-        template::{Fabric, FabricProperties, FabricProvenance, Panel, Placement},
+        template::{Fabric, FabricProperties, FabricProvenance, MAX_PANELS, Panel, Placement},
     },
     model::{Pattern, State},
 };
@@ -1345,11 +1345,13 @@ pub fn prepare_pin_group_edit(
         .values()
         .try_fold(0usize, |n, points| n.checked_add(points.len()));
     if selections.is_empty()
-        || selections.len() > 128
+        || selections.len() > MAX_PANELS
         || selections.values().any(Vec::is_empty)
         || !count.is_some_and(|n| (1..=65_536).contains(&n))
     {
-        return Err("Select 1..65536 material points on 1..128 panels".into());
+        return Err(format!(
+            "Select 1..65536 material points on 1..{MAX_PANELS} panels"
+        ));
     }
     if source
         .frozen_panels
@@ -1534,8 +1536,10 @@ pub fn prepare_freeze_group_edit(
         FrozenPanel, MAX_PIN_TARGETS, MaterialPinTarget, topology_fingerprint,
     };
     let ids: std::collections::BTreeSet<_> = panels.iter().collect();
-    if ids.is_empty() || ids.len() > 128 || ids.len() != panels.len() {
-        return Err("Select 1..128 distinct panels for group freeze".into());
+    if ids.is_empty() || ids.len() > MAX_PANELS || ids.len() != panels.len() {
+        return Err(format!(
+            "Select 1..{MAX_PANELS} distinct panels for group freeze"
+        ));
     }
     validate_pin_source(source, compiled, state)?;
     if compiled
@@ -1569,7 +1573,7 @@ pub fn prepare_freeze_group_edit(
                 .checked_add(panel.vertices.len())
                 .ok_or("Too many frozen targets")?;
             total_panels += 1;
-            if total_targets > MAX_PIN_TARGETS || total_panels > 128 {
+            if total_targets > MAX_PIN_TARGETS || total_panels > MAX_PANELS {
                 return Err("Too many frozen targets or panels".into());
             }
         }
@@ -1629,8 +1633,8 @@ pub fn prepare_deactivate_edit(
 ) -> Result<(Edit, State), String> {
     use crate::garment::pins::{DeactivatedPanel, MaterialPinTarget, topology_fingerprint};
     let ids: std::collections::BTreeSet<_> = panels.iter().collect();
-    if ids.is_empty() || ids.len() > 128 || ids.len() != panels.len() {
-        return Err("Select 1..128 distinct pieces".into());
+    if ids.is_empty() || ids.len() > MAX_PANELS || ids.len() != panels.len() {
+        return Err(format!("Select 1..{MAX_PANELS} distinct pieces"));
     }
     validate_pin_source(source, compiled, state)?;
     let mut template = source.clone();
@@ -1688,8 +1692,8 @@ pub fn prepare_solidify_edit(
 ) -> Result<(Edit, State), String> {
     use crate::garment::pins::{FrozenPanel, MaterialPinTarget, topology_fingerprint};
     let ids: std::collections::BTreeSet<_> = panels.iter().collect();
-    if ids.is_empty() || ids.len() > 128 || ids.len() != panels.len() {
-        return Err("Select 1..128 distinct pieces".into());
+    if ids.is_empty() || ids.len() > MAX_PANELS || ids.len() != panels.len() {
+        return Err(format!("Select 1..{MAX_PANELS} distinct pieces"));
     }
     validate_pin_source(source, compiled, state)?;
     let mut template = source.clone();

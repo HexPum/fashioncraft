@@ -144,7 +144,7 @@ step.
   (`MIN_LINE_CLEARANCE_M` in `dxf_aama::template`, guarding against near-touching CAD
   segments that can exhaust constrained Delaunay refinement at 25° / 20 000 vertices or hit
   the `1e-14 m²` triangle-area floor) of the outline, a cutout, another internal line or
-  themselves — or that fail default 25 mm meshing or exceed the 64-line limit — are left out
+  themselves — or that fail default 25 mm meshing or exceed the 512-line limit — are left out
   with a note naming the line and the reason. Shared pattern validation (`domain::validate`)
   only forbids touching or crossing, preserving compatibility with existing saved projects.
   Invalid cutouts are left out with a note.

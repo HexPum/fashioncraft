@@ -50,7 +50,8 @@ the import modal and continues the normal unsaved-document flow.
   does not simplify imported geometry. The full path list is scrollable.
 - UTF-8 text, at most 16 MiB. The geometry reader limits total/path samples;
   editable panels accept 3..4096 contour points. Import preserves those limits
-  rather than truncating a contour. At most 128 panels may exist in the garment.
+  rather than truncating a contour. At most 1,024 panels may exist in the garment
+  (matching `GarmentTemplate::MAX_PANELS`).
   Pairwise contour checks stop at two million segment comparisons; import fewer
   pieces at once if that bound is reached.
 - Supported header units: inches, feet, millimetres, centimetres and metres;

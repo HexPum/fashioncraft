@@ -4,6 +4,17 @@ use glam::DVec2;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Most holes supported on a single panel.
+pub const MAX_HOLES_PER_PANEL: usize = 256;
+/// Most internal lines supported on a single panel (e.g. quilted pieces).
+pub const MAX_INTERNAL_LINES_PER_PANEL: usize = 512;
+/// Most anchor points supported on a single internal line.
+pub const MAX_INTERNAL_LINE_POINTS: usize = 512;
+/// Most flattened sample points produced by a single internal line.
+pub const MAX_LINE_SAMPLES: usize = 4096;
+/// Most combined outline, hole, and internal-line sample points on a single panel.
+pub const MAX_PANEL_SAMPLES: usize = 32_768;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hole {
@@ -34,7 +45,7 @@ impl InternalLine {
         if self.closed && self.points.len() < 3 {
             return Err("A closed internal shape needs at least 3 points".into());
         }
-        if !(2..=64).contains(&self.points.len())
+        if !(2..=MAX_INTERNAL_LINE_POINTS).contains(&self.points.len())
             || self.tangents.len() != self.points.len()
             || self
                 .points
@@ -42,9 +53,9 @@ impl InternalLine {
                 .chain(&self.tangents)
                 .any(|p| !p.is_finite())
         {
-            return Err(
-                "Internal line requires 2..64 finite points and matching finite tangents".into(),
-            );
+            return Err(format!(
+                "Internal line requires 2..{MAX_INTERNAL_LINE_POINTS} finite points and matching finite tangents"
+            ));
         }
         let mut out = vec![self.points[0]];
         let n = self.points.len();
@@ -61,7 +72,7 @@ impl InternalLine {
                 curves::FLATNESS_M,
             )?;
             out.extend_from_slice(&samples[1..]);
-            if out.len() > 4096 {
+            if out.len() > MAX_LINE_SAMPLES {
                 return Err("Internal line exceeds the sampling budget".into());
             }
         }
@@ -98,7 +109,7 @@ fn intersects(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
 }
 fn segments(points: &[DVec2], closed: bool) -> Vec<[DVec2; 2]> {
     let mut out: Vec<_> = points.windows(2).map(|p| [p[0], p[1]]).collect();
-    if closed {
+    if closed && !points.is_empty() {
         out.push([*points.last().unwrap(), points[0]]);
     }
     out
@@ -136,16 +147,58 @@ fn name_ok(name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
+struct PolylineBounds {
+    lo: DVec2,
+    hi: DVec2,
+    segs: Vec<[DVec2; 2]>,
+}
+
+impl PolylineBounds {
+    fn new(points: &[DVec2], closed: bool) -> Self {
+        let mut lo = DVec2::splat(f64::INFINITY);
+        let mut hi = DVec2::splat(f64::NEG_INFINITY);
+        for &p in points {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        Self {
+            lo,
+            hi,
+            segs: segments(points, closed),
+        }
+    }
+
+    fn overlaps(&self, other_lo: DVec2, other_hi: DVec2) -> bool {
+        let eps = 1e-12;
+        !(self.lo.x > other_hi.x + eps
+            || other_lo.x > self.hi.x + eps
+            || self.lo.y > other_hi.y + eps
+            || other_lo.y > self.hi.y + eps)
+    }
+
+    fn intersects_other(&self, other: &Self) -> bool {
+        if !self.overlaps(other.lo, other.hi) {
+            return false;
+        }
+        self.segs
+            .iter()
+            .any(|[a, b]| other.segs.iter().any(|[c, d]| intersects(*a, *b, *c, *d)))
+    }
+}
+
 pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
-    if poly.holes.len() > 32 || poly.lines.len() > 64 {
-        return Err("At most 32 holes and 64 internal lines are supported per panel".into());
+    if poly.holes.len() > MAX_HOLES_PER_PANEL || poly.lines.len() > MAX_INTERNAL_LINES_PER_PANEL {
+        return Err(format!(
+            "At most {MAX_HOLES_PER_PANEL} holes and {MAX_INTERNAL_LINES_PER_PANEL} internal lines are supported per panel"
+        ));
     }
     let mut names: BTreeSet<_> = poly.edges.iter().map(String::as_str).collect();
-    let mut contours = vec![outer];
+    let mut contours: Vec<(&[DVec2], PolylineBounds)> =
+        vec![(outer, PolylineBounds::new(outer, true))];
     let mut budget = outer.len();
     for hole in &poly.holes {
         budget += hole.points.len();
-        if budget > 8192 {
+        if budget > MAX_PANEL_SAMPLES {
             return Err("Outline and internal-line sampling budget exceeded".into());
         }
         if !(3..=4096).contains(&hole.points.len())
@@ -163,23 +216,22 @@ pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
         if !inside(hole.points[0], outer) {
             return Err("Hole lies outside the panel".into());
         }
-        for previous in &contours {
-            if segments(&hole.points, true).iter().any(|[a, b]| {
-                segments(previous, true)
-                    .iter()
-                    .any(|[c, d]| intersects(*a, *b, *c, *d))
-            }) {
+        let hole_bounds = PolylineBounds::new(&hole.points, true);
+        for (_, previous) in &contours {
+            if hole_bounds.intersects_other(previous) {
                 return Err("Holes must not touch or cross another outline".into());
             }
         }
-        for previous in contours.iter().skip(1) {
-            if inside(hole.points[0], previous) || inside(previous[0], &hole.points) {
+        for (previous, prev_bounds) in contours.iter().skip(1) {
+            if hole_bounds.overlaps(prev_bounds.lo, prev_bounds.hi)
+                && (inside(hole.points[0], previous) || inside(previous[0], &hole.points))
+            {
                 return Err("Holes must not nest or overlap".into());
             }
         }
-        contours.push(&hole.points);
+        contours.push((&hole.points, hole_bounds));
     }
-    let mut paths: Vec<Vec<DVec2>> = vec![];
+    let mut paths: Vec<PolylineBounds> = Vec::with_capacity(poly.lines.len());
     for line in &poly.lines {
         if !name_ok(&line.id) || !names.insert(&line.id) {
             return Err("Duplicate or invalid internal-line name".into());
@@ -189,7 +241,7 @@ pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
         }
         let points = line.samples()?;
         budget += points.len();
-        if budget > 8192 {
+        if budget > MAX_PANEL_SAMPLES {
             return Err("Outline and internal-line sampling budget exceeded".into());
         }
         if line.closed {
@@ -198,30 +250,31 @@ pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
         } else {
             simple(&points, false)?;
         }
-        if points
-            .iter()
-            .any(|p| !inside(*p, outer) || poly.holes.iter().any(|h| inside(*p, &h.points)))
-        {
+        let line_bounds = PolylineBounds::new(&points, false);
+        if points.iter().any(|p| {
+            !inside(*p, outer)
+                || contours.iter().skip(1).any(|(h, hb)| {
+                    p.x >= hb.lo.x - 1e-12
+                        && p.x <= hb.hi.x + 1e-12
+                        && p.y >= hb.lo.y - 1e-12
+                        && p.y <= hb.hi.y + 1e-12
+                        && inside(*p, h)
+                })
+        }) {
             return Err("The internal line must stay inside the fabric".into());
         }
-        for [a, b] in segments(&points, false) {
-            if contours.iter().any(|c| {
-                segments(c, true)
-                    .iter()
-                    .any(|[c, d]| intersects(a, b, *c, *d))
-            }) || paths.iter().any(|p| {
-                segments(p, false)
-                    .iter()
-                    .any(|[c, d]| intersects(a, b, *c, *d))
-            }) {
-                return Err(
-                    "An internal line must not touch or cross an outline or another line".into(),
-                );
-            }
+        if contours
+            .iter()
+            .any(|(_, c)| line_bounds.intersects_other(c))
+            || paths.iter().any(|p| line_bounds.intersects_other(p))
+        {
+            return Err(
+                "An internal line must not touch or cross an outline or another line".into(),
+            );
         }
-        paths.push(points);
+        paths.push(line_bounds);
     }
-    if budget > 8192 {
+    if budget > MAX_PANEL_SAMPLES {
         return Err("Outline and internal-line sampling budget exceeded".into());
     }
     Ok(())

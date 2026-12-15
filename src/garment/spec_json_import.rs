@@ -12,7 +12,9 @@ use super::{
     meshing::MeshingSettings,
     polygon::PolygonPattern,
     seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
-    template::{Fabric, FabricProperties, Panel, Placement, TEMPLATE_FORMAT},
+    template::{
+        Fabric, FabricProperties, MAX_PANELS, MAX_SEAMS, Panel, Placement, TEMPLATE_FORMAT,
+    },
 };
 use crate::model::Pattern;
 use glam::{DQuat, DVec2, DVec3, EulerRot};
@@ -26,8 +28,6 @@ use std::{
 
 /// Largest specification JSON accepted by the importer (8 MiB).
 pub const MAX_SPEC_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PANELS: usize = 128;
-const MAX_SEAMS: usize = 512;
 const BOARD_GAP_M: f64 = 0.06;
 
 /// Options controlling how a parametric pattern specification is converted into

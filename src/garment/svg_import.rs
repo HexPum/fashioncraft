@@ -13,7 +13,7 @@ use crate::{
 use glam::{DAffine2, DMat2, DVec2, DVec3};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_PIECES: usize = 128;
+const MAX_PIECES: usize = super::template::MAX_PANELS;
 const MAX_CONTOUR_POINTS: usize = 4096;
 const MAX_COMPARISONS: usize = 2_000_000;
 
@@ -760,7 +760,9 @@ pub fn prepare(
         || selected.len() > MAX_PIECES
         || source.panels.len().saturating_add(selected.len()) > MAX_PIECES
     {
-        return Err("Choose 1..128 SVG outlines within the garment panel limit".into());
+        return Err(format!(
+            "Choose 1..{MAX_PIECES} SVG outlines within the garment panel limit"
+        ));
     }
     if !source.fabrics.iter().any(|f| f.id == fabric) {
         return Err("Choose an existing fabric".into());

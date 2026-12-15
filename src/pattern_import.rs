@@ -171,8 +171,11 @@ pub fn prepare(
     if !origin.is_finite() {
         return Err("Import placement must be finite".into());
     }
-    if selected.is_empty() || source.panels.len() + selected.len() > 128 {
-        return Err("Choose at least one contour; the garment supports at most 128 panels".into());
+    let max_panels = crate::garment::template::MAX_PANELS;
+    if selected.is_empty() || source.panels.len().saturating_add(selected.len()) > max_panels {
+        return Err(format!(
+            "Choose at least one contour; the garment supports at most {max_panels} panels"
+        ));
     }
     if !source.fabrics.iter().any(|f| f.id == fabric) {
         return Err("Choose an existing fabric".into());

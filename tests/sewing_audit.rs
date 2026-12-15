@@ -188,7 +188,7 @@ fn unsupported_geometry_and_excessive_counts_fail_explicitly() {
     t.panels[0].pattern.width = -1.;
     assert!(report(&t).is_err());
     let mut t = GarmentTemplate::two_panel_demo();
-    t.seams = vec![t.seams[0].clone(); 513];
+    t.seams = vec![t.seams[0].clone(); fashioncraft::garment::template::MAX_SEAMS + 1];
     assert!(report(&t).is_err());
     let mut t = GarmentTemplate::two_panel_demo();
     t.seams[0].a_tail = vec![t.seams[0].a.clone(); 128];

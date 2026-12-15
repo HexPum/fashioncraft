@@ -9,7 +9,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_POINTS: usize = 2_000_000;
-const MAX_PIECES: usize = 1024;
+const MAX_PIECES: usize = crate::garment::template::MAX_PANELS;
 const NO_PIECES: &str = "No pattern pieces: an AAMA/ASTM file has a block per piece with its \
      cut line on layer 1. Use Import › DXF patterns for plain drawings.";
 
@@ -1322,7 +1322,7 @@ pub fn read(text: &str, options: ReadOptions) -> Result<PatternFile, String> {
             }
             pieces.push(piece);
             if pieces.len() > MAX_PIECES {
-                return Err("More than 1024 pieces".into());
+                return Err(format!("More than {MAX_PIECES} pieces"));
             }
         }
     }

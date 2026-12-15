@@ -171,7 +171,8 @@ Selected contours must be disjoint: nesting, overlap and touching are rejected
 instead of guessing holes, duplication or panel identity. Unselected contours
 are not imported. No source mutation occurs on failure.
 
-Resource limits include 3 MiB input, 64 levels, 4,096 elements, 128 panels,
+Resource limits include 3 MiB input, 64 levels, 4,096 elements, 1,024 panels
+(matching `GarmentTemplate::MAX_PANELS`),
 4,096 vertices per contour, 100,000 output vertices and 100,000 path commands
 per outline. Physical coordinates must remain finite and within 1,000 m.
 Curve subdivision and pairwise contour validation also have explicit budgets;

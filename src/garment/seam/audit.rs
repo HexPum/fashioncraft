@@ -208,8 +208,22 @@ fn side(
 /// Invalid material geometry or excessive structural counts are fatal; invalid
 /// sewing produces a report with valid=false. Input and physics are unchanged.
 pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
-    if template.seams.len() > 512 {
-        return Err("Sewing audit supports at most 512 seams, matching the compiler".into());
+    let max_seams = crate::garment::template::MAX_SEAMS;
+    if template.seams.len() > max_seams {
+        return Err(format!(
+            "Sewing audit supports at most {max_seams} seams, matching the compiler"
+        ));
+    }
+    let max_segments = crate::garment::template::MAX_TOTAL_SEAM_SEGMENTS;
+    let total_seam_segments = template.seams.iter().try_fold(0usize, |acc, s| {
+        acc.checked_add(2)
+            .and_then(|n| n.checked_add(s.a_tail.len()))
+            .and_then(|n| n.checked_add(s.b_tail.len()))
+    });
+    if total_seam_segments.is_none_or(|n| n > max_segments) {
+        return Err(format!(
+            "Sewing audit supports at most {max_segments} total seam segments, matching the compiler"
+        ));
     }
     let mut geometry = template.clone();
     geometry.seams.clear();

@@ -591,6 +591,18 @@ pub struct ArchivedPieces {
 
 /// Format tag of a native garment template. Everything FashionCraft writes uses it.
 pub const TEMPLATE_FORMAT: &str = "fashioncraft-template";
+/// Most panels supported in a garment template (shared by importers and validators).
+pub const MAX_PANELS: usize = 1024;
+/// Most seams supported in a garment template (shared by importers and sewing audit).
+pub const MAX_SEAMS: usize = 4096;
+/// Most total boundary segment references summed across all seams in a garment.
+pub const MAX_TOTAL_SEAM_SEGMENTS: usize = 16_384;
+/// Most combined outline, hole, and internal-line sample points across all panels in a garment.
+pub const MAX_TOTAL_SAMPLE_POINTS: usize = 250_000;
+/// Most compiled mesh vertices across all panels in a garment (checked both before and after meshing).
+pub const MAX_TOTAL_VERTICES: usize = 2_000_000;
+/// Most compiled mesh triangles across all panels in a garment (checked both before and after meshing).
+pub const MAX_TOTAL_TRIANGLES: usize = 4_000_000;
 /// Tags written by earlier builds and by upstream ClothCraft. Loose JSON documents carrying one
 /// still open (read as [`TEMPLATE_FORMAT`]); nothing ever writes them, and a `.fcraft` archive
 /// carrying one is refused.
@@ -603,6 +615,25 @@ fn template_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::
     } else {
         tag
     })
+}
+
+/// Format the top 3 panels by count (descending, ties broken lexicographically by panel ID).
+fn format_dominant_panels(mut counts: Vec<(&str, usize)>, unit: &str) -> String {
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    counts.truncate(3);
+    counts
+        .into_iter()
+        .map(|(id, count)| format!("{id} ({count} {unit})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_f64_estimate(value: f64) -> String {
+    if (0.0..1e18).contains(&value) {
+        format!("estimated {} > ", value as u64)
+    } else {
+        String::new()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1097,13 +1128,202 @@ impl GarmentTemplate {
         )
         .map_err(|e| e.to_string())
     }
+    /// Reject hostile or overly dense garments before constrained Delaunay meshing.
+    ///
+    /// Bounds total flattened outline + hole + internal-line sample points across all panels and
+    /// checks a conservative lower bound on compiled vertices and triangles derived from each
+    /// panel's meshing density (`target_edge_m`, `anisotropy`, `quads`) and net material area.
+    fn check_garment_budget(
+        &self,
+        max_vertices: usize,
+        max_triangles: usize,
+    ) -> Result<(), String> {
+        let mut total_samples = 0usize;
+        let mut est_vertices = 0usize;
+        let mut est_triangles = 0usize;
+        let mut panel_est_vertices: Vec<(&str, usize)> = Vec::with_capacity(self.panels.len());
+        let mut panel_est_triangles: Vec<(&str, usize)> = Vec::with_capacity(self.panels.len());
+        for panel in &self.panels {
+            if let Some(polygon) = &panel.polygon {
+                let settings = polygon.meshing_settings();
+                if settings.validate().is_err() || polygon.validate_outer_structure().is_err() {
+                    // Defer malformed settings/outlines to the panel loop so existing errors hold.
+                    continue;
+                }
+                let mut outer = Vec::new();
+                for i in 0..polygon.points.len() {
+                    let samples = polygon.edge_points(i)?;
+                    let added = samples.len().saturating_sub(1);
+                    total_samples = total_samples.saturating_add(added);
+                    if total_samples > MAX_TOTAL_SAMPLE_POINTS {
+                        return Err(format!(
+                            "Garment exceeds total contour/line sampling budget ({total_samples} > {MAX_TOTAL_SAMPLE_POINTS} sample points)"
+                        ));
+                    }
+                    outer.extend_from_slice(&samples[..added]);
+                    if outer.len() > 4096 {
+                        return Err("Contour subdivision budget exceeded".into());
+                    }
+                }
+                if polygon.holes.len() > super::domain::MAX_HOLES_PER_PANEL
+                    || polygon.lines.len() > super::domain::MAX_INTERNAL_LINES_PER_PANEL
+                {
+                    return Err(format!(
+                        "At most {} holes and {} internal lines are supported per panel",
+                        super::domain::MAX_HOLES_PER_PANEL,
+                        super::domain::MAX_INTERNAL_LINES_PER_PANEL
+                    ));
+                }
+                for hole in &polygon.holes {
+                    total_samples = total_samples.saturating_add(hole.points.len());
+                    if total_samples > MAX_TOTAL_SAMPLE_POINTS {
+                        return Err(format!(
+                            "Garment exceeds total contour/line sampling budget ({total_samples} > {MAX_TOTAL_SAMPLE_POINTS} sample points)"
+                        ));
+                    }
+                }
+                let mut line_paths: Vec<Vec<DVec2>> = Vec::with_capacity(polygon.lines.len());
+                for line in &polygon.lines {
+                    let pts = line.samples()?;
+                    total_samples = total_samples.saturating_add(pts.len());
+                    if total_samples > MAX_TOTAL_SAMPLE_POINTS {
+                        return Err(format!(
+                            "Garment exceeds total contour/line sampling budget ({total_samples} > {MAX_TOTAL_SAMPLE_POINTS} sample points)"
+                        ));
+                    }
+                    line_paths.push(pts);
+                }
+
+                // Conservative lower bound on constrained boundary vertices and triangle count.
+                let mut outer_metric_verts = 0usize;
+                for i in 0..outer.len() {
+                    let a = settings.to_metric(outer[i]);
+                    let b = settings.to_metric(outer[(i + 1) % outer.len()]);
+                    let count = a.distance(b).ceil().max(1.0);
+                    if !count.is_finite() || count > max_vertices as f64 {
+                        let est = format_f64_estimate(count);
+                        return Err(format!(
+                            "Panel {} contour sampling density exceeds total garment vertex budget ({est}{max_vertices} vertices; increase target_edge_m)",
+                            panel.id
+                        ));
+                    }
+                    outer_metric_verts = outer_metric_verts.saturating_add(count as usize);
+                }
+                let mut constraint_metric_verts = outer_metric_verts;
+                for hole in &polygon.holes {
+                    let n = hole.points.len();
+                    for i in 0..n {
+                        let a = settings.to_metric(hole.points[i]);
+                        let b = settings.to_metric(hole.points[(i + 1) % n]);
+                        let count = a.distance(b).ceil().max(1.0);
+                        if !count.is_finite() || count > max_vertices as f64 {
+                            let est = format_f64_estimate(count);
+                            return Err(format!(
+                                "Panel {} hole sampling density exceeds total garment vertex budget ({est}{max_vertices} vertices; increase target_edge_m)",
+                                panel.id
+                            ));
+                        }
+                        constraint_metric_verts =
+                            constraint_metric_verts.saturating_add(count as usize);
+                    }
+                }
+                for pts in &line_paths {
+                    for pair in pts.windows(2) {
+                        let a = settings.to_metric(pair[0]);
+                        let b = settings.to_metric(pair[1]);
+                        let count = a.distance(b).ceil().max(1.0);
+                        if !count.is_finite() || count > max_vertices as f64 {
+                            let est = format_f64_estimate(count);
+                            return Err(format!(
+                                "Panel {} internal-line sampling density exceeds total garment vertex budget ({est}{max_vertices} vertices; increase target_edge_m)",
+                                panel.id
+                            ));
+                        }
+                        constraint_metric_verts =
+                            constraint_metric_verts.saturating_add(count as usize);
+                    }
+                }
+
+                let mut net_area_m2 = super::domain::area(&outer);
+                for hole in &polygon.holes {
+                    let ha = super::domain::area(&hole.points);
+                    if ha < 0.0 {
+                        net_area_m2 += ha;
+                    }
+                }
+                let tri_lb = if net_area_m2 > 0.0 {
+                    let cell_area =
+                        settings.target_edge_m * settings.target_edge_m * settings.anisotropy;
+                    let max_metric_area = if settings.quads {
+                        0.5
+                    } else {
+                        3.0_f64.sqrt() / 4.0
+                    };
+                    // 0.9 factor absorbs floating-point tolerance without false positives.
+                    let raw = (net_area_m2 / (cell_area * max_metric_area) * 0.9).floor();
+                    if !raw.is_finite() || raw > max_triangles as f64 {
+                        let est = format_f64_estimate(raw);
+                        return Err(format!(
+                            "Panel {} meshing density exceeds total garment triangle budget ({est}{max_triangles} triangles; increase target_edge_m)",
+                            panel.id
+                        ));
+                    }
+                    raw as usize
+                } else {
+                    0
+                };
+                // Euler lower bound: a planar triangulation with F faces and B boundary verts
+                // satisfies V >= (F + B) / 2, and every metric constraint vertex is preserved.
+                let vert_lb = constraint_metric_verts.max((tri_lb + outer_metric_verts) / 2);
+                est_vertices = est_vertices.saturating_add(vert_lb);
+                est_triangles = est_triangles.saturating_add(tri_lb);
+                panel_est_vertices.push((panel.id.as_str(), vert_lb));
+                panel_est_triangles.push((panel.id.as_str(), tri_lb));
+            } else {
+                total_samples = total_samples.saturating_add(4);
+                if total_samples > MAX_TOTAL_SAMPLE_POINTS {
+                    return Err(format!(
+                        "Garment exceeds total contour/line sampling budget ({total_samples} > {MAX_TOTAL_SAMPLE_POINTS} sample points)"
+                    ));
+                }
+                let nx = panel.pattern.nx;
+                let ny = panel.pattern.ny;
+                let verts = nx.saturating_add(1).saturating_mul(ny.saturating_add(1));
+                let tris = nx.saturating_mul(ny).saturating_mul(2);
+                est_vertices = est_vertices.saturating_add(verts);
+                est_triangles = est_triangles.saturating_add(tris);
+                panel_est_vertices.push((panel.id.as_str(), verts));
+                panel_est_triangles.push((panel.id.as_str(), tris));
+            }
+        }
+        if est_vertices > max_vertices {
+            let top = format_dominant_panels(panel_est_vertices, "vertices");
+            return Err(format!(
+                "Garment meshing density exceeds total vertex budget (estimated {est_vertices} > {max_vertices} vertices; top panels: {top}; increase target_edge_m or reduce panel count)"
+            ));
+        }
+        if est_triangles > max_triangles {
+            let top = format_dominant_panels(panel_est_triangles, "triangles");
+            return Err(format!(
+                "Garment meshing density exceeds total triangle budget (estimated {est_triangles} > {max_triangles} triangles; top panels: {top}; increase target_edge_m or reduce panel count)"
+            ));
+        }
+        Ok(())
+    }
     pub fn compile(&self) -> Result<CompiledGarment, String> {
+        self.compile_with_mesh_budget(MAX_TOTAL_VERTICES, MAX_TOTAL_TRIANGLES)
+    }
+    pub(crate) fn compile_with_mesh_budget(
+        &self,
+        max_vertices: usize,
+        max_triangles: usize,
+    ) -> Result<CompiledGarment, String> {
         // A graded garment compiles in the sizes on show; the derived template carries no
         // grading, so this does not recurse.
         if let Some(grading) = &self.grading {
             grading.validate()?;
             if let Some(sized) = super::grading::apply::view(self)? {
-                return sized.compile();
+                return sized.compile_with_mesh_budget(max_vertices, max_triangles);
             }
         }
         if let Some(id) = self
@@ -1322,8 +1542,21 @@ impl GarmentTemplate {
             return Err("Polygon geometry and material pins require template version 2".into());
         }
         // No panels is an empty project: the avatar alone, with nothing to simulate yet.
-        if self.panels.len() > 128 || self.fabrics.is_empty() || self.seams.len() > 512 {
-            return Err("Template needs at most 128 panels, a fabric and at most 512 seams".into());
+        if self.panels.len() > MAX_PANELS || self.fabrics.is_empty() || self.seams.len() > MAX_SEAMS
+        {
+            return Err(format!(
+                "Template needs at most {MAX_PANELS} panels, a fabric and at most {MAX_SEAMS} seams"
+            ));
+        }
+        let total_seam_segments = self.seams.iter().try_fold(0usize, |acc, s| {
+            acc.checked_add(2)
+                .and_then(|n| n.checked_add(s.a_tail.len()))
+                .and_then(|n| n.checked_add(s.b_tail.len()))
+        });
+        if total_seam_segments.is_none_or(|n| n > MAX_TOTAL_SEAM_SEGMENTS) {
+            return Err(format!(
+                "Garment exceeds total seam segment budget ({MAX_TOTAL_SEAM_SEGMENTS} segments)"
+            ));
         }
         unique_ids(self.panels.iter().map(|p| p.id.as_str()), "panel")?;
         unique_ids(self.fabrics.iter().map(|f| f.id.as_str()), "fabric")?;
@@ -1367,6 +1600,7 @@ impl GarmentTemplate {
         for f in &self.fabrics {
             f.properties.bind(0.0).validate()?;
         }
+        self.check_garment_budget(max_vertices, max_triangles)?;
         let mut out = CompiledGarment {
             arrangement_positions: vec![],
             legacy_pins: vec![],
@@ -1451,6 +1685,20 @@ impl GarmentTemplate {
             };
             let vertex_start = out.mesh.uv.len();
             let tri_start = out.mesh.triangles.len();
+            let total_vertices = vertex_start.saturating_add(mesh.uv.len());
+            let total_triangles = tri_start.saturating_add(mesh.triangles.len());
+            if total_vertices > max_vertices || total_triangles > max_triangles {
+                let mut panel_counts: Vec<(&str, usize)> = out
+                    .panels
+                    .iter()
+                    .map(|p| (p.id.as_str(), p.vertices.len()))
+                    .collect();
+                panel_counts.push((panel.id.as_str(), mesh.uv.len()));
+                let top = format_dominant_panels(panel_counts, "vertices");
+                return Err(format!(
+                    "Garment exceeds total mesh budget ({total_vertices}/{max_vertices} vertices, {total_triangles}/{max_triangles} triangles; top panels: {top}; increase target_edge_m or reduce refinement)"
+                ));
+            }
             let material_id = out.materials.len();
             let x: Vec<_> = mesh
                 .uv
@@ -1514,11 +1762,15 @@ impl GarmentTemplate {
                 boundaries,
             });
         }
+        let panel_indices: std::collections::HashMap<&str, usize> = self
+            .panels
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id.as_str(), i))
+            .collect();
         let curve = |reference: &BoundaryRef, reverse: bool| -> Result<BoundaryCurve, String> {
-            let i = self
-                .panels
-                .iter()
-                .position(|p| p.id == reference.panel)
+            let i = *panel_indices
+                .get(reference.panel.as_str())
                 .ok_or_else(|| format!("Missing seam panel {}", reference.panel))?;
             let vertices = if let Some(edge) = &reference.edge {
                 out.panels[i]
@@ -1545,39 +1797,54 @@ impl GarmentTemplate {
             .filter(|d| d.sewing)
             .map(|d| d.panel.as_str())
             .collect();
-        for (i, spec) in self.seams.iter().enumerate() {
+        #[derive(Hash, PartialEq, Eq)]
+        enum OwnedKey<'a> {
+            Edge(&'a str, &'a str),
+            Side(&'a str, u8),
+        }
+        fn owned_key(r: &BoundaryRef) -> OwnedKey<'_> {
+            match r.edge.as_deref() {
+                Some(edge) => OwnedKey::Edge(r.panel.as_str(), edge),
+                None => OwnedKey::Side(
+                    r.panel.as_str(),
+                    match r.side {
+                        Side::Top => 0,
+                        Side::Right => 1,
+                        Side::Bottom => 2,
+                        Side::Left => 3,
+                    },
+                ),
+            }
+        }
+        let mut owned: std::collections::HashMap<OwnedKey<'_>, Vec<[f64; 2]>> =
+            std::collections::HashMap::with_capacity(self.seams.len() * 2);
+        for spec in &self.seams {
             if spec.a_tail.len() >= 128 || spec.b_tail.len() >= 128 {
                 return Err("Sewing side needs 1..128 segments".into());
             }
             // Seams of a panel deactivated with its sewing, and seams switched off, stay in the
-            // document only.
+            // document only. Record their intervals so later active seams still reject overlaps,
+            // preserving historical compile behaviour.
             if spec.references().any(|r| unsewn.contains(r.panel.as_str()))
                 || self.inactive_seams.contains(&spec.id)
             {
+                for r in spec.references() {
+                    owned.entry(owned_key(r)).or_default().push(r.range);
+                }
                 continue;
             }
             // Reject overlapping seam ownership, including sewing an interval to itself.
-            let refs: Vec<_> = spec.references().collect();
-            let previous: Vec<_> = self.seams[..i]
-                .iter()
-                .flat_map(|s| s.references())
-                .collect();
-            for (j, r) in refs.iter().enumerate() {
-                for other in previous.iter().copied().chain(refs[..j].iter().copied()) {
-                    if r.panel == other.panel
-                        && (if r.edge.is_some() || other.edge.is_some() {
-                            r.edge == other.edge
-                        } else {
-                            r.side == other.side
-                        })
-                        && r.range[0].max(other.range[0]) < r.range[1].min(other.range[1]) - 1e-12
-                    {
+            for r in spec.references() {
+                let entry = owned.entry(owned_key(r)).or_default();
+                for other in entry.iter() {
+                    if r.range[0].max(other[0]) < r.range[1].min(other[1]) - 1e-12 {
                         return Err(format!(
                             "Overlapping seam ownership on {} {:?}",
                             r.panel, r.side
                         ));
                     }
                 }
+                entry.push(r.range);
             }
             // A zipper sews only the share its slider has closed; fully open, nothing.
             let closed = self.seam_zippers.get(&spec.id).map_or(1., |z| z.closed);
@@ -2029,5 +2296,155 @@ impl CompiledGarment {
             .iter()
             .map(|t| energy::fiber_frame(x, t, &self.materials[t.material]))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::garment::meshing::{MeshingSettings, RefineZone};
+
+    #[test]
+    fn post_meshing_cumulative_budget_rejects_refined_garment_at_small_budget() {
+        assert_eq!(MAX_TOTAL_VERTICES, 2_000_000);
+        assert_eq!(MAX_TOTAL_TRIANGLES, 4_000_000);
+
+        const TEST_MAX_VERTICES: usize = 50_000;
+        const TEST_MAX_TRIANGLES: usize = 100_000;
+
+        let mut t = GarmentTemplate::two_panel_demo();
+        let fabric_id = t.fabrics[0].id.clone();
+        t.version = 2;
+        t.panels.clear();
+        t.seams.clear();
+
+        let make_rect = |id: &str, nx: usize, ny: usize, idx: usize| Panel {
+            id: id.into(),
+            name: id.into(),
+            pattern: Pattern {
+                width: 0.4,
+                height: 0.4,
+                nx,
+                ny,
+            },
+            polygon: None,
+            fabric: fabric_id.clone(),
+            grain_degrees: 0.0,
+            placement: Placement {
+                translation: DVec3::new((idx % 4) as f64 * 0.5, (idx / 4) as f64 * 0.5, 0.0),
+                rotation_degrees: DVec3::ZERO,
+            },
+            layout_2d: None,
+            layout_rotation_degrees: 0.0,
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+        };
+
+        // Pre-mesh total across all panels (including `later_panel`):
+        //   rect_0 (6,400) + rect_1 (6,400) + rect_beta (11,130) + rect_alpha (11,236)
+        //   + refined_poly (~4 est) + later_panel (12,321) = ~47,491 <= 50,000 verts
+        //   and ~93,055 <= 100,000 tris, so `check_garment_budget` passes cleanly.
+        t.panels.push(make_rect("rect_0", 79, 79, 0));
+        t.panels.push(make_rect("rect_1", 79, 79, 1));
+        t.panels.push(make_rect("rect_beta", 105, 104, 2));
+        t.panels.push(make_rect("rect_alpha", 105, 105, 3));
+        t.panels.push(Panel {
+            id: "refined_poly".into(),
+            name: "refined_poly".into(),
+            pattern: Pattern {
+                width: 0.4,
+                height: 0.4,
+                nx: 1,
+                ny: 1,
+            },
+            polygon: Some(PolygonPattern {
+                points: vec![
+                    DVec2::new(0.0, 0.0),
+                    DVec2::new(0.4, 0.0),
+                    DVec2::new(0.4, 0.4),
+                    DVec2::new(0.0, 0.4),
+                ],
+                edges: vec!["top".into(), "right".into(), "bottom".into(), "left".into()],
+                subdivisions: 1,
+                meshing: Some(MeshingSettings {
+                    target_edge_m: 0.4,
+                    max_vertices: 40_000,
+                    refine: vec![RefineZone {
+                        triangles: vec![
+                            [
+                                DVec2::new(0.0, 0.0),
+                                DVec2::new(0.4, 0.0),
+                                DVec2::new(0.4, 0.4),
+                            ],
+                            [
+                                DVec2::new(0.0, 0.0),
+                                DVec2::new(0.4, 0.4),
+                                DVec2::new(0.0, 0.4),
+                            ],
+                        ],
+                        edge_m: 0.005,
+                    }],
+                    ..Default::default()
+                }),
+                curves: BTreeMap::new(),
+                holes: vec![],
+                lines: vec![],
+                target_lengths: BTreeMap::new(),
+                seam_allowances: BTreeMap::new(),
+                notches: BTreeMap::new(),
+                corner_treatments: BTreeMap::new(),
+            }),
+            fabric: fabric_id.clone(),
+            grain_degrees: 0.0,
+            placement: Placement {
+                translation: DVec3::new(0.0, 2.0, 0.0),
+                rotation_degrees: DVec3::ZERO,
+            },
+            layout_2d: None,
+            layout_rotation_degrees: 0.0,
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+        });
+        // Larger than rect_alpha/rect_beta, placed after refined_poly to verify post-meshing
+        // ranking only considers panels meshed up to and including the failing panel.
+        t.panels.push(make_rect("later_panel", 110, 110, 5));
+
+        t.check_garment_budget(TEST_MAX_VERTICES, TEST_MAX_TRIANGLES)
+            .expect("pre-mesh density lower bound must pass before RefineZone expansion");
+
+        let err = match t.compile_with_mesh_budget(TEST_MAX_VERTICES, TEST_MAX_TRIANGLES) {
+            Err(err) => err,
+            Ok(g) => panic!(
+                "refined panel pushing cumulative mesh over budget must fail (compiled {} verts / {} tris)",
+                g.mesh.uv.len(),
+                g.mesh.triangles.len()
+            ),
+        };
+        assert!(
+            err.contains("Garment exceeds total mesh budget")
+                && err.contains(&format!("/{TEST_MAX_VERTICES} vertices"))
+                && err.contains(&format!("/{TEST_MAX_TRIANGLES} triangles"))
+                && err.contains("target_edge_m"),
+            "expected post-meshing cumulative budget error, got: {err}"
+        );
+        let pos_ref = err
+            .find("refined_poly (")
+            .unwrap_or_else(|| panic!("expected refined_poly in error: {err}"));
+        let pos_alpha = err
+            .find("rect_alpha (11236 vertices)")
+            .unwrap_or_else(|| panic!("expected rect_alpha (11236 vertices) in error: {err}"));
+        let pos_beta = err
+            .find("rect_beta (11130 vertices)")
+            .unwrap_or_else(|| panic!("expected rect_beta (11130 vertices) in error: {err}"));
+        assert!(
+            pos_ref < pos_alpha && pos_alpha < pos_beta,
+            "expected deterministic top-3 order refined_poly, rect_alpha, rect_beta in: {err}"
+        );
+        assert!(
+            !err.contains("rect_0") && !err.contains("later_panel"),
+            "non-dominating or unmeshed panels should not appear in top 3: {err}"
+        );
     }
 }

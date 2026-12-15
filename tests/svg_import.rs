@@ -168,7 +168,14 @@ fn resource_limits_reject_instead_of_relaxing_tolerance() {
         "</g>".repeat(64)
     );
     assert!(svg(&nested, root).is_err());
-    assert!(svg(&"<rect width='10' height='10'/>".repeat(129), root).is_err());
+    assert!(
+        svg(
+            &"<rect width='10' height='10'/>"
+                .repeat(fashioncraft::garment::template::MAX_PANELS + 1),
+            root
+        )
+        .is_err()
+    );
     let source = format!("<svg xmlns='http://www.w3.org/2000/svg' {root}><circle r='40'/></svg>");
     for tolerance in [0., -0.1, f64::NAN, 0.02, 1e-20] {
         assert!(

@@ -22,7 +22,7 @@ an invalid seam does not hide all subsequent diagnostics.
 The command writes a versioned JSON report to stdout. It exits successfully
 only when `valid` is true. Invalid sewing still produces the report, then
 returns a nonzero exit status and a short message on stderr. Malformed JSON,
-invalid material geometry or more than 512 seams are fatal: no partial
+invalid material geometry or more than 4,096 seams are fatal: no partial
 geometry report is promised. The command never saves or repairs its input.
 
 ## Reading the report

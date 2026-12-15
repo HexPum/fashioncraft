@@ -215,14 +215,15 @@ fn prepare(
         }
         Action::ReleaseSelectedPins => {
             let ids: std::collections::BTreeSet<_> = selected_panels.iter().collect();
+            let max_panels = fashioncraft::garment::template::MAX_PANELS;
             if selected_panels.len() < 2
-                || selected_panels.len() > 128
+                || selected_panels.len() > max_panels
                 || ids.len() != selected_panels.len()
                 || ids
                     .iter()
                     .any(|id| !template.panels.iter().any(|p| &p.id == *id))
             {
-                return Err("Select 2–128 distinct existing panels".into());
+                return Err(format!("Select 2–{max_panels} distinct existing panels"));
             }
             if template
                 .frozen_panels

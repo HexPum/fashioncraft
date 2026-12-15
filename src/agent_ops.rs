@@ -130,17 +130,27 @@ fn segment_index(panel: &Panel, segment: &str) -> Result<usize, String> {
 
 // ----- Measuring -----------------------------------------------------------------------------
 
-/// Length of a whole segment, metres: an outline segment or internal line of a drafted piece,
-/// or a side of a legacy rectangle.
+/// Length of a whole segment, metres: an outline segment, hole edge, or internal line of a
+/// drafted piece, or a side of a legacy rectangle.
 pub fn segment_length(panel: &Panel, segment: Option<&str>, side: Side) -> Option<f64> {
     match (&panel.polygon, segment) {
-        (Some(polygon), Some(edge)) => authoring::edge_length(polygon, edge).ok().or_else(|| {
-            // An internal line (a patch pocket is sewn to one).
-            let line = polygon.lines.iter().find(|l| l.id == edge)?;
-            Some(line_length(
-                &line.samples().unwrap_or_else(|_| line.points.clone()),
-            ))
-        }),
+        (Some(polygon), Some(edge)) => authoring::edge_length(polygon, edge)
+            .ok()
+            .or_else(|| {
+                // An internal line (a patch pocket is sewn to one).
+                let line = polygon.lines.iter().find(|l| l.id == edge)?;
+                Some(line_length(
+                    &line.samples().unwrap_or_else(|_| line.points.clone()),
+                ))
+            })
+            .or_else(|| {
+                // A straight edge on a cutout / hole rim.
+                polygon.holes.iter().find_map(|hole| {
+                    let i = hole.edges.iter().position(|e| e == edge)?;
+                    let n = hole.points.len();
+                    (n >= 2 && i < n).then(|| hole.points[i].distance(hole.points[(i + 1) % n]))
+                })
+            }),
         _ => Some(match side {
             Side::Top | Side::Bottom => panel.pattern.width,
             Side::Left | Side::Right => panel.pattern.height,
@@ -1277,6 +1287,126 @@ mod tests {
             warnings(&t, Some(&laid_out))
                 .iter()
                 .any(|w| w.contains("open after simulating"))
+        );
+    }
+
+    #[test]
+    fn segment_length_and_describe_seams_report_hole_edges() {
+        use crate::garment::{domain::Hole, seam::SeamSpec};
+
+        let mut t = shirt();
+        t.seams.clear();
+        t.panels.truncate(1);
+        let front = &mut t.panels[0];
+        front.pattern.width = 0.40;
+        front.pattern.height = 0.40;
+        front.polygon = Some(crate::garment::polygon::PolygonPattern {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.40, 0.0),
+                DVec2::new(0.40, 0.40),
+                DVec2::new(0.0, 0.40),
+            ],
+            edges: vec!["top".into(), "right".into(), "bottom".into(), "left".into()],
+            subdivisions: 1,
+            meshing: Some(crate::garment::meshing::MeshingSettings::default()),
+            curves: Default::default(),
+            holes: vec![Hole {
+                points: vec![
+                    DVec2::new(0.10, 0.15),
+                    DVec2::new(0.10, 0.25),
+                    DVec2::new(0.25, 0.25),
+                    DVec2::new(0.25, 0.15),
+                ],
+                edges: vec![
+                    "hole_left".into(),
+                    "hole_bottom".into(),
+                    "hole_right".into(),
+                    "hole_top".into(),
+                ],
+            }],
+            lines: vec![],
+            target_lengths: Default::default(),
+            seam_allowances: Default::default(),
+            notches: Default::default(),
+            corner_treatments: Default::default(),
+        });
+        let patch_poly = crate::garment::polygon::PolygonPattern {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.15, 0.0),
+                DVec2::new(0.15, 0.10),
+                DVec2::new(0.0, 0.10),
+            ],
+            edges: vec!["top".into(), "right".into(), "bottom".into(), "left".into()],
+            subdivisions: 1,
+            meshing: Some(crate::garment::meshing::MeshingSettings::default()),
+            curves: Default::default(),
+            holes: vec![],
+            lines: vec![],
+            target_lengths: Default::default(),
+            seam_allowances: Default::default(),
+            notches: Default::default(),
+            corner_treatments: Default::default(),
+        };
+        let mut patch = t.panels[0].clone();
+        patch.id = "patch".into();
+        patch.name = "Patch".into();
+        patch.pattern.width = 0.15;
+        patch.pattern.height = 0.10;
+        patch.polygon = Some(patch_poly);
+        t.panels.push(patch);
+        t.seams.push(SeamSpec {
+            id: "hole_seam".into(),
+            a: BoundaryRef {
+                panel: "front".into(),
+                side: Side::Bottom,
+                edge: Some("hole_bottom".into()),
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            a_tail: vec![],
+            b: BoundaryRef {
+                panel: "patch".into(),
+                side: Side::Top,
+                edge: Some("top".into()),
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            b_tail: vec![],
+            reverse_b: false,
+            allow_ease: false,
+            notches: vec![],
+            stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+        });
+        t.compile()
+            .expect("panel with hole and hole-edge seam must compile");
+
+        let len_bottom = segment_length(&t.panels[0], Some("hole_bottom"), Side::Bottom);
+        let len_left = segment_length(&t.panels[0], Some("hole_left"), Side::Left);
+        assert!(
+            len_bottom.is_some_and(|v| (v - 0.15).abs() < 1e-9),
+            "expected hole_bottom length 0.15 m, got {len_bottom:?}"
+        );
+        assert!(
+            len_left.is_some_and(|v| (v - 0.10).abs() < 1e-9),
+            "expected hole_left length 0.10 m, got {len_left:?}"
+        );
+
+        let seams = describe_seams(&t, None);
+        assert_eq!(seams.len(), 1);
+        assert_eq!(
+            seams[0]["a_cm"],
+            json!(15.0),
+            "describe_seams reported wrong hole-side length: {}",
+            seams[0]
+        );
+        assert_eq!(seams[0]["b_cm"], json!(15.0));
+        assert_eq!(seams[0]["difference_cm"], json!(0.0));
+        assert!(
+            warnings(&t, None).iter().all(|w| !w.contains("hole_seam")),
+            "matched hole seam must not emit a length mismatch warning: {:?}",
+            warnings(&t, None)
         );
     }
 

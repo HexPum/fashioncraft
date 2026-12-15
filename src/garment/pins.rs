@@ -99,7 +99,7 @@ pub fn resolve_frozen(
     garment: &CompiledGarment,
     frozen: &[FrozenPanel],
 ) -> Result<Vec<(usize, DVec3)>, String> {
-    if frozen.len() > 128
+    if frozen.len() > super::template::MAX_PANELS
         || frozen
             .iter()
             .try_fold(0usize, |n, p| n.checked_add(p.targets.len()))
