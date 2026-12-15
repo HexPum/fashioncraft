@@ -1,9 +1,16 @@
 //! Constrained Delaunay refinement in a constant material-space metric.
 //! Contours are constraints; named edges are recovered after Steiner insertion.
+use super::{
+    domain::ValidatedDomain,
+    planar_arrangement::{
+        DirectedAtomicEdge, EdgeDirection, EdgeGrid, PlanarArrangement, winding_number,
+    },
+};
 use glam::DVec2;
 use serde::{Deserialize, Serialize};
 use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
+    handles::FixedVertexHandle,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -257,6 +264,16 @@ pub fn refine_longest_edge(
     too_big: impl Fn([DVec2; 3]) -> bool,
     max_vertices: usize,
 ) -> Result<(), String> {
+    refine_longest_edge_with_splits(uv, faces, too_big, max_vertices, None)
+}
+
+fn refine_longest_edge_with_splits(
+    uv: &mut Vec<DVec2>,
+    faces: &mut Vec<[usize; 3]>,
+    too_big: impl Fn([DVec2; 3]) -> bool,
+    max_vertices: usize,
+    mut splits: Option<&mut HashMap<(usize, usize), usize>>,
+) -> Result<(), String> {
     let mut edges: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     for (f, t) in faces.iter().enumerate() {
         for k in 0..3 {
@@ -308,6 +325,9 @@ pub fn refine_longest_edge(
         }
         let middle = uv.len();
         uv.push((uv[edge.0] + uv[edge.1]) * 0.5);
+        if let Some(ref mut map) = splits {
+            map.insert(edge, middle);
+        }
         let sharing = edges.remove(&edge).unwrap_or_default();
         for g in sharing {
             let t = faces[g];
@@ -340,6 +360,9 @@ pub struct TriangulatedContour {
     pub uv: Vec<DVec2>,
     pub faces: Vec<[usize; 3]>,
     pub boundaries: BTreeMap<String, Vec<usize>>,
+    /// Compacted `uv` vertex indices that are interior crossings or T-junctions involving an
+    /// internal line. Always empty on legacy Fast Path A/B panels.
+    pub junction_vertices: BTreeSet<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -400,13 +423,534 @@ pub fn triangulate(
     names: &[String],
     settings: &MeshingSettings,
 ) -> Result<TriangulatedContour, String> {
-    triangulate_domain(points, names, &[], &[], settings)
+    triangulate_domain_legacy(points, names, &[], &[], settings)
 }
 
 /// Internal constraints do not delimit material. With holes/lines, refine the
 /// hull then select faces by the validated material domain, never by crossing
-/// an arbitrary constraint. Boundary-only legacy inputs keep the old path.
+/// an arbitrary constraint. Boundary-only and legacy-disjoint inputs keep the old path.
 pub fn triangulate_domain(
+    points: &[DVec2],
+    names: &[String],
+    holes: &[super::domain::Hole],
+    lines: &[super::domain::InternalLine],
+    settings: &MeshingSettings,
+) -> Result<TriangulatedContour, String> {
+    if holes.is_empty() && lines.is_empty() {
+        return triangulate_domain_legacy(points, names, holes, lines, settings);
+    }
+    let domain =
+        super::domain::validate_and_arrange_raw(points, names, names, holes, lines, settings)?;
+    triangulate_validated(points, names, holes, lines, settings, domain)
+}
+
+fn has_degenerate_material_triangle(mesh: &TriangulatedContour) -> bool {
+    mesh.faces.iter().any(|&[a, b, c]| {
+        let ab = mesh.uv[b] - mesh.uv[a];
+        let ac = mesh.uv[c] - mesh.uv[a];
+        ab.perp_dot(ac) * 0.5 <= 1e-14
+    })
+}
+
+pub(crate) fn triangulate_validated(
+    points: &[DVec2],
+    names: &[String],
+    holes: &[super::domain::Hole],
+    lines: &[super::domain::InternalLine],
+    settings: &MeshingSettings,
+    validated: ValidatedDomain,
+) -> Result<TriangulatedContour, String> {
+    match validated {
+        ValidatedDomain::LegacyDisjoint => {
+            triangulate_domain_legacy(points, names, holes, lines, settings)
+        }
+        ValidatedDomain::LegacyDisjointWithFallback(arrangement) => {
+            match triangulate_domain_legacy(points, names, holes, lines, settings) {
+                Ok(mesh) if !has_degenerate_material_triangle(&mesh) => Ok(mesh),
+                _ => triangulate_arrangement(names, &arrangement, settings),
+            }
+        }
+        ValidatedDomain::Arranged(arrangement) => {
+            triangulate_arrangement(names, &arrangement, settings)
+        }
+    }
+}
+
+fn poly_aabb(points: &[DVec2]) -> (DVec2, DVec2) {
+    let mut lo = DVec2::splat(f64::INFINITY);
+    let mut hi = DVec2::splat(f64::NEG_INFINITY);
+    for &p in points {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    (lo, hi)
+}
+
+#[inline]
+fn point_in_aabb(p: DVec2, (lo, hi): (DVec2, DVec2)) -> bool {
+    p.x >= lo.x - 1e-12 && p.x <= hi.x + 1e-12 && p.y >= lo.y - 1e-12 && p.y <= hi.y + 1e-12
+}
+
+/// Insert an even quad-mode metric grid inside the post-arrangement material domain, clear of
+/// every post-arrangement atomic segment by `GRID_CLEARANCE`.
+fn seed_grid_arrangement(
+    cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    outer_poly: &[DVec2],
+    outer_bb: (DVec2, DVec2),
+    hole_polys: &[(Vec<DVec2>, (DVec2, DVec2))],
+    metric_segments: &[(DVec2, DVec2)],
+    outer_metric_bounds: (DVec2, DVec2),
+    settings: &MeshingSettings,
+) -> Result<(), String> {
+    let (outer_metric_lo, outer_metric_hi) = outer_metric_bounds;
+    let grid = EdgeGrid::new(metric_segments, GRID_CLEARANCE.max(1.0));
+    let mut candidates = Vec::new();
+    let pad = DVec2::splat(GRID_CLEARANCE);
+    for y in (outer_metric_lo.y.floor() as i64)..=(outer_metric_hi.y.ceil() as i64) {
+        for x in (outer_metric_lo.x.floor() as i64)..=(outer_metric_hi.x.ceil() as i64) {
+            let q = DVec2::new(x as f64, y as f64);
+            let p = settings.material_point(q);
+            if !point_in_aabb(p, outer_bb)
+                || winding_number(p, outer_poly) != 1
+                || hole_polys
+                    .iter()
+                    .any(|(hp, hbb)| point_in_aabb(p, *hbb) && winding_number(p, hp) != 0)
+            {
+                continue;
+            }
+            grid.query_aabb(q - pad, q + pad, &mut candidates);
+            if candidates.iter().any(|&idx| {
+                let (a, b) = metric_segments[idx];
+                segment_distance(q, a, b) < GRID_CLEARANCE
+            }) {
+                continue;
+            }
+            if cdt.num_vertices() + 1 > settings.max_vertices {
+                return Err("The quad grid exceeds the meshing vertex budget".into());
+            }
+            cdt.insert(Point2::new(q.x, q.y))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Walk constrained directed edges in `cdt` from `start` to `target` along the straight line
+/// connecting them in metric space, recovering every Steiner vertex inserted along the edge.
+fn walk_constrained_edge(
+    cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>,
+    start: FixedVertexHandle,
+    target: FixedVertexHandle,
+) -> Result<Vec<usize>, String> {
+    let p_start = cdt.vertex(start).position();
+    let p_target = cdt.vertex(target).position();
+    let start_v = DVec2::new(p_start.x, p_start.y);
+    let target_v = DVec2::new(p_target.x, p_target.y);
+    let delta = target_v - start_v;
+    let total_len = delta.length();
+    if total_len <= 0.0 {
+        return Err("Missing internal constraint segment".into());
+    }
+    let dir = delta / total_len;
+
+    let mut chain = vec![start.index()];
+    let mut cur = start;
+    let mut prev: Option<FixedVertexHandle> = None;
+    let max_steps = cdt.num_vertices().saturating_add(1);
+
+    for _ in 0..max_steps {
+        if cur == target {
+            return Ok(chain);
+        }
+        let cur_pos = cdt.vertex(cur).position();
+        let cur_v = DVec2::new(cur_pos.x, cur_pos.y);
+        let cur_proj = (cur_v - start_v).dot(dir);
+
+        let mut best: Option<(f64, FixedVertexHandle)> = None;
+        for edge in cdt.vertex(cur).out_edges() {
+            if !edge.is_constraint_edge() {
+                continue;
+            }
+            let nxt = edge.to();
+            let nxt_fix = nxt.fix();
+            if prev == Some(nxt_fix) {
+                continue;
+            }
+            let nxt_pos = nxt.position();
+            let nxt_v = DVec2::new(nxt_pos.x, nxt_pos.y);
+            let step = nxt_v - cur_v;
+            let step_len = step.length();
+            if step_len <= 0.0 {
+                continue;
+            }
+            let nxt_proj = (nxt_v - start_v).dot(dir);
+            if nxt_proj <= cur_proj {
+                continue;
+            }
+            let align = (step / step_len).dot(dir);
+            if align > 1.0 - 1e-9 && best.is_none_or(|(best_align, _)| align > best_align) {
+                best = Some((align, nxt_fix));
+            }
+        }
+        let Some((_, next_handle)) = best else {
+            return Err("Missing internal constraint segment".into());
+        };
+        prev = Some(cur);
+        cur = next_handle;
+        chain.push(cur.index());
+    }
+    Err("Missing internal constraint segment".into())
+}
+
+fn expand_split_edge(
+    a: usize,
+    b: usize,
+    splits: &HashMap<(usize, usize), usize>,
+    out: &mut Vec<usize>,
+) {
+    if let Some(&mid) = splits.get(&edge_key(a, b)) {
+        expand_split_edge(a, mid, splits, out);
+        expand_split_edge(mid, b, splits, out);
+    } else {
+        out.push(b);
+    }
+}
+
+fn assemble_atomic_chain(
+    dir_edges: &[DirectedAtomicEdge],
+    atomic_chains: &[Vec<usize>],
+    missing_err: &str,
+) -> Result<Vec<usize>, String> {
+    let mut chain: Vec<usize> = Vec::new();
+    for de in dir_edges {
+        let seg = &atomic_chains[de.edge_idx];
+        if seg.len() < 2 {
+            return Err(missing_err.into());
+        }
+        let mut iter_forward = seg.iter().copied();
+        let mut iter_reverse = seg.iter().rev().copied();
+        let first = match de.direction {
+            EdgeDirection::Forward => iter_forward.next().unwrap(),
+            EdgeDirection::Reverse => iter_reverse.next().unwrap(),
+        };
+        if chain.is_empty() {
+            chain.push(first);
+        } else if chain.last().copied() != Some(first) {
+            return Err("Disconnected internal constraint".into());
+        }
+        match de.direction {
+            EdgeDirection::Forward => chain.extend(iter_forward),
+            EdgeDirection::Reverse => chain.extend(iter_reverse),
+        }
+    }
+    if chain.len() < 2 {
+        return Err(missing_err.into());
+    }
+    Ok(chain)
+}
+
+fn triangulate_arrangement(
+    names: &[String],
+    arrangement: &PlanarArrangement,
+    settings: &MeshingSettings,
+) -> Result<TriangulatedContour, String> {
+    settings.validate()?;
+    if names.len() != arrangement.outer_chains.len() {
+        return Err("Outer segment names must match outer contour length".into());
+    }
+    if arrangement.vertices.len().saturating_add(4) > settings.max_vertices {
+        return Err("Internal constraints exceed meshing vertex budget".into());
+    }
+
+    let arr_metric: Vec<DVec2> = arrangement
+        .vertices
+        .iter()
+        .map(|v| settings.to_metric(v.pos))
+        .collect();
+
+    let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
+    let mut arr_handles: Vec<FixedVertexHandle> = Vec::with_capacity(arrangement.vertices.len());
+    let mut handle_to_arr: BTreeMap<usize, usize> = BTreeMap::new();
+    for (i, &q) in arr_metric.iter().enumerate() {
+        let h = cdt
+            .insert(Point2::new(q.x, q.y))
+            .map_err(|e| e.to_string())?;
+        if handle_to_arr.insert(h.index(), i).is_some() {
+            return Err("Non-planar or degenerate material constraint after arrangement".into());
+        }
+        arr_handles.push(h);
+    }
+
+    for e in &arrangement.edges {
+        let a = arr_metric[e.u];
+        let b = arr_metric[e.v];
+        let count = a.distance(b).ceil().max(1.0) as usize;
+        if cdt
+            .num_vertices()
+            .saturating_add(count.saturating_sub(1))
+            .saturating_add(4)
+            > settings.max_vertices
+        {
+            return Err("Internal constraints exceed meshing vertex budget".into());
+        }
+        let mut prev = arr_handles[e.u];
+        for k in 1..count {
+            let q = a.lerp(b, k as f64 / count as f64);
+            let next = cdt
+                .insert(Point2::new(q.x, q.y))
+                .map_err(|err| err.to_string())?;
+            if prev == next || !cdt.can_add_constraint(prev, next) {
+                return Err(
+                    "Non-planar or degenerate material constraint after arrangement".into(),
+                );
+            }
+            cdt.add_constraint(prev, next);
+            prev = next;
+        }
+        let last = arr_handles[e.v];
+        if prev == last || !cdt.can_add_constraint(prev, last) {
+            return Err("Non-planar or degenerate material constraint after arrangement".into());
+        }
+        cdt.add_constraint(prev, last);
+    }
+
+    // 2-unit external frame separating the convex hull from material constraints.
+    if cdt.num_vertices().saturating_add(4) > settings.max_vertices {
+        return Err("Domain frame exceeds meshing vertex budget".into());
+    }
+    let metric_lo = arr_metric
+        .iter()
+        .copied()
+        .fold(DVec2::splat(f64::INFINITY), DVec2::min);
+    let metric_hi = arr_metric
+        .iter()
+        .copied()
+        .fold(DVec2::splat(f64::NEG_INFINITY), DVec2::max);
+    let frame_lo = metric_lo - DVec2::splat(2.0);
+    let frame_hi = metric_hi + DVec2::splat(2.0);
+    for p in [
+        frame_lo,
+        DVec2::new(frame_hi.x, frame_lo.y),
+        frame_hi,
+        DVec2::new(frame_lo.x, frame_hi.y),
+    ] {
+        cdt.insert(Point2::new(p.x, p.y))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let outer_poly = arrangement.outer_cycle_positions();
+    let outer_bb = poly_aabb(&outer_poly);
+    let hole_polys: Vec<(Vec<DVec2>, (DVec2, DVec2))> = (0..arrangement.hole_cycles.len())
+        .map(|h| {
+            let poly = arrangement.hole_cycle_positions(h);
+            let bb = poly_aabb(&poly);
+            (poly, bb)
+        })
+        .collect();
+
+    if settings.quads {
+        let metric_segments: Vec<(DVec2, DVec2)> = arrangement
+            .edges
+            .iter()
+            .map(|e| (arr_metric[e.u], arr_metric[e.v]))
+            .collect();
+        seed_grid_arrangement(
+            &mut cdt,
+            &outer_poly,
+            outer_bb,
+            &hole_polys,
+            &metric_segments,
+            (metric_lo, metric_hi),
+            settings,
+        )?;
+    }
+
+    let max_area = if settings.quads {
+        0.5 * (1.0 + 1e-9)
+    } else {
+        3.0_f64.sqrt() / 4.0
+    };
+    let material_face = |p: [Point2<f64>; 3]| {
+        let q = settings.material_point(DVec2::new(
+            (p[0].x + p[1].x + p[2].x) / 3.0,
+            (p[0].y + p[1].y + p[2].y) / 3.0,
+        ));
+        point_in_aabb(q, outer_bb)
+            && winding_number(q, &outer_poly) == 1
+            && !hole_polys
+                .iter()
+                .any(|(hp, hbb)| point_in_aabb(q, *hbb) && winding_number(q, hp) != 0)
+    };
+
+    let mut complete = false;
+    for _ in 0..8 {
+        let parameters = RefinementParameters::new()
+            .exclude_outer_faces(false)
+            .with_max_allowed_area(max_area)
+            .with_angle_limit(AngleLimit::from_deg(settings.min_angle_degrees))
+            .with_max_additional_vertices(settings.max_vertices.saturating_sub(cdt.num_vertices()));
+        let result = cdt.refine(parameters);
+        if !result.refinement_complete {
+            return Err(format!(
+                "Delaunay refinement incomplete at {} / {} vertices; increase target size or budget",
+                cdt.num_vertices(),
+                settings.max_vertices
+            ));
+        }
+        let oversized: Vec<_> = cdt
+            .inner_faces()
+            .filter(|f| {
+                material_face(f.vertices().map(|v| v.position()))
+                    && f.area() > max_area * (1.0 + 1e-10)
+            })
+            .map(|f| {
+                let p = f.vertices().map(|v| v.position());
+                Point2::new(
+                    (p[0].x + p[1].x + p[2].x) / 3.0,
+                    (p[0].y + p[1].y + p[2].y) / 3.0,
+                )
+            })
+            .collect();
+        if oversized.is_empty() {
+            complete = true;
+            break;
+        }
+        if cdt.num_vertices() + oversized.len() > settings.max_vertices {
+            return Err("Delaunay area refinement exceeds vertex budget".into());
+        }
+        for p in oversized {
+            cdt.insert(p).map_err(|e| e.to_string())?;
+        }
+    }
+    if !complete {
+        return Err("Delaunay refinement did not satisfy the requested area bound".into());
+    }
+
+    // Recover every atomic edge chain topologically in O(|V| + |E_atomic|) before face removal.
+    let mut raw_atomic_chains: Vec<Vec<usize>> = Vec::with_capacity(arrangement.edges.len());
+    for e in &arrangement.edges {
+        raw_atomic_chains.push(walk_constrained_edge(
+            &cdt,
+            arr_handles[e.u],
+            arr_handles[e.v],
+        )?);
+    }
+
+    // Filter faces by post-arrangement material membership and compact vertices.
+    let raw_faces: Vec<[usize; 3]> = cdt
+        .inner_faces()
+        .filter(|f| material_face(f.vertices().map(|v| v.position())))
+        .map(|f| f.vertices().map(|v| v.index()))
+        .collect();
+    let used: BTreeSet<usize> = raw_faces.iter().flatten().copied().collect();
+    let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut uv: Vec<DVec2> = Vec::with_capacity(used.len());
+    for v in cdt.vertices() {
+        let idx = v.index();
+        if used.contains(&idx) {
+            remap.insert(idx, uv.len());
+            if let Some(&arr_idx) = handle_to_arr.get(&idx) {
+                // Preserve exact material coordinates for arrangement vertices (bit-identical
+                // outer/hole contour vertices and exact analytical intersections).
+                uv.push(arrangement.vertices[arr_idx].pos);
+            } else {
+                let p = v.position();
+                uv.push(settings.material_point(DVec2::new(p.x, p.y)));
+            }
+        }
+    }
+    let mut faces: Vec<[usize; 3]> = raw_faces
+        .into_iter()
+        .map(|f| f.map(|i| remap[&i]))
+        .collect();
+
+    let mut atomic_chains: Vec<Vec<usize>> = Vec::with_capacity(raw_atomic_chains.len());
+    for chain in raw_atomic_chains {
+        let mut mapped = Vec::with_capacity(chain.len());
+        for cdt_v in chain {
+            let &uv_idx = remap
+                .get(&cdt_v)
+                .ok_or_else(|| "Missing internal constraint segment".to_string())?;
+            mapped.push(uv_idx);
+        }
+        atomic_chains.push(mapped);
+    }
+
+    let mut junction_vertices: BTreeSet<usize> = BTreeSet::new();
+    for &arr_v in &arrangement.junction_vertices {
+        let cdt_idx = arr_handles[arr_v].index();
+        if let Some(&uv_idx) = remap.get(&cdt_idx) {
+            junction_vertices.insert(uv_idx);
+        }
+    }
+
+    // Finer zones (Rivara longest-edge bisection): record edge splits and expand atomic chains.
+    if !settings.refine.is_empty() {
+        let zones: Vec<Zone> = settings.refine.iter().map(Zone::new).collect();
+        let mut splits: HashMap<(usize, usize), usize> = HashMap::new();
+        refine_longest_edge_with_splits(
+            &mut uv,
+            &mut faces,
+            |t| {
+                let centre = (t[0] + t[1] + t[2]) / 3.;
+                let longest = (0..3)
+                    .map(|k| t[k].distance(t[(k + 1) % 3]))
+                    .fold(0., f64::max);
+                zones
+                    .iter()
+                    .any(|z| longest > z.edge_m * (1. + 1e-9) && z.contains(centre))
+            },
+            settings.max_vertices,
+            Some(&mut splits),
+        )?;
+        if !splits.is_empty() {
+            for chain in &mut atomic_chains {
+                let mut expanded = Vec::with_capacity(chain.len());
+                expanded.push(chain[0]);
+                for pair in chain.windows(2) {
+                    expand_split_edge(pair[0], pair[1], &splits, &mut expanded);
+                }
+                *chain = expanded;
+            }
+        }
+    }
+
+    let mut boundaries: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, dir_edges) in arrangement.outer_chains.iter().enumerate() {
+        let chain =
+            assemble_atomic_chain(dir_edges, &atomic_chains, "Missing refined contour edge")?;
+        boundaries.insert(names[i].clone(), chain);
+    }
+    for (h, hole_chains) in arrangement.hole_chains.iter().enumerate() {
+        for (k, dir_edges) in hole_chains.iter().enumerate() {
+            let chain = assemble_atomic_chain(
+                dir_edges,
+                &atomic_chains,
+                "Missing internal constraint segment",
+            )?;
+            boundaries.insert(arrangement.hole_edge_names[h][k].clone(), chain);
+        }
+    }
+    for (l, dir_edges) in arrangement.line_chains.iter().enumerate() {
+        let chain = assemble_atomic_chain(
+            dir_edges,
+            &atomic_chains,
+            "Missing internal constraint segment",
+        )?;
+        boundaries.insert(arrangement.line_ids[l].clone(), chain);
+    }
+
+    Ok(TriangulatedContour {
+        uv,
+        faces,
+        boundaries,
+        junction_vertices,
+    })
+}
+
+/// Unmodified legacy triangulation path for boundary-only and legacy-disjoint domains
+/// (preserves bit-identical meshes for every valid v0.2.8 file).
+fn triangulate_domain_legacy(
     points: &[DVec2],
     names: &[String],
     holes: &[super::domain::Hole],
@@ -662,5 +1206,6 @@ pub fn triangulate_domain(
         uv,
         faces,
         boundaries,
+        junction_vertices: BTreeSet::new(),
     })
 }

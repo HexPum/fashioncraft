@@ -1,5 +1,10 @@
 //! Optional holes and material-space sewing paths; no persisted mesh indices.
-use super::{curves, polygon::PolygonPattern};
+use super::{
+    curves,
+    meshing::MeshingSettings,
+    planar_arrangement::{EPS_SNAP_M, EdgeGrid, PlanarArrangement},
+    polygon::PolygonPattern,
+};
 use glam::DVec2;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -147,56 +152,81 @@ fn name_ok(name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
-struct PolylineBounds {
-    lo: DVec2,
-    hi: DVec2,
-    segs: Vec<[DVec2; 2]>,
+fn aabb_of(points: &[DVec2]) -> (DVec2, DVec2) {
+    let mut lo = DVec2::splat(f64::INFINITY);
+    let mut hi = DVec2::splat(f64::NEG_INFINITY);
+    for &p in points {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    (lo, hi)
 }
 
-impl PolylineBounds {
-    fn new(points: &[DVec2], closed: bool) -> Self {
-        let mut lo = DVec2::splat(f64::INFINITY);
-        let mut hi = DVec2::splat(f64::NEG_INFINITY);
-        for &p in points {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        Self {
-            lo,
-            hi,
-            segs: segments(points, closed),
-        }
-    }
-
-    fn overlaps(&self, other_lo: DVec2, other_hi: DVec2) -> bool {
-        let eps = 1e-12;
-        !(self.lo.x > other_hi.x + eps
-            || other_lo.x > self.hi.x + eps
-            || self.lo.y > other_hi.y + eps
-            || other_lo.y > self.hi.y + eps)
-    }
-
-    fn intersects_other(&self, other: &Self) -> bool {
-        if !self.overlaps(other.lo, other.hi) {
-            return false;
-        }
-        self.segs
-            .iter()
-            .any(|[a, b]| other.segs.iter().any(|[c, d]| intersects(*a, *b, *c, *d)))
-    }
+fn aabb_overlaps(a_lo: DVec2, a_hi: DVec2, b_lo: DVec2, b_hi: DVec2, eps: f64) -> bool {
+    !(a_lo.x > b_hi.x + eps
+        || b_lo.x > a_hi.x + eps
+        || a_lo.y > b_hi.y + eps
+        || b_lo.y > a_hi.y + eps)
 }
 
-pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
-    if poly.holes.len() > MAX_HOLES_PER_PANEL || poly.lines.len() > MAX_INTERNAL_LINES_PER_PANEL {
+fn point_segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let d = b - a;
+    let len_sq = d.length_squared();
+    let t = if len_sq > 0.0 {
+        ((p - a).dot(d) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + d * t)
+}
+
+fn disjoint_segment_distance(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> f64 {
+    point_segment_distance(a, c, d)
+        .min(point_segment_distance(b, c, d))
+        .min(point_segment_distance(c, a, b))
+        .min(point_segment_distance(d, a, b))
+}
+
+/// Result of validating a panel's material domain (outer contour, holes, internal lines).
+#[derive(Clone, Debug)]
+pub(crate) enum ValidatedDomain {
+    /// Legacy disjoint (`eps = 1e-12 m`) with no `<= EPS_SNAP_M` near-miss involving a `Line`.
+    LegacyDisjoint,
+    /// Legacy disjoint (`eps = 1e-12 m`) with a `<= EPS_SNAP_M` `Line` near-miss; fallback
+    /// arrangement is already built and validated so `validate_geometry`, `grading::apply::check`,
+    /// and `build` accept/reject the exact same panels.
+    LegacyDisjointWithFallback(PlanarArrangement),
+    /// Legacy disjointness failed (touching/crossing/shared-edge lines); arrangement validated.
+    Arranged(PlanarArrangement),
+}
+
+/// Shared crate-internal validation and arrangement entry point used by `domain::validate`,
+/// `PolygonPattern::validate_for_build`, `grading::apply::check`, and `meshing::triangulate_domain`.
+///
+/// `reserved_outer_names` preserves duplicate-name rejection against semantic outer edge IDs
+/// (`poly.edges`), while `outer_segment_names` (length `outer.len()`) supplies the semantic edge
+/// name per flattened outer chord so arrangement errors never leak synthetic `"@part_i_j"` labels.
+pub(crate) fn validate_and_arrange_raw(
+    outer: &[DVec2],
+    reserved_outer_names: &[String],
+    outer_segment_names: &[String],
+    holes: &[Hole],
+    lines: &[InternalLine],
+    settings: &MeshingSettings,
+) -> Result<ValidatedDomain, String> {
+    if holes.len() > MAX_HOLES_PER_PANEL || lines.len() > MAX_INTERNAL_LINES_PER_PANEL {
         return Err(format!(
             "At most {MAX_HOLES_PER_PANEL} holes and {MAX_INTERNAL_LINES_PER_PANEL} internal lines are supported per panel"
         ));
     }
-    let mut names: BTreeSet<_> = poly.edges.iter().map(String::as_str).collect();
-    let mut contours: Vec<(&[DVec2], PolylineBounds)> =
-        vec![(outer, PolylineBounds::new(outer, true))];
+    if outer_segment_names.len() != outer.len() {
+        return Err("Outer segment names must match outer contour length".into());
+    }
+    let mut names: BTreeSet<&str> = reserved_outer_names.iter().map(String::as_str).collect();
     let mut budget = outer.len();
-    for hole in &poly.holes {
+
+    let mut hole_aabbs: Vec<(DVec2, DVec2)> = Vec::with_capacity(holes.len());
+    for hole in holes {
         budget += hole.points.len();
         if budget > MAX_PANEL_SAMPLES {
             return Err("Outline and internal-line sampling budget exceeded".into());
@@ -216,23 +246,62 @@ pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
         if !inside(hole.points[0], outer) {
             return Err("Hole lies outside the panel".into());
         }
-        let hole_bounds = PolylineBounds::new(&hole.points, true);
-        for (_, previous) in &contours {
-            if hole_bounds.intersects_other(previous) {
+        hole_aabbs.push(aabb_of(&hole.points));
+    }
+
+    // Holes must stay strictly disjoint from the outer contour and from each other (O(S log S)).
+    if !holes.is_empty() {
+        let mut contour_segs: Vec<(DVec2, DVec2)> =
+            Vec::with_capacity(outer.len() + holes.iter().map(|h| h.points.len()).sum::<usize>());
+        let mut contour_tags: Vec<usize> = Vec::with_capacity(contour_segs.capacity());
+        for i in 0..outer.len() {
+            contour_segs.push((outer[i], outer[(i + 1) % outer.len()]));
+            contour_tags.push(0);
+        }
+        for (h_idx, hole) in holes.iter().enumerate() {
+            let m = hole.points.len();
+            for i in 0..m {
+                contour_segs.push((hole.points[i], hole.points[(i + 1) % m]));
+                contour_tags.push(1 + h_idx);
+            }
+        }
+        let grid = EdgeGrid::new(&contour_segs, 2.0 * EPS_SNAP_M);
+        for (i, j) in grid.candidate_pairs(&contour_segs, 1e-12) {
+            if contour_tags[i] == contour_tags[j] {
+                continue;
+            }
+            let (a, b) = contour_segs[i];
+            let (c, d) = contour_segs[j];
+            if intersects(a, b, c, d) {
                 return Err("Holes must not touch or cross another outline".into());
             }
         }
-        for (previous, prev_bounds) in contours.iter().skip(1) {
-            if hole_bounds.overlaps(prev_bounds.lo, prev_bounds.hi)
-                && (inside(hole.points[0], previous) || inside(previous[0], &hole.points))
-            {
-                return Err("Holes must not nest or overlap".into());
+        for i in 0..holes.len() {
+            for j in i + 1..holes.len() {
+                if aabb_overlaps(
+                    hole_aabbs[i].0,
+                    hole_aabbs[i].1,
+                    hole_aabbs[j].0,
+                    hole_aabbs[j].1,
+                    1e-12,
+                ) && (inside(holes[j].points[0], &holes[i].points)
+                    || inside(holes[i].points[0], &holes[j].points))
+                {
+                    return Err("Holes must not nest or overlap".into());
+                }
             }
         }
-        contours.push((&hole.points, hole_bounds));
     }
-    let mut paths: Vec<PolylineBounds> = Vec::with_capacity(poly.lines.len());
-    for line in &poly.lines {
+
+    if lines.is_empty() {
+        if budget > MAX_PANEL_SAMPLES {
+            return Err("Outline and internal-line sampling budget exceeded".into());
+        }
+        return Ok(ValidatedDomain::LegacyDisjoint);
+    }
+
+    let mut line_samples: Vec<Vec<DVec2>> = Vec::with_capacity(lines.len());
+    for line in lines {
         if !name_ok(&line.id) || !names.insert(&line.id) {
             return Err("Duplicate or invalid internal-line name".into());
         }
@@ -250,34 +319,134 @@ pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
         } else {
             simple(&points, false)?;
         }
-        let line_bounds = PolylineBounds::new(&points, false);
-        if points.iter().any(|p| {
-            !inside(*p, outer)
-                || contours.iter().skip(1).any(|(h, hb)| {
-                    p.x >= hb.lo.x - 1e-12
-                        && p.x <= hb.hi.x + 1e-12
-                        && p.y >= hb.lo.y - 1e-12
-                        && p.y <= hb.hi.y + 1e-12
-                        && inside(*p, h)
-                })
-        }) {
+        if outer.len() < 3 {
             return Err("The internal line must stay inside the fabric".into());
         }
-        if contours
-            .iter()
-            .any(|(_, c)| line_bounds.intersects_other(c))
-            || paths.iter().any(|p| line_bounds.intersects_other(p))
-        {
-            return Err(
-                "An internal line must not touch or cross an outline or another line".into(),
-            );
-        }
-        paths.push(line_bounds);
+        line_samples.push(points);
     }
     if budget > MAX_PANEL_SAMPLES {
         return Err("Outline and internal-line sampling budget exceeded".into());
     }
-    Ok(())
+
+    // Check exact legacy disjointness predicate (all line samples strictly inside outer and
+    // outside every hole, zero intersects at eps = 1e-12 m), pruned with sorted-bucket EdgeGrid.
+    let mut legacy_disjoint = true;
+    'samples: for points in &line_samples {
+        for &p in points {
+            if !inside(p, outer)
+                || holes.iter().enumerate().any(|(h_idx, h)| {
+                    let (hlo, hhi) = hole_aabbs[h_idx];
+                    p.x >= hlo.x - 1e-12
+                        && p.x <= hhi.x + 1e-12
+                        && p.y >= hlo.y - 1e-12
+                        && p.y <= hhi.y + 1e-12
+                        && inside(p, &h.points)
+                })
+            {
+                legacy_disjoint = false;
+                break 'samples;
+            }
+        }
+    }
+
+    let mut has_line_near_miss = false;
+    if legacy_disjoint {
+        let line_tag_start = 1 + holes.len();
+        let total_segs = outer.len()
+            + holes.iter().map(|h| h.points.len()).sum::<usize>()
+            + line_samples
+                .iter()
+                .map(|p| p.len().saturating_sub(1))
+                .sum::<usize>();
+        let mut all_segs: Vec<(DVec2, DVec2)> = Vec::with_capacity(total_segs);
+        let mut all_tags: Vec<usize> = Vec::with_capacity(total_segs);
+        for i in 0..outer.len() {
+            all_segs.push((outer[i], outer[(i + 1) % outer.len()]));
+            all_tags.push(0);
+        }
+        for (h_idx, hole) in holes.iter().enumerate() {
+            let m = hole.points.len();
+            for i in 0..m {
+                all_segs.push((hole.points[i], hole.points[(i + 1) % m]));
+                all_tags.push(1 + h_idx);
+            }
+        }
+        for (l_idx, pts) in line_samples.iter().enumerate() {
+            for w in pts.windows(2) {
+                all_segs.push((w[0], w[1]));
+                all_tags.push(line_tag_start + l_idx);
+            }
+        }
+        let grid = EdgeGrid::new(&all_segs, 2.0 * EPS_SNAP_M);
+        for (i, j) in grid.candidate_pairs(&all_segs, EPS_SNAP_M) {
+            let ti = all_tags[i];
+            let tj = all_tags[j];
+            if ti == tj || (ti < line_tag_start && tj < line_tag_start) {
+                continue;
+            }
+            let (a, b) = all_segs[i];
+            let (c, d) = all_segs[j];
+            if intersects(a, b, c, d) {
+                legacy_disjoint = false;
+                break;
+            }
+            if !has_line_near_miss && disjoint_segment_distance(a, b, c, d) <= EPS_SNAP_M {
+                has_line_near_miss = true;
+            }
+        }
+    }
+
+    if legacy_disjoint && !has_line_near_miss {
+        Ok(ValidatedDomain::LegacyDisjoint)
+    } else if legacy_disjoint {
+        let arrangement =
+            PlanarArrangement::build(outer, outer_segment_names, holes, lines, settings)?;
+        Ok(ValidatedDomain::LegacyDisjointWithFallback(arrangement))
+    } else {
+        let arrangement =
+            PlanarArrangement::build(outer, outer_segment_names, holes, lines, settings)?;
+        Ok(ValidatedDomain::Arranged(arrangement))
+    }
+}
+
+pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
+    let outer_segment_names = if outer.is_empty() {
+        Vec::new()
+    } else {
+        let mut names = Vec::with_capacity(outer.len());
+        let mut matched = poly.points.len() == poly.edges.len() && !poly.points.is_empty();
+        if matched {
+            for i in 0..poly.points.len() {
+                match poly.edge_points(i) {
+                    Ok(pts) if pts.len() >= 2 => {
+                        for _ in 0..pts.len() - 1 {
+                            names.push(poly.edges[i].clone());
+                        }
+                    }
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched && names.len() == outer.len() {
+            names
+        } else if poly.edges.len() == outer.len() {
+            poly.edges.clone()
+        } else {
+            (0..outer.len()).map(|k| format!("@outer_{k}")).collect()
+        }
+    };
+    validate_and_arrange_raw(
+        outer,
+        &poly.edges,
+        &outer_segment_names,
+        &poly.holes,
+        &poly.lines,
+        &poly.meshing_settings(),
+    )
+    .map(|_| ())
 }
 impl PolygonPattern {
     pub fn outer_points(&self) -> Result<Vec<DVec2>, String> {

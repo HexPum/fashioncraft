@@ -82,6 +82,9 @@ where
 pub struct MeshedPolygon {
     pub mesh: Mesh,
     pub boundaries: BTreeMap<String, Vec<usize>>,
+    /// Compacted `mesh.uv` vertex indices that are interior crossings or T-junctions involving
+    /// an internal line (empty on legacy Fast Path A/B panels).
+    pub junction_vertices: BTreeSet<usize>,
 }
 fn cross(a: DVec2, b: DVec2, c: DVec2) -> f64 {
     (b - a).perp_dot(c - a)
@@ -101,6 +104,7 @@ pub(crate) struct ValidatedOutline {
     points: Vec<DVec2>,
     segments: Vec<String>,
     owners: Vec<usize>,
+    domain: super::domain::ValidatedDomain,
 }
 impl PolygonPattern {
     /// Structural outer-contour preconditions shared by `build` and by the
@@ -242,11 +246,21 @@ impl PolygonPattern {
         if area <= 1e-8 {
             return Err("Polygon must have positive signed area in (u,v)".into());
         }
-        super::domain::validate(self, &points)?;
+        let owner_names: Vec<String> = owners.iter().map(|&i| self.edges[i].clone()).collect();
+        let settings = self.meshing_settings();
+        let domain = super::domain::validate_and_arrange_raw(
+            &points,
+            &self.edges,
+            &owner_names,
+            &self.holes,
+            &self.lines,
+            &settings,
+        )?;
         Ok(ValidatedOutline {
             points,
             segments,
             owners,
+            domain,
         })
     }
     /// Run the exact geometric validation performed by [`Self::build`] prior to triangulation,
@@ -260,16 +274,25 @@ impl PolygonPattern {
             points,
             segments,
             owners,
+            domain,
         } = self.validate_for_build()?;
         let settings = self.meshing_settings();
         let meshing::TriangulatedContour {
             uv,
             faces,
             boundaries: parts,
+            junction_vertices,
         } = if self.holes.is_empty() && self.lines.is_empty() {
             meshing::triangulate(&points, &segments, &settings)?
         } else {
-            meshing::triangulate_domain(&points, &segments, &self.holes, &self.lines, &settings)?
+            meshing::triangulate_validated(
+                &points,
+                &segments,
+                &self.holes,
+                &self.lines,
+                &settings,
+                domain,
+            )?
         };
         let mut boundaries = BTreeMap::<String, Vec<usize>>::new();
         for (part, owner) in segments.iter().zip(owners) {
@@ -339,6 +362,10 @@ impl PolygonPattern {
         for i in 0..count {
             mesh.masses[i] = mesh.rest_area[i] * m.density;
         }
-        Ok(MeshedPolygon { mesh, boundaries })
+        Ok(MeshedPolygon {
+            mesh,
+            boundaries,
+            junction_vertices,
+        })
     }
 }

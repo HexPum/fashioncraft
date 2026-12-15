@@ -11,9 +11,10 @@
 //! outline and blend it smoothly inside.
 use super::{Grading, NotchMode, PanelRules, SizeGroup};
 use crate::garment::{
-    GarmentTemplate, curves, markings::polyline_length, polygon::PolygonPattern, seam::BoundaryRef,
+    GarmentTemplate, curves, domain, markings::polyline_length, planar_arrangement::EPS_SNAP_M,
+    polygon::PolygonPattern, seam::BoundaryRef,
 };
-use glam::DVec2;
+use glam::{DMat2, DVec2};
 use std::collections::BTreeMap;
 
 /// Samples taken along a curved boundary to carry its movement inward.
@@ -257,10 +258,8 @@ pub fn grade_polygon(
             }
         }
     }
-    for line in &mut out.lines {
-        for p in &mut line.points {
-            *p = field.map(*p);
-        }
+    if !group.is_base(size) && !out.lines.is_empty() {
+        grade_internal_lines(poly, &mut out, &field)?;
     }
     // A required length is a base-size specification.
     out.target_lengths.clear();
@@ -305,6 +304,507 @@ fn out_shape(p: &PolygonPattern) -> PolygonPattern {
         notches: BTreeMap::new(),
         ..p.clone()
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AnchorPin {
+    OuterCorner(usize),
+    OuterEdge { edge: usize, u: f64 },
+    HoleSegment { hole: usize, seg: usize },
+    Interior,
+}
+
+fn project_onto_segment(p: DVec2, a: DVec2, b: DVec2) -> (f64, f64) {
+    let d = b - a;
+    let len_sq = d.length_squared();
+    let t = if len_sq > 0.0 {
+        ((p - a).dot(d) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let proj = a + d * t;
+    (p.distance(proj), t)
+}
+
+/// Closest distance and cumulative arclength along flattened polyline `pts`.
+fn project_onto_polyline(p: DVec2, pts: &[DVec2]) -> (f64, f64) {
+    let mut best_dist = f64::INFINITY;
+    let mut best_s = 0.0;
+    let mut acc = 0.0;
+    for pair in pts.windows(2) {
+        let seg_len = pair[0].distance(pair[1]);
+        let (dist, t) = project_onto_segment(p, pair[0], pair[1]);
+        if dist < best_dist {
+            best_dist = dist;
+            best_s = acc + t * seg_len;
+        }
+        acc += seg_len;
+    }
+    (best_dist, best_s)
+}
+
+fn cubic_derivative(c: [DVec2; 4], t: f64) -> DVec2 {
+    let omt = 1.0 - t;
+    3.0 * omt * omt * (c[1] - c[0]) + 6.0 * omt * t * (c[2] - c[1]) + 3.0 * t * t * (c[3] - c[2])
+}
+
+/// Find the cubic parameter `tau in [0, 1]` minimizing `|B(tau) - p|`, pinning endpoints cleanly.
+fn closest_cubic_param(c: [DVec2; 4], p: DVec2, hint_u: f64) -> f64 {
+    if hint_u <= 1e-12 {
+        return 0.0;
+    }
+    if hint_u >= 1.0 - 1e-12 {
+        return 1.0;
+    }
+    const STEPS: usize = 64;
+    let mut best_i = 0usize;
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..=STEPS {
+        let t = i as f64 / STEPS as f64;
+        let d2 = curves::cubic(c, t).distance_squared(p);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_i = i;
+        }
+    }
+    let mut lo = best_i.saturating_sub(1) as f64 / STEPS as f64;
+    let mut hi = (best_i + 1).min(STEPS) as f64 / STEPS as f64;
+    let inv_phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut x1 = hi - inv_phi * (hi - lo);
+    let mut x2 = lo + inv_phi * (hi - lo);
+    let mut f1 = curves::cubic(c, x1).distance_squared(p);
+    let mut f2 = curves::cubic(c, x2).distance_squared(p);
+    for _ in 0..50 {
+        if f1 < f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - inv_phi * (hi - lo);
+            f1 = curves::cubic(c, x1).distance_squared(p);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + inv_phi * (hi - lo);
+            f2 = curves::cubic(c, x2).distance_squared(p);
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Unit tangent of the flattened chord containing normalized arclength `u in [0, 1]`.
+fn polyline_unit_tangent(pts: &[DVec2], u: f64) -> DVec2 {
+    if pts.len() < 2 {
+        return DVec2::X;
+    }
+    let total = polyline_length(pts);
+    let target = total * u.clamp(0.0, 1.0);
+    let mut acc = 0.0;
+    let mut last_dir = DVec2::X;
+    for pair in pts.windows(2) {
+        let d = pair[1] - pair[0];
+        let len = d.length();
+        if len > 1e-15 {
+            last_dir = d / len;
+            if target <= acc + len {
+                return last_dir;
+            }
+        }
+        acc += len;
+    }
+    last_dir
+}
+
+/// Local 2x2 Jacobian of `field.map` at `p`, preferring interior finite-difference samples.
+fn field_jacobian(field: &Field, p: DVec2, base_outer: &[DVec2]) -> DMat2 {
+    let h = 1e-4;
+    let col = |axis: DVec2| -> DVec2 {
+        let plus = p + axis * h;
+        let minus = p - axis * h;
+        let in_plus = domain::inside(plus, base_outer);
+        let in_minus = domain::inside(minus, base_outer);
+        if in_plus && in_minus {
+            (field.map(plus) - field.map(minus)) / (2.0 * h)
+        } else if in_plus {
+            (field.map(plus) - field.map(p)) / h
+        } else if in_minus {
+            (field.map(p) - field.map(minus)) / h
+        } else {
+            (field.map(plus) - field.map(minus)) / (2.0 * h)
+        }
+    };
+    DMat2::from_cols(col(DVec2::X), col(DVec2::Y))
+}
+
+/// One-sided inward 2x2 Jacobian of `field.map` at an outer corner `p` using two inward directions.
+fn corner_inward_jacobian(
+    field: &Field,
+    p: DVec2,
+    prev_edge: &[DVec2],
+    next_edge: &[DVec2],
+    base_outer: &[DVec2],
+) -> DMat2 {
+    let h = 1e-4;
+    let d_next = polyline_unit_tangent(next_edge, 0.0);
+    let d_prev = -polyline_unit_tangent(prev_edge, 1.0);
+    let n_next = DVec2::new(-d_next.y, d_next.x);
+    let n_prev = DVec2::new(d_prev.y, -d_prev.x);
+    let bisector = (n_next + n_prev).normalize_or_zero();
+
+    // Try two well-conditioned inward directions inside the panel.
+    let candidates = [
+        (d_next + n_next * 0.5).normalize_or_zero(),
+        (d_prev + n_prev * 0.5).normalize_or_zero(),
+        bisector,
+        n_next,
+        n_prev,
+        (bisector + d_next * 0.5).normalize_or_zero(),
+        (bisector + d_prev * 0.5).normalize_or_zero(),
+    ];
+    let mut picked: Vec<DVec2> = Vec::new();
+    for dir in candidates {
+        if dir.length_squared() < 0.5 || !domain::inside(p + dir * h, base_outer) {
+            continue;
+        }
+        if picked.is_empty() {
+            picked.push(dir);
+        } else if picked[0].perp_dot(dir).abs() > 0.25 {
+            picked.push(dir);
+            break;
+        }
+    }
+    if picked.len() == 2 {
+        let v1 = picked[0];
+        let v2 = picked[1];
+        let fp = field.map(p);
+        let jv1 = (field.map(p + v1 * h) - fp) / h;
+        let jv2 = (field.map(p + v2 * h) - fp) / h;
+        let basis = DMat2::from_cols(v1, v2);
+        return DMat2::from_cols(jv1, jv2) * basis.inverse();
+    }
+    field_jacobian(field, p, base_outer)
+}
+
+fn incident_spans(k: usize, m: usize, closed: bool) -> Vec<(usize, usize)> {
+    let mut spans = Vec::with_capacity(2);
+    if closed || k > 0 {
+        spans.push(((k + m - 1) % m, k));
+    }
+    if closed || k + 1 < m {
+        spans.push((k, (k + 1) % m));
+    }
+    spans
+}
+
+fn anchor_u_on_edge(pin: AnchorPin, edge: usize, n: usize) -> Option<f64> {
+    match pin {
+        AnchorPin::OuterEdge { edge: e, u } if e == edge => Some(u),
+        AnchorPin::OuterCorner(c) if c == edge => Some(0.0),
+        AnchorPin::OuterCorner(c) if c == (edge + 1) % n => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Map internal lines' anchors (corner-first + arclength-fraction pinning on outer/hole
+/// boundaries, `field.map` in the interior) and transform non-zero curve tangents consistently.
+fn grade_internal_lines(
+    poly: &PolygonPattern,
+    out: &mut PolygonPattern,
+    field: &Field,
+) -> Result<(), String> {
+    let n = poly.points.len();
+    let base_edges: Vec<Vec<DVec2>> = (0..n)
+        .map(|i| poly.edge_points(i))
+        .collect::<Result<_, _>>()?;
+    let graded_edges: Vec<Vec<DVec2>> = (0..n)
+        .map(|i| out.edge_points(i))
+        .collect::<Result<_, _>>()?;
+    let base_edge_lens: Vec<f64> = base_edges.iter().map(|e| polyline_length(e)).collect();
+    let graded_edge_lens: Vec<f64> = graded_edges.iter().map(|e| polyline_length(e)).collect();
+    let base_cubics: Vec<Option<[DVec2; 4]>> = (0..n)
+        .map(|i| {
+            poly.curves
+                .get(&poly.edges[i])
+                .map(|&[c, d]| [poly.points[i], c, d, poly.points[(i + 1) % n]])
+        })
+        .collect();
+    let graded_cubics: Vec<Option<[DVec2; 4]>> = (0..n)
+        .map(|i| {
+            out.curves
+                .get(&out.edges[i])
+                .map(|&[c, d]| [out.points[i], c, d, out.points[(i + 1) % n]])
+        })
+        .collect();
+    let mut base_outer: Vec<DVec2> = Vec::new();
+    for edge in &base_edges {
+        base_outer.extend_from_slice(&edge[..edge.len().saturating_sub(1)]);
+    }
+
+    let dist_to_base_edge = |p: DVec2, edge: usize| -> f64 {
+        let poly_d = project_onto_polyline(p, &base_edges[edge]).0;
+        if let Some(bc) = base_cubics[edge] {
+            let tau = closest_cubic_param(bc, p, 0.5);
+            poly_d.min(p.distance(curves::cubic(bc, tau)))
+        } else {
+            poly_d
+        }
+    };
+
+    let edge_base_unit_tangent = |edge: usize, p: DVec2, u: f64| -> DVec2 {
+        if let Some(c) = base_cubics[edge] {
+            let tau = closest_cubic_param(c, p, u);
+            let d = cubic_derivative(c, tau);
+            if d.length() >= 1e-9 {
+                return d.normalize();
+            }
+        }
+        polyline_unit_tangent(&base_edges[edge], u)
+    };
+
+    for (l_idx, out_line) in out.lines.iter_mut().enumerate() {
+        let base_line = &poly.lines[l_idx];
+        let m = base_line.points.len();
+        let mut pins = Vec::with_capacity(m);
+
+        // 1. Anchor mapping: outer corners first, then outer edges, then hole rims, then interior.
+        for (k, &p_k) in base_line.points.iter().enumerate() {
+            let mut best_corner: Option<(f64, usize)> = None;
+            for (i, &corner) in poly.points.iter().enumerate() {
+                let d = p_k.distance(corner);
+                if d <= EPS_SNAP_M && best_corner.is_none_or(|(bd, _)| d < bd) {
+                    best_corner = Some((d, i));
+                }
+            }
+            if let Some((_, i)) = best_corner {
+                out_line.points[k] = out.points[i];
+                pins.push(AnchorPin::OuterCorner(i));
+                continue;
+            }
+
+            let mut best_edge: Option<(f64, usize, f64)> = None;
+            for (i, edge_pts) in base_edges.iter().enumerate() {
+                let (d, s_at) = project_onto_polyline(p_k, edge_pts);
+                if d <= EPS_SNAP_M && best_edge.is_none_or(|(bd, _, _)| d < bd) {
+                    best_edge = Some((d, i, s_at));
+                }
+            }
+            if let Some((_, i, s_at)) = best_edge {
+                let u = (s_at / base_edge_lens[i].max(1e-30)).clamp(0.0, 1.0);
+                out_line.points[k] = curves::arclength_point(&graded_edges[i], u);
+                pins.push(AnchorPin::OuterEdge { edge: i, u });
+                continue;
+            }
+
+            let mut best_hole: Option<(f64, usize, usize, f64)> = None;
+            for (h_idx, hole) in poly.holes.iter().enumerate() {
+                let hm = hole.points.len();
+                for j in 0..hm {
+                    let (d, t) =
+                        project_onto_segment(p_k, hole.points[j], hole.points[(j + 1) % hm]);
+                    if d <= EPS_SNAP_M && best_hole.is_none_or(|(bd, _, _, _)| d < bd) {
+                        best_hole = Some((d, h_idx, j, t));
+                    }
+                }
+            }
+            if let Some((_, h_idx, j, t)) = best_hole {
+                let hm = out.holes[h_idx].points.len();
+                out_line.points[k] =
+                    out.holes[h_idx].points[j].lerp(out.holes[h_idx].points[(j + 1) % hm], t);
+                pins.push(AnchorPin::HoleSegment {
+                    hole: h_idx,
+                    seg: j,
+                });
+                continue;
+            }
+
+            out_line.points[k] = field.map(p_k);
+            pins.push(AnchorPin::Interior);
+        }
+
+        if base_line.tangents.len() != m || out_line.tangents.len() != m {
+            continue;
+        }
+
+        // 2. Consistent tangent transformation (`line.tangents[k]`).
+        let transform_on_outer_edge = |edge: usize,
+                                       u: f64,
+                                       k: usize,
+                                       p_k: DVec2,
+                                       out_p: DVec2,
+                                       t_k: DVec2|
+         -> DVec2 {
+            let (tau_base_hat, tau_graded_hat, s_t) = match (base_cubics[edge], graded_cubics[edge])
+            {
+                (Some(bc), Some(gc)) => {
+                    let tau_b = closest_cubic_param(bc, p_k, u);
+                    let tau_g = closest_cubic_param(gc, out_p, u);
+                    let d_b = cubic_derivative(bc, tau_b);
+                    let d_g = cubic_derivative(gc, tau_g);
+                    if d_b.length() < 1e-9 || d_g.length() < 1e-9 {
+                        (
+                            polyline_unit_tangent(&base_edges[edge], u),
+                            polyline_unit_tangent(&graded_edges[edge], u),
+                            graded_edge_lens[edge] / base_edge_lens[edge].max(1e-12),
+                        )
+                    } else {
+                        let tb_hat = d_b.normalize();
+                        let tg_hat = d_g.normalize();
+                        // Sub-arc scaling when `t_k` aligns with an incident span sharing a
+                        // sub-arc `[tau_b0, tau_b1]` of cubic outer edge `edge`.
+                        let mut sub_ratios: Vec<f64> = Vec::new();
+                        if t_k.normalize().dot(tb_hat).abs() > 0.99 {
+                            for (a, b) in incident_spans(k, m, base_line.closed) {
+                                let (Some(u_a), Some(u_b)) = (
+                                    anchor_u_on_edge(pins[a], edge, n),
+                                    anchor_u_on_edge(pins[b], edge, n),
+                                ) else {
+                                    continue;
+                                };
+                                if (u_b - u_a).abs() <= 1e-12 {
+                                    continue;
+                                }
+                                let mid = curves::cubic(
+                                    [
+                                        base_line.points[a],
+                                        base_line.points[a] + base_line.tangents[a],
+                                        base_line.points[b] - base_line.tangents[b],
+                                        base_line.points[b],
+                                    ],
+                                    0.5,
+                                );
+                                if dist_to_base_edge(mid, edge) <= EPS_SNAP_M {
+                                    let tb0 = closest_cubic_param(bc, base_line.points[a], u_a);
+                                    let tb1 = closest_cubic_param(bc, base_line.points[b], u_b);
+                                    let tg0 = closest_cubic_param(gc, out_line.points[a], u_a);
+                                    let tg1 = closest_cubic_param(gc, out_line.points[b], u_b);
+                                    let r = (tg1 - tg0).abs() / (tb1 - tb0).abs().max(1e-12);
+                                    if r.is_finite() && r > 0.0 {
+                                        sub_ratios.push(r);
+                                    }
+                                }
+                            }
+                        }
+                        let sub_arc_ratio = if sub_ratios.is_empty() {
+                            1.0
+                        } else {
+                            sub_ratios.iter().sum::<f64>() / sub_ratios.len() as f64
+                        };
+                        (
+                            tb_hat,
+                            tg_hat,
+                            (d_g.length() / d_b.length()) * sub_arc_ratio,
+                        )
+                    }
+                }
+                _ => (
+                    polyline_unit_tangent(&base_edges[edge], u),
+                    polyline_unit_tangent(&graded_edges[edge], u),
+                    graded_edge_lens[edge] / base_edge_lens[edge].max(1e-12),
+                ),
+            };
+            let n_base = DVec2::new(-tau_base_hat.y, tau_base_hat.x);
+            let n_graded = DVec2::new(-tau_graded_hat.y, tau_graded_hat.x);
+            let h = 1e-4;
+            let s_n =
+                ((field.map(p_k + n_base * h) - field.map(p_k)).dot(n_graded) / h).max(0.1 * s_t);
+            (t_k.dot(tau_base_hat) * s_t) * tau_graded_hat + (t_k.dot(n_base) * s_n) * n_graded
+        };
+
+        for (k, &pin) in pins.iter().enumerate() {
+            let t_k = base_line.tangents[k];
+            if t_k == DVec2::ZERO {
+                out_line.tangents[k] = DVec2::ZERO;
+                continue;
+            }
+            let p_k = base_line.points[k];
+            let out_p = out_line.points[k];
+            let t_unit = t_k.normalize();
+            out_line.tangents[k] = match pin {
+                AnchorPin::OuterCorner(corner) => {
+                    let i_prev = (corner + n - 1) % n;
+                    let i_next = corner;
+                    let spans = incident_spans(k, m, base_line.closed);
+                    let shares_edge = |edge: usize| -> bool {
+                        spans.iter().any(|&(a, b)| {
+                            let mid = curves::cubic(
+                                [
+                                    base_line.points[a],
+                                    base_line.points[a] + base_line.tangents[a],
+                                    base_line.points[b] - base_line.tangents[b],
+                                    base_line.points[b],
+                                ],
+                                0.5,
+                            );
+                            dist_to_base_edge(mid, edge) <= EPS_SNAP_M
+                        })
+                    };
+                    let s_prev = shares_edge(i_prev);
+                    let s_next = shares_edge(i_next);
+                    let a_prev = t_unit.dot(edge_base_unit_tangent(i_prev, p_k, 1.0)).abs();
+                    let a_next = t_unit.dot(edge_base_unit_tangent(i_next, p_k, 0.0)).abs();
+                    let chosen = match (s_prev, s_next) {
+                        (true, false) => Some((i_prev, 1.0)),
+                        (false, true) => Some((i_next, 0.0)),
+                        (true, true) => {
+                            if a_prev >= a_next {
+                                Some((i_prev, 1.0))
+                            } else {
+                                Some((i_next, 0.0))
+                            }
+                        }
+                        (false, false) => {
+                            if a_prev >= a_next && a_prev > 0.99 {
+                                Some((i_prev, 1.0))
+                            } else if a_next > 0.99 {
+                                Some((i_next, 0.0))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some((edge, u)) = chosen {
+                        transform_on_outer_edge(edge, u, k, p_k, out_p, t_k)
+                    } else {
+                        corner_inward_jacobian(
+                            field,
+                            p_k,
+                            &base_edges[i_prev],
+                            &base_edges[i_next],
+                            &base_outer,
+                        ) * t_k
+                    }
+                }
+                AnchorPin::OuterEdge { edge, u } => {
+                    transform_on_outer_edge(edge, u, k, p_k, out_p, t_k)
+                }
+                AnchorPin::HoleSegment { hole, seg } => {
+                    let hm = poly.holes[hole].points.len();
+                    let base_seg =
+                        poly.holes[hole].points[(seg + 1) % hm] - poly.holes[hole].points[seg];
+                    let graded_seg =
+                        out.holes[hole].points[(seg + 1) % hm] - out.holes[hole].points[seg];
+                    let base_len = base_seg.length();
+                    let graded_len = graded_seg.length();
+                    if base_len < 1e-12 || graded_len < 1e-12 {
+                        field_jacobian(field, p_k, &base_outer) * t_k
+                    } else {
+                        let tau_base = base_seg / base_len;
+                        let tau_graded = graded_seg / graded_len;
+                        let s_t = graded_len / base_len;
+                        let n_base = DVec2::new(-tau_base.y, tau_base.x);
+                        let n_graded = DVec2::new(-tau_graded.y, tau_graded.x);
+                        let h = 1e-4;
+                        let s_n = ((field.map(p_k + n_base * h) - field.map(p_k)).dot(n_graded)
+                            / h)
+                            .max(0.1 * s_t);
+                        (t_k.dot(tau_base) * s_t) * tau_graded + (t_k.dot(n_base) * s_n) * n_graded
+                    }
+                }
+                AnchorPin::Interior => field_jacobian(field, p_k, &base_outer) * t_k,
+            };
+        }
+    }
+    Ok(())
 }
 
 /// The checks a compiled panel would fail: a crossing or reversed outline, holes and lines

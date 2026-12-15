@@ -1,0 +1,2040 @@
+//! Integration tests for crossing/touching internal lines, edge-sharing closed shapes,
+//! mesher integration, validation parity, curved-outline grading, and historical bit-identity
+//! (v0.2.9 crossing lines, Step 2).
+
+use fashioncraft::{
+    fitting::mesh_signature,
+    garment::{
+        CompiledGarment, GarmentTemplate, curves,
+        domain::{Hole, InternalLine},
+        grading::{
+            Grading, PanelRules, Rule,
+            apply::{self, grade_polygon, template_in_size},
+        },
+        meshing::{self, MeshingSettings, RefineZone},
+        polygon::PolygonPattern,
+        presets::{self, GarmentKind},
+        shapes2d::{self, InternalShapeKind},
+        template::{Panel, Placement},
+    },
+    garment_spec::{self, Body, GarmentSpec},
+    model::{Material, Pattern},
+    ogc::topology::Topology,
+};
+use glam::DVec2;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn rect_poly(width: f64, height: f64, meshing: MeshingSettings) -> PolygonPattern {
+    PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(width, 0.0),
+            DVec2::new(width, height),
+            DVec2::new(0.0, height),
+        ],
+        edges: vec!["bottom".into(), "right".into(), "top".into(), "left".into()],
+        subdivisions: 0,
+        meshing: Some(meshing),
+        curves: BTreeMap::new(),
+        holes: vec![],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    }
+}
+
+fn line(id: &str, pts: &[(f64, f64)], closed: bool) -> InternalLine {
+    InternalLine {
+        id: id.into(),
+        points: pts.iter().map(|&(x, y)| DVec2::new(x, y)).collect(),
+        tangents: vec![DVec2::ZERO; pts.len()],
+        closed,
+        group: None,
+    }
+}
+
+fn cw_hole(prefix: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> Hole {
+    Hole {
+        points: vec![
+            DVec2::new(x0, y0),
+            DVec2::new(x0, y1),
+            DVec2::new(x1, y1),
+            DVec2::new(x1, y0),
+        ],
+        edges: vec![
+            format!("{prefix}_left"),
+            format!("{prefix}_top"),
+            format!("{prefix}_right"),
+            format!("{prefix}_bottom"),
+        ],
+    }
+}
+
+fn single_panel_template(poly: PolygonPattern, density: f64) -> GarmentTemplate {
+    let mut t = presets::empty();
+    t.version = 2;
+    t.fabrics[0].properties.density = density;
+    let fabric = t.fabrics[0].id.clone();
+    t.panels.push(Panel {
+        id: "p0".into(),
+        name: "p0".into(),
+        pattern: Pattern {
+            width: 1.0,
+            height: 1.0,
+            nx: 1,
+            ny: 1,
+        },
+        polygon: Some(poly),
+        fabric,
+        grain_degrees: 0.0,
+        placement: Placement::default(),
+        layout_2d: None,
+        layout_rotation_degrees: 0.0,
+        pins: vec![],
+        pin_points: vec![],
+        cutting: Default::default(),
+    });
+    t
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn fixture_hashes(
+    template: &GarmentTemplate,
+    compiled: &CompiledGarment,
+) -> (String, String, String, String) {
+    let mut uv_h = Sha256::new();
+    uv_h.update((compiled.mesh.uv.len() as u64).to_le_bytes());
+    for p in &compiled.mesh.uv {
+        uv_h.update(p.x.to_bits().to_le_bytes());
+        uv_h.update(p.y.to_bits().to_le_bytes());
+    }
+
+    let mut tri_h = Sha256::new();
+    tri_h.update((compiled.mesh.triangles.len() as u64).to_le_bytes());
+    for t in &compiled.mesh.triangles {
+        for v in t.vertices {
+            tri_h.update((v as u64).to_le_bytes());
+        }
+    }
+
+    let mut bnd_h = Sha256::new();
+    bnd_h.update((compiled.panels.len() as u64).to_le_bytes());
+    for panel in &compiled.panels {
+        bnd_h.update((panel.id.len() as u64).to_le_bytes());
+        bnd_h.update(panel.id.as_bytes());
+        bnd_h.update((panel.boundaries.len() as u64).to_le_bytes());
+        for (name, chain) in &panel.boundaries {
+            bnd_h.update((name.len() as u64).to_le_bytes());
+            bnd_h.update(name.as_bytes());
+            bnd_h.update((chain.len() as u64).to_le_bytes());
+            for &v in chain {
+                bnd_h.update((v as u64).to_le_bytes());
+            }
+        }
+    }
+
+    let sig = mesh_signature(template, compiled).unwrap();
+    (
+        hex(&uv_h.finalize()),
+        hex(&tri_h.finalize()),
+        hex(&bnd_h.finalize()),
+        sig,
+    )
+}
+
+fn sorted_json_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    out.sort();
+    out
+}
+
+fn assert_manifold_and_ccw(mesh: &fashioncraft::model::Mesh) {
+    assert!(!mesh.triangles.is_empty());
+    let mut tris = Vec::with_capacity(mesh.triangles.len());
+    for t in &mesh.triangles {
+        let a = mesh.uv[t.vertices[0]];
+        let b = mesh.uv[t.vertices[1]];
+        let c = mesh.uv[t.vertices[2]];
+        let signed = (b - a).perp_dot(c - a) * 0.5;
+        assert!(
+            signed > 1e-12,
+            "triangle area must be > 1e-12 m² and CCW, got {signed}"
+        );
+        tris.push(t.vertices);
+    }
+    Topology::new(mesh.uv.len(), tris).expect("mesh must be 2-manifold for OGC");
+}
+
+fn mesh_edge_set(mesh: &fashioncraft::model::Mesh) -> BTreeSet<(usize, usize)> {
+    let mut edges = BTreeSet::new();
+    for t in &mesh.triangles {
+        for k in 0..3 {
+            let a = t.vertices[k];
+            let b = t.vertices[(k + 1) % 3];
+            edges.insert((a.min(b), a.max(b)));
+        }
+    }
+    edges
+}
+
+fn assert_chain_connected_and_on_edges(
+    chain: &[usize],
+    edges: &BTreeSet<(usize, usize)>,
+    label: &str,
+) {
+    assert!(chain.len() >= 2, "chain {label} too short");
+    for pair in chain.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        assert_ne!(a, b, "degenerate duplicate vertex in chain {label}");
+        assert!(
+            edges.contains(&(a.min(b), a.max(b))),
+            "chain {label} edge ({a}, {b}) is missing from triangulation"
+        );
+    }
+}
+
+fn chain_length(uv: &[DVec2], chain: &[usize]) -> f64 {
+    chain.windows(2).map(|w| uv[w[0]].distance(uv[w[1]])).sum()
+}
+
+/// Golden regression guard: every valid fixture in `examples/templates/*.json`,
+/// `tests/fixtures/rewrite/*.json`, basic presets, and `garment_spec` presets meshes
+/// bit-identically to base commit `71da698` (`uv` bits, triangles, boundaries, `mesh_signature`).
+#[test]
+fn historical_fixtures_mesh_bit_identically() {
+    // Recorded directly on base commit `71da698` (`v029-base`).
+    const EXPECTED: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "example:curved-panels.json",
+            "b38adb26d9fa21d0f18f6e903a05ba49c79b2df102cdb7a8203b62181d5a32d4",
+            "74382b251e3c64218803c5bcc0c66f4199009cb3bc0cbd85334b7e5984dc1e77",
+            "184e2dc9b205920963f68e4b2b8baf79ee41ec2a56e2ba8cc9020bbc0b60062d",
+            "575a708ab4b2d77a",
+        ),
+        (
+            "example:dress.json",
+            "fddd5346e9989e74f9b71339febc0e847da8b603b0d4eae5f55fca59e7986ec0",
+            "e791a0d0f29e088d1ea88b126b9d9fef11764fb0cae2a04f3ec51505963e5ad9",
+            "e84a3cc76f6f458094870b3775636539624f6f16658dd7f77a46084102aa13d4",
+            "d3d3c1b5d90d4304",
+        ),
+        (
+            "example:local-ease.json",
+            "80fa872910d967c8490df3ce2ce68a9d20d2be7ea03683eae86c72d503a2bd19",
+            "c3fca86e7442d398ed62c4af2c36689c9b2d507cf1b5c5d205a61a17e241de8a",
+            "06e6809a1dc3f7bd142752043c1e6e8951379144d344f7239fcb35f70b52eb18",
+            "bfb40d1d8128a059",
+        ),
+        (
+            "example:partial-chain.json",
+            "b38adb26d9fa21d0f18f6e903a05ba49c79b2df102cdb7a8203b62181d5a32d4",
+            "74382b251e3c64218803c5bcc0c66f4199009cb3bc0cbd85334b7e5984dc1e77",
+            "184e2dc9b205920963f68e4b2b8baf79ee41ec2a56e2ba8cc9020bbc0b60062d",
+            "4bdc9ed1fba56f9b",
+        ),
+        (
+            "example:tshirt.json",
+            "cb260bfcb83b44a87902421700bad37bead0a72f26d35c5bcca2418429224e73",
+            "e6b00e0c2b609ef52f1c58bdc3bd485a353c00c1e36523c0c021a4216fbdaf8b",
+            "91fe263dcbe57c33e1a67616ed0d7b096ff30b56fe1dd8a75f9e4134419b8cad",
+            "937ce370f88f61b2",
+        ),
+        (
+            "example:two-panel.json",
+            "80fa872910d967c8490df3ce2ce68a9d20d2be7ea03683eae86c72d503a2bd19",
+            "c3fca86e7442d398ed62c4af2c36689c9b2d507cf1b5c5d205a61a17e241de8a",
+            "06e6809a1dc3f7bd142752043c1e6e8951379144d344f7239fcb35f70b52eb18",
+            "a042d28b9906dcbc",
+        ),
+        (
+            "rewrite:chain.json",
+            "c9eab3f0fc1935a5c98cbf06a831b15e459c281bdeb4385560e97e17f99251a8",
+            "08ff27e83ca31ff79886be85e20619fbbf61fee584f5b2058f835105ccdd5be3",
+            "a06bf601e209c3b99bdd83def093217256a0049dc8ecd5ac6caa360285d693dc",
+            "4cde9d8f3589ebb8",
+        ),
+        (
+            "rewrite:curved.json",
+            "a66f36f787be4e6d3527a3284ce57f5e3c208eaba1d1b13d3dda7e102d043d12",
+            "3e201d27af1d64ae518634b7983b1cf7d78d3b8d91861cabe4254c2df6cec394",
+            "76aa77dae493835e13bbdbb455494f3cef35928fa5f0ce96a7af585a17396aee",
+            "cf466f0110bff7e6",
+        ),
+        (
+            "rewrite:hole.json",
+            "0aa453433aaee989c11fa525892c9d1f3f83aacb041b37ea8e2fecd915cd6b5f",
+            "db7b968efade21e00edcb65e96a7220e71b799461ed4512bd83e360134aaf568",
+            "09813bb277a8156061fd173a5250144b6c33ab21b7019f182376c368160ac483",
+            "3d09f730a120ad1a",
+        ),
+        (
+            "rewrite:internal-strip.json",
+            "eaf06329e8236a4c0bd74b338eda722cc12941c0973be8503f0bcf5a6a479a41",
+            "89228a288cf4b39f16a8d989eb2f79117df374b088bf23370b12d6b9385e9b7b",
+            "45e9bbdc218118607dbcb968b446dd38c06669ebfb5c6d1bf23cea02cda2d65c",
+            "0416ba9e61026ebe",
+        ),
+        (
+            "rewrite:legacy-rectangle.json",
+            "62de794b7512eb818a7cf649b17c4299097a54576850e61d6a91b3ec061621d1",
+            "45288167914a86071dacd19feaba2bf5cd5db87f692f058b7f66ae585caa347d",
+            "9aed34b251dbe1b3449335f34b0f71c35528a8a9984c8e67cb524f22152e09b9",
+            "e390042979d1ae46",
+        ),
+        (
+            "rewrite:local-easing.json",
+            "b3761133472e5d0a0fbba5497c546fb41c79ab6c3c473f8d0f45aa278ffa635e",
+            "62bbfa8b654effa0edeaf49a26ace878e9a9df34f3aa6ca7079962003879853e",
+            "e0ceee8b4a924680f7e14353f541bda9102989bf3b11a54e52578cef2d3d756a",
+            "d502c7072ef92c3a",
+        ),
+        (
+            "rewrite:partial-reversed.json",
+            "b3761133472e5d0a0fbba5497c546fb41c79ab6c3c473f8d0f45aa278ffa635e",
+            "62bbfa8b654effa0edeaf49a26ace878e9a9df34f3aa6ca7079962003879853e",
+            "b1a65807d3ff27eeab5f3a61a753f7e6941560f141b2bb8405e28a8406167a35",
+            "1aa479ca229c0784",
+        ),
+        (
+            "preset:basic-tshirt-1",
+            "e266d31e550d1d405e066b2a5c303ea2150fa2ecedd9b980b1cc41a22e98f6ea",
+            "9ceea19723d1ef97e4a4ebfe5fb323ff985aa72fe075f6588d9819aae92cb715",
+            "41d2dfa9d91b2ce63a18b2624da53e3c84a3e988c4b2255894aa6f8d307eb2c5",
+            "024e2099da9f3dcd",
+        ),
+        (
+            "preset:basic-dress-1",
+            "60fefcd58afb8bc7ab21e7cbd938c7adfef3f7c63ff533f0045d85caef8f541b",
+            "908038a80eecd2fa755086dfc5f6421aa93beab4f9699352be995626ed02453c",
+            "0036bda2a59c004f0d471f13de6ab7ee77c2773a919fbe8f51c33b23feb91399",
+            "bc96b7923b2088a6",
+        ),
+        (
+            "spec:dress-default",
+            "2728329c7aed0c27b40e9ff1fa0fd907dcde67dfcd041ac899bd3fce2ace7e52",
+            "7692f5e5ca16da8136fb0e3edfaacac520e6c50777a64407a0a50854e7e11564",
+            "2623ed03371402cd22428395ce493cd306db6d35fb3fbc885491795bf821a671",
+            "158787a9788e44a8",
+        ),
+        (
+            "spec:sheath-square-midi",
+            "2c78bd4bee5cce070d262c4ab19a785b123de3a05e66660952f0f995e6eb3001",
+            "7a074c846e35cd4cc3b57d4a64cd3d4383f7cb2a280c0c2aa2ae340eaacb34d7",
+            "aec9dee3696d23a03c42ec12a189c6d6ef04c1f332a4b468ef4e2819ea5ae74e",
+            "d915d185f523d55e",
+        ),
+        (
+            "spec:slip-v-midi",
+            "13e49ce6797a0c3a69f789fb91d7656ab9b0109c766ec1dfb9f8ff4c5256d73e",
+            "cb2db55c1ccd0431ab8be9a70057c88c4dcc3280208713ff8a86406d767b1ccb",
+            "8587ba57f9a55fa908c35f812a8668d43965b750bbb745c8dab850555444fe90",
+            "d69576a58b8c6442",
+        ),
+        (
+            "spec:cowl-slip-knee",
+            "16f0654f5b9a409b6aa78802e8ed2756e856022668c76dc4b381eb92f1720178",
+            "1916c54de0a24b8641b51a6908b3af0678488b2c667545122611ed99300e6b06",
+            "cbfbbd287fe30158a4ddb94feab1b2158bb74a50e7f826a88602ccaf78a1b0cd",
+            "a08b26a4f4bffb00",
+        ),
+        (
+            "spec:strapless-sweetheart-flare",
+            "9605e37fd3966399cbd39154e1a7416db39500d6472d26b58cb8e1b4240e2247",
+            "574ac04cffe4f19e3e9323456e7fad20bba577397851bfd1457d953014b8fe9a",
+            "7daf381e23354cd2528e6428a0d0d35e2b6f881c1cfbfefc089d1bebd1452ec8",
+            "d17bb268d25ff6f7",
+        ),
+        (
+            "spec:halter-v-ankle",
+            "5c3c1d8a1540c2af89a877c29d01f0a1c0089f95dcaebe5a9e7c04da44897c7c",
+            "97ecf0013fe4e333a3db1872270cca81408f933f442a3d1c3d722303ac8921bc",
+            "c0933599af0679cea159371d578f7e4fca7bd179eb15531e35063ffce5dca3f5",
+            "c6c4c961a98bab14",
+        ),
+        (
+            "spec:boat-shift",
+            "14f96d7070e70c4039da825f3b88cd21e2e70ca3a2c907f87da114f424117db6",
+            "6cc18489b5e1170fea37f90abad3440ebd966e4dfdd039d025b55d9eea1b681e",
+            "43f348fe675cc0bddfbe80705b87b7e38bc6c6432d01f6f3a00998343917ab72",
+            "a3f0c21c4fc5b455",
+        ),
+        (
+            "spec:short-sleeve-a-line",
+            "916fdc0fe076f0916bd87380b7814de7c99510d8cdc6df8bfe24b79c74206a53",
+            "361a7637f5e9a2652f506f024bca5fe6e1c7fa10a935050ef22362db35d7b8cc",
+            "96354ede3839ef47a55cdd78fe60506cffb578f0dfb7fa83c951565f72f35b1b",
+            "0464e76fb6fa4190",
+        ),
+        (
+            "spec:long-sleeve-flare-ankle",
+            "2e1310c7c5e7b53a19d1ae2f02d84d0bd626d2ffb55b5b81a64e87fc49c9f297",
+            "950591d2184331f4b787cf8874a9bd6d21f7083d3557b531f41a9535c0760721",
+            "81f507030c833cef09a30688eb6cffb31c7abc7b375bfd6ed7a091ff9d22e387",
+            "1ad1915ad53abae6",
+        ),
+        (
+            "spec:tiered-sundress",
+            "af1e1d51ce2114c01d72c9080f425cda32c5a0428bead1d63cbd7b0412b52013",
+            "c4bc48493feaff22494a7e88c52be530fa3b0044222714a157204121c05a862c",
+            "af9966e1d9a4bd0ee54d4c6f2050bcaac5668978f38a168dc6cc7ea9c6dafb02",
+            "20c43c3496132af1",
+        ),
+        (
+            "spec:ruffle-hem-scoop",
+            "dc5500aeac799e1e13ac5cdc23d1ac1d48a2f0838cea9ebd8fdabc298c922b10",
+            "b12b3384feca183a91e658a00fc5a9d0da32a262a104d4a335204b25bd314ad4",
+            "b30170ca4eb747d8a72613bc7b9f8df5f73d665a2f5f57bc23825ae2e9826cb2",
+            "29d2a26e602300c3",
+        ),
+        (
+            "spec:high-low-v",
+            "4a9312ea2cdd4e3cb0a0ea15f615690f08820e143568aa8168ba86edfee7f44e",
+            "6a9db06d6bdabb63fed68a60095185b820f7d3637d6f363b866b7fdb5ac458bd",
+            "fdb35a92f7dbe90cd1b91447dd72257a4a8eaedeb10dbd1a76763403948fc817",
+            "b8a7e993ac166598",
+        ),
+        (
+            "spec:dirndl-sweetheart",
+            "18bc549c997c862e6e06884087088f41696ad39926ecab0d0c73f74cc4ec6f7f",
+            "f0d096eb1f2348e404224e60577e1b069516630f2b029d9ade3e42d965a83b4e",
+            "28390d655300dd36d83c070de60379271666c3c325a496d93aa4499c1755765b",
+            "fa6848b420f844cb",
+        ),
+        (
+            "spec:wrap-dress",
+            "bdb5a84181c457ce32f2c98f740835b7d41ea912f56a039e0b84c9a73b16642b",
+            "4776f2a1001dd549ef564972f07cc61f322be4f5ad332910e96fb5b878e5b20e",
+            "95d59924e966c4b2fabd46e42724fa76edf804aa6e21f4d6621ad34d2c6deb77",
+            "55a552fbe595e9dc",
+        ),
+        (
+            "spec:side-slit-gown",
+            "92a6c5c1ea33a13824751da313fc2dcdd8820535d83e89f3090d65d045878ffa",
+            "7ef7651097fd1dc3c9f1f17989282bca9ee1ac31b7296aa755c39619ee172d9b",
+            "08cbc12644db5097b4bec1e048bd558860ee73443358ff95fc3d9c2b2d4520f1",
+            "91ad2ceedb4460ed",
+        ),
+        (
+            "spec:red-gown",
+            "2fd61e23eb0707914efb94ccd4192ff275994699ebc3e64271920d29c681f50d",
+            "401582d3bb7d45cb2802e1e7e0ee47c7188ea7f4213319a20ce7a4ed860183ba",
+            "37c0c653df6c3cf528b89c70f788c9f804ab5c2ac4af49f02929adc1b1285375",
+            "7681a387eda1b3bc",
+        ),
+        (
+            "spec:top-cami",
+            "89d4764faf1275d17c8e43e3ccc82a2e30361339fa1c995d5e400a58109d4fc5",
+            "ebd715f897a674d5ff48e46ccd57ec2e4d865aa3633903fa098b81af322c00a9",
+            "7c24883589ce861839e72177734baa470c404d7d194183ece2c6f040783b8449",
+            "0d7faf886c660edc",
+        ),
+        (
+            "spec:top-crop-ruched-bandeau",
+            "1bc01e093c34c4076e5c07bde76a77a8b04a0ae3a8926461e1bd4634cc34d08a",
+            "8b86ee0214e7092ba4ee3b2664281a25f45fff395ec234e98047db7cfa7fb666",
+            "c7accd8e83982f15272d290494cb80d2b46d7863ca90d72136e9a46afa84b7c9",
+            "cc2b5c221a325fdd",
+        ),
+        (
+            "spec:top-tee",
+            "59339cdecbc20f6d2bbc124a2ca196e387f0c7fb781faa0f88a4e6bfcaaf585f",
+            "8dd7f260378c0bfb34bfeab7857de996d09609473b1a22d815e1d016c6492aca",
+            "62448e1c39a8516394e4479c7477f7f53471b557487d4565d988ccc5b9c381d8",
+            "ca3de849e7c10c09",
+        ),
+        (
+            "spec:skirt-pencil-back-slit",
+            "c0a95676e08755d21e32a1839b1f6871dde0150629548ed05b9b228a60a3b8d8",
+            "f68f94cbc16e1436bc3cfedb982c48475f8ebf9156e860afd4392f6617c16a44",
+            "ad08e4d4081c710e033273f2dd64963631af91e189f27703efc0832efb096c60",
+            "fcbfd02cb2097ad2",
+        ),
+        (
+            "spec:skirt-a-line-midi",
+            "9a24852f7673560ea484fcf9e793dcce4e984b55336993a079260ce184bc3bab",
+            "502fc314c5972f5f60b96a6c03bd87ec79521a929d0757fdcf2a789c3e351bb1",
+            "e756488541877fee86e226afe17ec7776fc414e1e808962702fa77b5e649491e",
+            "9765ac74c5f8139b",
+        ),
+        (
+            "spec:skirt-tiered-ankle",
+            "a7740a71fcf6f97477b002c74311d348eda513d06463b8c29913720e6a22b269",
+            "f8122e5cff18d58a2e9089e0b86dd0ec4ab1f781c25756fbdde607b5e3ea2816",
+            "468f909470bd622373134a596045f013b7fb9985ff8bcf21403fb6f277a41a19",
+            "67a43e1fdc2ad995",
+        ),
+        (
+            "spec:skirt-gathered-mini",
+            "fa3774b4883089afc70be59659bfa02eb332abe7164b5b93577c85963dbe172f",
+            "a99678f099eb2ea6947e389daa610119ab4bf608bd5cf665594617de4bb14e23",
+            "102ab52933f34880e7ea494f10e905c77e96ae02b113a087772d794f88b34c33",
+            "b2cdd9050cdf3ebe",
+        ),
+        (
+            "spec:bomber-cropped-leather",
+            "569b002a2f93f9f9ffa120cceba4ed21cd0c74d153274209684c213298c2e74a",
+            "c8ef432b24ec61b2fe79a823ecb09c27259ab49714da8c484edfd1532d403e04",
+            "aa5262809798c313d7a75ac596b3852dfd5b7318cea97642ec1a6df55147a280",
+            "651dafb9ac5180d5",
+        ),
+        (
+            "spec:hoodie-raglan",
+            "dc8d0ab7dd4c21acf47eae97149e48b34456a2ddbb6e4eb3d249c70aad09882c",
+            "f5528f86efdef1b39ee3ff2055a78f4142604429179059a2b49e04e582398d35",
+            "f2ba3123b2faf59d371f6e39dbcaa573426f6d02fc2a73efdb373312da6e1f42",
+            "61be3d8460c9d243",
+        ),
+        (
+            "spec:trousers-cargo",
+            "0f547097bc5c6030c5015aeab5b447a8c0e80841cfc7cd3a9cc8089080314598",
+            "1f3081d7b08e1e16cc112f30c299f3474866d2bf1a33a1724911dcff61dc60a2",
+            "29c51058c706abe5dbab7573aa0d5ef9e92d33f43ae6aae8d0e58d7e21013b9e",
+            "9afa9c86201ab8bb",
+        ),
+        (
+            "spec:jumpsuit-zip",
+            "0e540640fc6ba8c86d2aa26262a88c7bd3b9995bb55ab4489741d1ebd26d152d",
+            "79e1b70fb4e0eab6224fb930259bc4c4443ce0aa527c7947896eaeebbd2c2ce0",
+            "352872ecf89b3d5489996d8fe07c618a9ea2331db80fd12511dd82eabe56586e",
+            "3d6cb4e5756a63b4",
+        ),
+        (
+            "spec:cape-stand",
+            "7d86dcae0478c24e1cbf974e53d77f540505b755609a481d4fc3bcd3e5073665",
+            "9050ec41c5d18047d389f5cfaaeb2e49504fb3a6c9e01342c2ff4e091796c252",
+            "ea64e25bf425ad0ee166bccb82d6176eabf8d565a66ccbe6eaa0a957b41f8b61",
+            "425e7677b1d036eb",
+        ),
+        (
+            "spec:leotard-colorblock",
+            "ecfddca755793d62310632f1d0d3199a76f66b94861f50529704db4b841bd420",
+            "a477a4dbaf3bd7884687a262c390f94cd08efc31384138764067b156f1366f0a",
+            "665bb21b74913debc7b8cfcdc89eb9244e2fb847fc06d186765f4bf933f05b9c",
+            "2a69746ad7735e4d",
+        ),
+        (
+            "spec:boxer-briefs-pouch",
+            "520a4704eae73123900025b8b394a99ebcdd0b9b9f9c12ba1e8fa983ba82cae7",
+            "c6d22a47d2b4635ccfe59e89db6b24877d33928f4a7218974602e310e8449a73",
+            "5cd60c15ec9f94f7f04a9c0794fdc3d0ab13a8ca36c2bb2edf5c95fe28aa632d",
+            "1567a49b845f12a0",
+        ),
+        (
+            "spec:bikini-set",
+            "f95dac1148c86aba69f70afbaf3645b5918ae0a7414cdb3de7dbd782f5aaaeab",
+            "173d54b50517a5bd9257adf2e1acbae90700f06e6086a4d0691166ad7249beec",
+            "40fcd4ee380bc603b24a2d6d6aabb7c7e20263b79f87bfbba5fcd974212ff340",
+            "4ba0315dca40237a",
+        ),
+        (
+            "spec:polo-default",
+            "d5edb355a88e6de08782ddef879a49c0f7260ef320fcce352b1b5eaba3edee19",
+            "716ab5e0353b89fea67fe054e2bed24ee50a9d5cf16d10d370302966167c8976",
+            "56e766ff75f8126aa14da96c621ae7481a4c0201aef21cff81645c91cc61964b",
+            "088968733ad090ba",
+        ),
+        (
+            "spec:trench-default",
+            "e1718d2485924198c59adea08606a8dbb80e1bacca626c3cccfba72f2f2fc8f3",
+            "b7c2d7cc4731ea25f51e57b8fc6f108b1def517ebea0991259aadb9541703c5e",
+            "7d8913aaf26f18414c7b65ce4daa9bca20337888c971ecc9c63664b9abc2d8b8",
+            "9f693572c3968c35",
+        ),
+        (
+            "spec:blazer-default",
+            "7d4eea5653dbc82afe0c301d9eddc52075115b7ca2c5325fd5fc50a86060a8d3",
+            "ec18d4c76bc06c6cb9b11d1d6d36907b45744a64214024f7b7b7a2d88fc2426d",
+            "aeec3f78a177cbc39421207edd44d13fe647ae0655d2ae9dc9b79fc778abf6bc",
+            "f3bb6c2a528f4db2",
+        ),
+    ];
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut actual: Vec<(String, String, String, String, String)> = Vec::new();
+
+    for path in sorted_json_files(&root.join("examples/templates")) {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let template: GarmentTemplate = serde_json::from_str(&text).unwrap();
+        let compiled = template.compile().unwrap();
+        let (uv, tri, bnd, sig) = fixture_hashes(&template, &compiled);
+        actual.push((format!("example:{name}"), uv, tri, bnd, sig));
+    }
+
+    for path in sorted_json_files(&root.join("tests/fixtures/rewrite")) {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name == "manifest.json" || name.starts_with("invalid-") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let template: GarmentTemplate = serde_json::from_str(&text).unwrap();
+        let compiled = template.compile().unwrap();
+        let (uv, tri, bnd, sig) = fixture_hashes(&template, &compiled);
+        actual.push((format!("rewrite:{name}"), uv, tri, bnd, sig));
+    }
+
+    for (label, template) in [
+        (
+            "preset:basic-tshirt-1",
+            presets::basic(GarmentKind::Tshirt, 1),
+        ),
+        (
+            "preset:basic-dress-1",
+            presets::basic(GarmentKind::Dress, 1),
+        ),
+    ] {
+        let compiled = template.compile().unwrap();
+        let (uv, tri, bnd, sig) = fixture_hashes(&template, &compiled);
+        actual.push((label.to_string(), uv, tri, bnd, sig));
+    }
+
+    let body = Body::of_avatar(&root.join("assets/makehuman/mannequin.obj")).unwrap();
+    let bench_text = std::fs::read_to_string(root.join("evals/garment-specs/bench.json")).unwrap();
+    let bench_val: serde_json::Value = serde_json::from_str(&bench_text).unwrap();
+    let mut specs: Vec<(String, GarmentSpec)> = bench_val["specs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap().to_owned(),
+                serde_json::from_value(c["spec"].clone()).unwrap(),
+            )
+        })
+        .collect();
+    specs.push((
+        "polo-default".to_string(),
+        serde_json::from_value(serde_json::json!({"kind": "polo"})).unwrap(),
+    ));
+    specs.push((
+        "trench-default".to_string(),
+        serde_json::from_value(serde_json::json!({"kind": "trench"})).unwrap(),
+    ));
+    specs.push((
+        "blazer-default".to_string(),
+        serde_json::from_value(serde_json::json!({"kind": "blazer"})).unwrap(),
+    ));
+
+    for (id, spec) in specs {
+        let built = garment_spec::compile(&spec, &body, None).unwrap();
+        let compiled = built.template.compile().unwrap();
+        let (uv, tri, bnd, sig) = fixture_hashes(&built.template, &compiled);
+        actual.push((format!("spec:{id}"), uv, tri, bnd, sig));
+    }
+
+    assert_eq!(
+        actual.len(),
+        EXPECTED.len(),
+        "fixture count mismatch against base 71da698"
+    );
+    for ((name, uv, tri, bnd, sig), &(e_name, e_uv, e_tri, e_bnd, e_sig)) in
+        actual.iter().zip(EXPECTED.iter())
+    {
+        assert_eq!(name, e_name, "fixture order mismatch");
+        assert_eq!(uv, e_uv, "{name}: mesh.uv bits drifted from base 71da698");
+        assert_eq!(
+            tri, e_tri,
+            "{name}: mesh.triangles drifted from base 71da698"
+        );
+        assert_eq!(
+            bnd, e_bnd,
+            "{name}: panel boundaries drifted from base 71da698"
+        );
+        assert_eq!(
+            sig, e_sig,
+            "{name}: mesh_signature drifted from base 71da698"
+        );
+    }
+}
+
+#[test]
+fn crossing_lines_produce_valid_manifold_mesh_with_exact_intersections() {
+    let mat = Material::default();
+    let settings = MeshingSettings {
+        target_edge_m: 0.05,
+        ..Default::default()
+    };
+
+    // Panel with curved top edge, a clockwise hole, X-crossing, triple crossing,
+    // straight & curved outline T-junctions, hole-rim touch, 10 µm snap-bend near a 3rd
+    // segment 6 µm away, 3-line acute 5° wedge, and two curved lines crossing at 15°.
+    let mut poly = rect_poly(1.0, 0.8, settings.clone());
+    poly.curves.insert(
+        "top".into(),
+        [DVec2::new(0.70, 0.88), DVec2::new(0.30, 0.88)],
+    );
+    poly.holes.push(cw_hole("h", 0.72, 0.12, 0.88, 0.28));
+
+    // X-crossing at (0.20, 0.20) + straight outline T-junctions on bottom/left.
+    poly.lines
+        .push(line("x_h", &[(0.0, 0.20), (0.35, 0.20)], false));
+    poly.lines
+        .push(line("x_v", &[(0.20, 0.0), (0.20, 0.35)], false));
+
+    // Triple crossing at (0.50, 0.30) + hole-rim touch at (0.72, 0.20).
+    poly.lines
+        .push(line("tri_a", &[(0.40, 0.30), (0.60, 0.30)], false));
+    poly.lines
+        .push(line("tri_b", &[(0.50, 0.20), (0.50, 0.40)], false));
+    poly.lines
+        .push(line("tri_c", &[(0.42, 0.22), (0.58, 0.38)], false));
+    poly.lines
+        .push(line("hole_touch", &[(0.62, 0.20), (0.72, 0.20)], false));
+
+    // Curved top-edge T-junction at top curve midpoint t = 0.5.
+    let top_mid = curves::cubic(
+        [
+            DVec2::new(1.0, 0.8),
+            DVec2::new(0.70, 0.88),
+            DVec2::new(0.30, 0.88),
+            DVec2::new(0.0, 0.8),
+        ],
+        0.5,
+    );
+    poly.lines.push(line(
+        "curved_t",
+        &[(top_mid.x, 0.55), (top_mid.x, top_mid.y)],
+        false,
+    ));
+
+    // 10 µm-cluster snap-bend with a third segment 6 µm away from the bent segment.
+    poly.lines
+        .push(line("snap_target", &[(0.05, 0.50), (0.25, 0.50)], false));
+    poly.lines.push(line(
+        "snap_arm",
+        &[(0.15, 0.50 + 8e-6), (0.15, 0.65)],
+        false,
+    ));
+    poly.lines.push(line(
+        "near_third",
+        &[(0.15 + 6e-6, 0.58), (0.28, 0.58)],
+        false,
+    ));
+
+    // 3-line acute 5° crossing wedge (no collapse).
+    let apex = DVec2::new(0.65, 0.55);
+    let ang5 = 5.0_f64.to_radians();
+    poly.lines.push(line(
+        "wedge_1",
+        &[(apex.x - 0.05, apex.y), (apex.x + 0.15, apex.y)],
+        false,
+    ));
+    poly.lines.push(line(
+        "wedge_2",
+        &[
+            (apex.x, apex.y),
+            (apex.x + 0.15 * ang5.cos(), apex.y + 0.15 * ang5.sin()),
+        ],
+        false,
+    ));
+    poly.lines.push(line(
+        "wedge_3",
+        &[
+            (apex.x + 0.04, apex.y - 0.04),
+            (apex.x - 0.04, apex.y + 0.04),
+        ],
+        false,
+    ));
+
+    // Two curved lines crossing at ~15° (no curve zipping).
+    let ang15 = 15.0_f64.to_radians();
+    let c0 = DVec2::new(0.35, 0.65);
+    let c_len = 0.08;
+    poly.lines.push(InternalLine {
+        id: "curve_x1".into(),
+        points: vec![c0 - DVec2::new(c_len, 0.0), c0 + DVec2::new(c_len, 0.0)],
+        tangents: vec![DVec2::new(0.025, 0.004), DVec2::new(0.025, -0.004)],
+        closed: false,
+        group: None,
+    });
+    let dir15 = DVec2::new(ang15.cos(), ang15.sin());
+    let perp15 = DVec2::new(-dir15.y, dir15.x);
+    poly.lines.push(InternalLine {
+        id: "curve_x2".into(),
+        points: vec![c0 - dir15 * c_len, c0 + dir15 * c_len],
+        tangents: vec![
+            dir15 * 0.025 + perp15 * 0.004,
+            dir15 * 0.025 - perp15 * 0.004,
+        ],
+        closed: false,
+        group: None,
+    });
+
+    let expected_outer = poly.outer_points().unwrap();
+    let expected_hole = poly.holes[0].points.clone();
+
+    let built1 = poly
+        .build(&mat)
+        .expect("arrangement build 1 should succeed");
+    let built2 = poly
+        .build(&mat)
+        .expect("arrangement build 2 should succeed");
+
+    // Determinism: bit-identical UVs, triangles, boundaries, junction_vertices across runs.
+    assert_eq!(built1.mesh.uv.len(), built2.mesh.uv.len());
+    for (a, b) in built1.mesh.uv.iter().zip(&built2.mesh.uv) {
+        assert_eq!(a.x.to_bits(), b.x.to_bits());
+        assert_eq!(a.y.to_bits(), b.y.to_bits());
+    }
+    assert_eq!(
+        built1
+            .mesh
+            .triangles
+            .iter()
+            .map(|t| t.vertices)
+            .collect::<Vec<_>>(),
+        built2
+            .mesh
+            .triangles
+            .iter()
+            .map(|t| t.vertices)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(built1.boundaries, built2.boundaries);
+    assert_eq!(built1.junction_vertices, built2.junction_vertices);
+
+    assert_manifold_and_ccw(&built1.mesh);
+
+    // Outer and hole vertices must be bit-identical to input.
+    for &p in &expected_outer {
+        assert!(
+            built1
+                .mesh
+                .uv
+                .iter()
+                .any(|u| u.x.to_bits() == p.x.to_bits() && u.y.to_bits() == p.y.to_bits()),
+            "outer vertex {p:?} not bit-identical in mesh.uv"
+        );
+    }
+    for &p in &expected_hole {
+        assert!(
+            built1
+                .mesh
+                .uv
+                .iter()
+                .any(|u| u.x.to_bits() == p.x.to_bits() && u.y.to_bits() == p.y.to_bits()),
+            "hole vertex {p:?} not bit-identical in mesh.uv"
+        );
+    }
+
+    // Analytical intersections appear in mesh.uv within 1e-12 m and in junction_vertices.
+    for (label, pt) in [
+        ("X-crossing", DVec2::new(0.20, 0.20)),
+        ("T-bottom", DVec2::new(0.20, 0.0)),
+        ("T-left", DVec2::new(0.0, 0.20)),
+        ("triple", DVec2::new(0.50, 0.30)),
+        ("hole-touch", DVec2::new(0.72, 0.20)),
+        ("curved-T", top_mid),
+        ("wedge-apex", apex),
+    ] {
+        let idx = built1
+            .mesh
+            .uv
+            .iter()
+            .position(|u| u.distance(pt) < 1e-12)
+            .unwrap_or_else(|| panic!("missing exact intersection/T-junction {label} at {pt:?}"));
+        assert!(
+            built1.junction_vertices.contains(&idx),
+            "{label} vertex {idx} must be in junction_vertices"
+        );
+    }
+
+    // Ordinary outer corners (no internal line touches them) must NOT be in junction_vertices.
+    for corner in [
+        DVec2::new(0.0, 0.0),
+        DVec2::new(1.0, 0.0),
+        DVec2::new(1.0, 0.8),
+        DVec2::new(0.0, 0.8),
+    ] {
+        let idx = built1
+            .mesh
+            .uv
+            .iter()
+            .position(|u| u.distance(corner) < 1e-12)
+            .unwrap();
+        assert!(
+            !built1.junction_vertices.contains(&idx),
+            "ordinary outer corner {corner:?} must NOT be in junction_vertices"
+        );
+    }
+
+    // Every boundary and internal line chain must be connected and composed of actual mesh edges.
+    let edges = mesh_edge_set(&built1.mesh);
+    for (name, chain) in &built1.boundaries {
+        assert_chain_connected_and_on_edges(chain, &edges, name);
+    }
+}
+
+#[test]
+fn crossing_mesh_preserves_angle_and_area_bounds_away_from_acute_junctions() {
+    let mat = Material::default();
+    let max_metric_area = 3.0_f64.sqrt() / 4.0;
+
+    for settings in [
+        MeshingSettings {
+            target_edge_m: 0.04,
+            anisotropy: 1.0,
+            axis_degrees: 0.0,
+            min_angle_degrees: 25.0,
+            ..Default::default()
+        },
+        MeshingSettings {
+            target_edge_m: 0.04,
+            anisotropy: 2.0,
+            axis_degrees: 37.0,
+            min_angle_degrees: 25.0,
+            ..Default::default()
+        },
+    ] {
+        for angle_deg in [90.0_f64, 45.0, 15.0, 5.0] {
+            let mut poly = rect_poly(0.6, 0.6, settings.clone());
+            let c = DVec2::new(0.3, 0.3);
+            let r = 0.2;
+            let rad = angle_deg.to_radians();
+            poly.lines
+                .push(line("l1", &[(c.x - r, c.y), (c.x + r, c.y)], false));
+            poly.lines.push(line(
+                "l2",
+                &[
+                    (c.x - r * rad.cos(), c.y - r * rad.sin()),
+                    (c.x + r * rad.cos(), c.y + r * rad.sin()),
+                ],
+                false,
+            ));
+
+            let built = poly.build(&mat).unwrap_or_else(|e| {
+                panic!(
+                    "angle {angle_deg}° aniso={} failed: {e}",
+                    settings.anisotropy
+                )
+            });
+            assert_manifold_and_ccw(&built.mesh);
+            let q = meshing::quality(&built.mesh.triangles, &settings);
+            assert!(
+                q.max_metric_triangle_area <= max_metric_area * (1.0 + 1e-9),
+                "area bound violated at {angle_deg}°: {}",
+                q.max_metric_triangle_area
+            );
+
+            // Check Spade's angle contract: every triangle outside an acute junction's
+            // concentric-shell protection zone (vertices not at the junction and shortest
+            // metric edge not bridging the two acute legs l1/l2) satisfies min_angle_degrees.
+            // When the metric crossing angle >= min_angle_degrees, EVERY triangle must pass.
+            let dir1 = settings.to_metric(DVec2::new(1.0, 0.0)) - settings.to_metric(DVec2::ZERO);
+            let dir2 = settings.to_metric(DVec2::new(rad.cos(), rad.sin()))
+                - settings.to_metric(DVec2::ZERO);
+            let metric_cross = dir1.angle_to(dir2).abs().to_degrees();
+            let metric_acute = metric_cross.min(180.0 - metric_cross) < settings.min_angle_degrees;
+            let l1_verts: BTreeSet<usize> = built.boundaries["l1"].iter().copied().collect();
+            let l2_verts: BTreeSet<usize> = built.boundaries["l2"].iter().copied().collect();
+            let mut checked_non_shell = 0usize;
+            for t in &built.mesh.triangles {
+                let metric = t.rest.map(|p| settings.to_metric(p));
+                if metric_acute {
+                    if t.vertices
+                        .iter()
+                        .any(|v| built.junction_vertices.contains(v))
+                    {
+                        continue;
+                    }
+                    let shortest_pair = (0..3)
+                        .map(|k| {
+                            (
+                                t.vertices[k],
+                                t.vertices[(k + 1) % 3],
+                                metric[k].distance(metric[(k + 1) % 3]),
+                            )
+                        })
+                        .min_by(|a, b| a.2.total_cmp(&b.2))
+                        .unwrap();
+                    let bridges_acute_legs = (l1_verts.contains(&shortest_pair.0)
+                        && l2_verts.contains(&shortest_pair.1))
+                        || (l2_verts.contains(&shortest_pair.0)
+                            && l1_verts.contains(&shortest_pair.1));
+                    if bridges_acute_legs {
+                        continue;
+                    }
+                }
+                checked_non_shell += 1;
+                for k in 0..3 {
+                    let a = metric[(k + 1) % 3] - metric[k];
+                    let b = metric[(k + 2) % 3] - metric[k];
+                    let deg = a.angle_to(b).abs().to_degrees();
+                    assert!(
+                        deg + 1e-6 >= settings.min_angle_degrees,
+                        "non-junction triangle violated min_angle_degrees ({deg:.3}° < {}°) at {angle_deg}° aniso={}",
+                        settings.min_angle_degrees,
+                        settings.anisotropy
+                    );
+                }
+            }
+            assert!(
+                checked_non_shell > 0,
+                "must check triangles away from junction"
+            );
+        }
+    }
+
+    // 0.5° crossing against a curved outer edge named "armhole": validate_geometry,
+    // grading::apply::check, and build must all reject identically naming "armhole" and "seam_guide",
+    // NEVER leaking "@part_...".
+    let mut acute_curved = rect_poly(
+        0.5,
+        0.5,
+        MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        },
+    );
+    acute_curved.edges[1] = "armhole".into();
+    acute_curved.curves.insert(
+        "armhole".into(),
+        [DVec2::new(0.55, 0.16), DVec2::new(0.55, 0.34)],
+    );
+    let arm_pts = acute_curved.edge_points(1).unwrap();
+    let mid_i = arm_pts.len() / 2;
+    let p_on = arm_pts[mid_i].lerp(arm_pts[mid_i + 1], 0.5);
+    let chord = (arm_pts[mid_i + 1] - arm_pts[mid_i]).normalize();
+    let inward = DVec2::new(-chord.y, chord.x);
+    let rad05 = 0.5_f64.to_radians();
+    let dir05 = (-chord * rad05.cos() + inward * rad05.sin()).normalize();
+    acute_curved.lines.push(line(
+        "seam_guide",
+        &[
+            (p_on.x, p_on.y),
+            (p_on.x + dir05.x * 0.08, p_on.y + dir05.y * 0.08),
+        ],
+        false,
+    ));
+
+    let e_val = acute_curved
+        .validate_geometry()
+        .expect_err("0.5° against curved armhole must fail validate_geometry");
+    let e_chk = apply::check(&acute_curved)
+        .expect_err("0.5° against curved armhole must fail grading::apply::check");
+    let e_bld = acute_curved
+        .build(&mat)
+        .err()
+        .expect("0.5° against curved armhole must fail build");
+    assert_eq!(e_val, e_chk);
+    assert_eq!(e_val, e_bld);
+    assert!(
+        e_val.contains("armhole"),
+        "error should name 'armhole': {e_val}"
+    );
+    assert!(
+        e_val.contains("seam_guide"),
+        "error should name 'seam_guide': {e_val}"
+    );
+    assert!(
+        !e_val.contains("@part_"),
+        "error must never leak synthetic @part_ label: {e_val}"
+    );
+
+    // 0.4 µm near-miss combined with a 0.5° approach (LegacyDisjointWithFallback parity):
+    // validate_geometry, grading::apply::check, and build must all reject identically.
+    let mut near_acute = rect_poly(
+        0.5,
+        0.5,
+        MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        },
+    );
+    near_acute
+        .lines
+        .push(line("base_line", &[(0.10, 0.25), (0.40, 0.25)], false));
+    let start = DVec2::new(0.20, 0.25 + 4e-7);
+    let end = start + DVec2::new(rad05.cos(), rad05.sin()) * 0.15;
+    near_acute.lines.push(line(
+        "near_acute",
+        &[(start.x, start.y), (end.x, end.y)],
+        false,
+    ));
+    let n_val = near_acute
+        .validate_geometry()
+        .expect_err("0.4 µm + 0.5° must fail validate_geometry");
+    let n_chk =
+        apply::check(&near_acute).expect_err("0.4 µm + 0.5° must fail grading::apply::check");
+    let n_bld = near_acute
+        .build(&mat)
+        .err()
+        .expect("0.4 µm + 0.5° must fail build");
+    assert_eq!(n_val, n_chk);
+    assert_eq!(n_val, n_bld);
+    assert!(
+        n_val.contains("base_line") && n_val.contains("near_acute"),
+        "{n_val}"
+    );
+
+    // Duplicate poly.edges name in hole.edges or InternalLine.id must be rejected by both
+    // validate_geometry and build.
+    let mut dup_line = rect_poly(0.5, 0.5, MeshingSettings::default());
+    dup_line
+        .lines
+        .push(line("bottom", &[(0.1, 0.2), (0.4, 0.2)], false));
+    assert!(dup_line.validate_geometry().is_err());
+    assert!(dup_line.build(&mat).is_err());
+
+    let mut dup_hole = rect_poly(0.5, 0.5, MeshingSettings::default());
+    let mut h = cw_hole("h", 0.15, 0.15, 0.35, 0.35);
+    h.edges[0] = "top".into();
+    dup_hole.holes.push(h);
+    assert!(dup_hole.validate_geometry().is_err());
+    assert!(dup_hole.build(&mat).is_err());
+}
+
+#[test]
+fn crossing_lines_and_closed_shapes_preserve_total_area_and_mass() {
+    let mat = Material {
+        density: 0.25,
+        ..Default::default()
+    };
+
+    let base_settings = MeshingSettings {
+        target_edge_m: 0.04,
+        ..Default::default()
+    };
+    let make_poly = |settings: MeshingSettings| {
+        let mut poly = rect_poly(0.8, 0.6, settings);
+        poly.holes.push(cw_hole("cutout", 0.55, 0.35, 0.70, 0.50));
+        // Two crossing open lines.
+        poly.lines
+            .push(line("cross_h", &[(0.0, 0.25), (0.50, 0.25)], false));
+        poly.lines
+            .push(line("cross_v", &[(0.25, 0.0), (0.25, 0.50)], false));
+        // Two edge-sharing closed internal rectangles (sharing x = 0.25, y in [0.05, 0.20]).
+        poly.lines.push(line(
+            "tile_l",
+            &[(0.10, 0.05), (0.25, 0.05), (0.25, 0.20), (0.10, 0.20)],
+            true,
+        ));
+        poly.lines.push(line(
+            "tile_r",
+            &[(0.25, 0.05), (0.40, 0.05), (0.40, 0.20), (0.25, 0.20)],
+            true,
+        ));
+        poly
+    };
+
+    let expected_net_area = 0.8 * 0.6 - 0.15 * 0.15;
+    let expected_mass = expected_net_area * 0.25;
+
+    // Test triangles, quads, and Rivara RefineZone on the arrangement path.
+    let refine_settings = MeshingSettings {
+        target_edge_m: 0.05,
+        refine: vec![RefineZone {
+            triangles: vec![
+                [
+                    DVec2::new(0.15, 0.15),
+                    DVec2::new(0.35, 0.15),
+                    DVec2::new(0.35, 0.35),
+                ],
+                [
+                    DVec2::new(0.15, 0.15),
+                    DVec2::new(0.35, 0.35),
+                    DVec2::new(0.15, 0.35),
+                ],
+            ],
+            edge_m: 0.015,
+        }],
+        ..Default::default()
+    };
+    let quad_settings = MeshingSettings {
+        target_edge_m: 0.05,
+        quads: true,
+        ..Default::default()
+    };
+
+    for (label, settings) in [
+        ("tri", base_settings),
+        ("quad", quad_settings),
+        ("rivara", refine_settings),
+    ] {
+        let poly = make_poly(settings);
+        let built = poly
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("{label} build failed: {e}"));
+        assert_manifold_and_ccw(&built.mesh);
+        let total_area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+        let total_mass: f64 = built.mesh.masses.iter().sum();
+        assert!(
+            (total_area - expected_net_area).abs() < 1e-10,
+            "{label}: area {total_area} != {expected_net_area}"
+        );
+        assert!(
+            (total_mass - expected_mass).abs() < 1e-10,
+            "{label}: mass {total_mass} != {expected_mass}"
+        );
+        let edges = mesh_edge_set(&built.mesh);
+        for name in ["tile_l", "tile_r"] {
+            let chain = &built.boundaries[name];
+            assert_chain_connected_and_on_edges(chain, &edges, name);
+            assert_eq!(
+                chain.first(),
+                chain.last(),
+                "{label}: {name} must be closed"
+            );
+            let perim = chain_length(&built.mesh.uv, chain);
+            assert!(
+                (perim - 0.60).abs() < 1e-10,
+                "{label}: {name} perimeter {perim} != 0.60"
+            );
+        }
+    }
+}
+
+#[test]
+fn quilting_lattice_n_by_m_crossings_meshes_and_preserves_every_chain() {
+    let mat = Material::default();
+
+    // (a) 10 x 10 orthogonal lattice reaching exact outline.
+    {
+        let n = 10usize;
+        let w = 0.55;
+        let h = 0.55;
+        let mut poly = rect_poly(
+            w,
+            h,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        for i in 1..=n {
+            let x = w * (i as f64) / ((n + 1) as f64);
+            poly.lines
+                .push(line(&format!("v_{i}"), &[(x, 0.0), (x, h)], false));
+            let y = h * (i as f64) / ((n + 1) as f64);
+            poly.lines
+                .push(line(&format!("h_{i}"), &[(0.0, y), (w, y)], false));
+        }
+        let built = poly.build(&mat).expect("10x10 orthogonal lattice builds");
+        assert_manifold_and_ccw(&built.mesh);
+        let edges = mesh_edge_set(&built.mesh);
+
+        // Every N*M crossing exists in mesh.uv and junction_vertices.
+        for i in 1..=n {
+            let x = w * (i as f64) / ((n + 1) as f64);
+            for j in 1..=n {
+                let y = h * (j as f64) / ((n + 1) as f64);
+                let idx = built
+                    .mesh
+                    .uv
+                    .iter()
+                    .position(|u| u.distance(DVec2::new(x, y)) < 1e-12)
+                    .expect("missing orthogonal crossing vertex");
+                assert!(built.junction_vertices.contains(&idx));
+            }
+        }
+        for i in 1..=n {
+            let vc = &built.boundaries[&format!("v_{i}")];
+            assert_chain_connected_and_on_edges(vc, &edges, &format!("v_{i}"));
+            assert!((chain_length(&built.mesh.uv, vc) - h).abs() < 1e-12);
+            for pair in vc.windows(2) {
+                assert!(built.mesh.uv[pair[1]].y > built.mesh.uv[pair[0]].y);
+            }
+
+            let hc = &built.boundaries[&format!("h_{i}")];
+            assert_chain_connected_and_on_edges(hc, &edges, &format!("h_{i}"));
+            assert!((chain_length(&built.mesh.uv, hc) - w).abs() < 1e-12);
+            for pair in hc.windows(2) {
+                assert!(built.mesh.uv[pair[1]].x > built.mesh.uv[pair[0]].x);
+            }
+        }
+        let total_area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+        assert!((total_area - w * h).abs() < 1e-10);
+    }
+
+    // (b) 12 x 12 diagonal (45°) lattice reaching exact outline.
+    {
+        let n = 12usize;
+        let side = 0.65;
+        let mut poly = rect_poly(
+            side,
+            side,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        let mut expected_lengths: Vec<(String, f64)> = Vec::new();
+        // Diagonal family +45°: y - x = c, clipped to [0, side]^2.
+        for k in 0..n {
+            let c = -0.44 + (k as f64) * (0.88 / (n - 1) as f64);
+            let p0 = if c >= 0.0 {
+                DVec2::new(0.0, c)
+            } else {
+                DVec2::new(-c, 0.0)
+            };
+            let p1 = if side + c <= side {
+                DVec2::new(side, side + c)
+            } else {
+                DVec2::new(side - c, side)
+            };
+            let id = format!("dp_{k}");
+            expected_lengths.push((id.clone(), p0.distance(p1)));
+            poly.lines
+                .push(line(&id, &[(p0.x, p0.y), (p1.x, p1.y)], false));
+        }
+        // Diagonal family -45°: x + y = s, clipped to [0, side]^2.
+        for k in 0..n {
+            let s = 0.21 + (k as f64) * (0.88 / (n - 1) as f64);
+            let p0 = if s <= side {
+                DVec2::new(0.0, s)
+            } else {
+                DVec2::new(s - side, side)
+            };
+            let p1 = if s <= side {
+                DVec2::new(s, 0.0)
+            } else {
+                DVec2::new(side, s - side)
+            };
+            let id = format!("dm_{k}");
+            expected_lengths.push((id.clone(), p0.distance(p1)));
+            poly.lines
+                .push(line(&id, &[(p0.x, p0.y), (p1.x, p1.y)], false));
+        }
+        let built = poly.build(&mat).expect("12x12 diagonal lattice builds");
+        assert_manifold_and_ccw(&built.mesh);
+        let edges = mesh_edge_set(&built.mesh);
+        for (id, len) in &expected_lengths {
+            let chain = &built.boundaries[id];
+            assert_chain_connected_and_on_edges(chain, &edges, id);
+            assert!(
+                (chain_length(&built.mesh.uv, chain) - len).abs() < 1e-12,
+                "{id}: length mismatch"
+            );
+        }
+        let total_area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+        assert!((total_area - side * side).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn collinear_overlapping_lines_and_sub_tolerance_near_misses_mesh_cleanly() {
+    let mat = Material::default();
+    let settings = MeshingSettings::default();
+
+    // (a) Two closed squares sharing an edge.
+    {
+        let mut poly = rect_poly(0.6, 0.5, settings.clone());
+        poly.lines.push(line(
+            "sq_a",
+            &[(0.1, 0.1), (0.3, 0.1), (0.3, 0.3), (0.1, 0.3)],
+            true,
+        ));
+        poly.lines.push(line(
+            "sq_b",
+            &[(0.3, 0.1), (0.5, 0.1), (0.5, 0.3), (0.3, 0.3)],
+            true,
+        ));
+        let built = poly.build(&mat).expect("edge-sharing squares build");
+        assert_manifold_and_ccw(&built.mesh);
+        assert!(built.mesh.uv.len() <= settings.max_vertices);
+        let shared_a: BTreeSet<usize> = built.boundaries["sq_a"].iter().copied().collect();
+        let shared_b: BTreeSet<usize> = built.boundaries["sq_b"].iter().copied().collect();
+        assert!(shared_a.intersection(&shared_b).count() >= 2);
+    }
+
+    // (b) Internal line overlapping part of the outer contour.
+    {
+        let mut poly = rect_poly(0.6, 0.5, settings.clone());
+        poly.lines.push(line(
+            "along_bottom",
+            &[(0.1, 0.0), (0.4, 0.0), (0.4, 0.2)],
+            false,
+        ));
+        let built = poly
+            .build(&mat)
+            .expect("line overlapping outer contour builds");
+        assert_manifold_and_ccw(&built.mesh);
+        let edges = mesh_edge_set(&built.mesh);
+        assert_chain_connected_and_on_edges(
+            &built.boundaries["along_bottom"],
+            &edges,
+            "along_bottom",
+        );
+    }
+
+    // (c) 0.4 µm equal-priority line-to-line near-miss at 12° and 50 nm T-approach.
+    {
+        let mut poly = rect_poly(0.6, 0.5, settings.clone());
+        poly.lines
+            .push(line("main_l", &[(0.10, 0.25), (0.50, 0.25)], false));
+        let a12 = 12.0_f64.to_radians();
+        poly.lines.push(line(
+            "nm_12deg",
+            &[
+                (0.20, 0.25 + 4e-7),
+                (0.20 + 0.15 * a12.cos(), 0.25 + 4e-7 + 0.15 * a12.sin()),
+            ],
+            false,
+        ));
+        poly.lines
+            .push(line("nm_50nm", &[(0.35, 0.25 - 5e-8), (0.35, 0.10)], false));
+        let built = poly
+            .build(&mat)
+            .expect("0.4 µm and 50 nm near-misses build within default budget");
+        assert_manifold_and_ccw(&built.mesh);
+        assert!(built.mesh.uv.len() <= settings.max_vertices);
+    }
+
+    // (d) Valid v0.2.8 pattern with 5 µm disjoint gap, 5 µm short outer edge, and two holes
+    // 5 µm apart: takes legacy Fast Path B with zero snapping, empty junction_vertices,
+    // non-pinching holes, and bit-identical outer vertices.
+    {
+        let mut poly = PolygonPattern {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.5, 0.0),
+                DVec2::new(0.5, 0.5),
+                DVec2::new(5e-6, 0.5), // 5 µm short outer edge to (0.0, 0.5)
+                DVec2::new(0.0, 0.5),
+            ],
+            edges: vec![
+                "bottom".into(),
+                "right".into(),
+                "top".into(),
+                "tiny_top".into(),
+                "left".into(),
+            ],
+            subdivisions: 0,
+            meshing: Some(MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            }),
+            curves: BTreeMap::new(),
+            holes: vec![
+                cw_hole("ha", 0.08, 0.08, 0.18, 0.18),
+                cw_hole("hb", 0.18 + 5e-6, 0.18, 0.28, 0.28),
+            ],
+            lines: vec![line("gap5um", &[(0.35, 5e-6), (0.35, 0.35)], false)],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+        let expected_outer = poly.points.clone();
+        let built = poly
+            .build(&mat)
+            .expect("valid v0.2.8 5 µm-gap pattern compiles via legacy Fast Path B");
+        assert_manifold_and_ccw(&built.mesh);
+        assert!(
+            built.junction_vertices.is_empty(),
+            "legacy Fast Path B must leave junction_vertices empty"
+        );
+        // Line endpoint was NOT snapped to y = 0.0 (stays at y = 5e-6).
+        let line_chain = &built.boundaries["gap5um"];
+        let y_min = line_chain
+            .iter()
+            .map(|&v| built.mesh.uv[v].y)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (y_min - 5e-6).abs() < 1e-12,
+            "legacy Fast Path B must not snap 5 µm disjoint gap, got y_min={y_min}"
+        );
+        for &p in &expected_outer {
+            assert!(
+                built.mesh.uv.iter().any(|u| u.distance(p) < 1e-12),
+                "outer vertex {p:?} preserved"
+            );
+        }
+        // Two holes 5 µm apart with no lines at all also stay strictly LegacyDisjoint.
+        poly.lines.clear();
+        let holes_only = poly.build(&mat).expect("5 µm holes without lines compile");
+        assert!(holes_only.junction_vertices.is_empty());
+        assert_manifold_and_ccw(&holes_only.mesh);
+    }
+}
+
+#[test]
+fn holes_reject_overlap_shared_edge_and_pinch_while_closed_shapes_share_edges() {
+    let mat = Material::default();
+    let settings = MeshingSettings {
+        target_edge_m: 0.05,
+        ..Default::default()
+    };
+
+    // Disallowed hole matrix: every case must return Err across validate_geometry, check, build.
+    let bad_hole_cases: Vec<(&str, Vec<Hole>)> = vec![
+        (
+            "overlapping holes",
+            vec![
+                cw_hole("h1", 0.10, 0.10, 0.30, 0.30),
+                cw_hole("h2", 0.20, 0.20, 0.40, 0.40),
+            ],
+        ),
+        (
+            "nested holes",
+            vec![
+                cw_hole("h1", 0.10, 0.10, 0.40, 0.40),
+                cw_hole("h2", 0.18, 0.18, 0.32, 0.32),
+            ],
+        ),
+        (
+            "edge-sharing holes",
+            vec![
+                cw_hole("h1", 0.10, 0.10, 0.25, 0.30),
+                cw_hole("h2", 0.25, 0.10, 0.40, 0.30),
+            ],
+        ),
+        (
+            "vertex-pinching holes",
+            vec![
+                cw_hole("h1", 0.10, 0.10, 0.25, 0.25),
+                cw_hole("h2", 0.25, 0.25, 0.40, 0.40),
+            ],
+        ),
+        (
+            "hole touching outer contour",
+            vec![cw_hole("h1", 0.0, 0.15, 0.20, 0.35)],
+        ),
+    ];
+
+    for (label, holes) in bad_hole_cases {
+        let mut poly = rect_poly(0.6, 0.6, settings.clone());
+        poly.holes = holes;
+        assert!(
+            poly.validate_geometry().is_err(),
+            "{label} must fail validate_geometry"
+        );
+        assert!(
+            apply::check(&poly).is_err(),
+            "{label} must fail grading::apply::check"
+        );
+        assert!(poly.build(&mat).is_err(), "{label} must fail build");
+    }
+
+    // Allowed closed-shape matrix: edge-sharing, crossing, outer-sharing, and hole-rim-touching.
+    let mut good = rect_poly(0.8, 0.6, settings);
+    good.holes.push(cw_hole("h", 0.55, 0.15, 0.70, 0.35));
+    // Edge-sharing closed internal shapes.
+    good.lines.push(line(
+        "s1",
+        &[(0.0, 0.10), (0.20, 0.10), (0.20, 0.30), (0.0, 0.30)],
+        true,
+    ));
+    good.lines.push(line(
+        "s2",
+        &[(0.20, 0.10), (0.40, 0.10), (0.40, 0.30), (0.20, 0.30)],
+        true,
+    ));
+    // Crossing closed internal shape.
+    good.lines.push(line(
+        "s_cross",
+        &[(0.15, 0.20), (0.35, 0.20), (0.35, 0.45), (0.15, 0.45)],
+        true,
+    ));
+    // Closed shape sharing an edge with the hole rim (stays strictly in material).
+    good.lines.push(line(
+        "s_hole_rim",
+        &[(0.42, 0.15), (0.55, 0.15), (0.55, 0.35), (0.42, 0.35)],
+        true,
+    ));
+
+    let built = good
+        .build(&mat)
+        .expect("allowed closed-shape matrix builds");
+    assert_manifold_and_ccw(&built.mesh);
+    let area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+    let expected = 0.8 * 0.6 - 0.15 * 0.20;
+    assert!((area - expected).abs() < 1e-10);
+}
+
+#[test]
+fn graded_curved_panel_keeps_zero_gap_endpoints_and_tangents_on_outline() {
+    // Curved-armhole panel: bottom (0,0)->(0.4,0), right/armhole (0.4,0)->(0.4,0.5) curved,
+    // top/shoulder (0.4,0.5)->(0,0.5) straight, left (0,0.5)->(0,0) straight.
+    let mut base = PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.4, 0.0),
+            DVec2::new(0.4, 0.5),
+            DVec2::new(0.0, 0.5),
+        ],
+        edges: vec![
+            "hem".into(),
+            "armhole".into(),
+            "shoulder".into(),
+            "center".into(),
+        ],
+        subdivisions: 0,
+        meshing: Some(MeshingSettings {
+            target_edge_m: 0.04,
+            ..Default::default()
+        }),
+        curves: BTreeMap::from([(
+            "armhole".into(),
+            [DVec2::new(0.32, 0.16), DVec2::new(0.30, 0.34)],
+        )]),
+        holes: vec![cw_hole("h", 0.08, 0.08, 0.16, 0.16)],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+
+    let arm_cubic = [
+        base.points[1],
+        base.curves["armhole"][0],
+        base.curves["armhole"][1],
+        base.points[2],
+    ];
+    let arm_pts = base.edge_points(1).unwrap();
+    let p_arm_mid = curves::arclength_point(&arm_pts, 0.5);
+
+    // (a) Straight zero-gap line ending on the cubic armhole and line ending on hole rim.
+    base.lines.push(line(
+        "straight_arm",
+        &[(0.12, 0.25), (p_arm_mid.x, p_arm_mid.y)],
+        false,
+    ));
+    base.lines
+        .push(line("to_hole", &[(0.16, 0.12), (0.24, 0.12)], false));
+
+    // (b) Curved internal line starting at the straight-shoulder / bumped-armhole corner
+    // (0.4, 0.5) with tangent aligned to the armhole curve, and ending mid-armhole.
+    let p_arm_q = curves::arclength_point(&arm_pts, 0.35);
+    let arm_end_deriv = 3.0 * (arm_cubic[3] - arm_cubic[2]);
+    base.lines.push(InternalLine {
+        id: "corner_curved".into(),
+        points: vec![base.points[2], DVec2::new(0.24, 0.32), p_arm_q],
+        tangents: vec![
+            -arm_end_deriv * 0.15,
+            DVec2::new(-0.02, -0.04),
+            DVec2::new(0.02, -0.02),
+        ],
+        closed: false,
+        group: None,
+    });
+
+    // (c1) Full-edge curved internal line sharing the entire curved armhole edge
+    // (exact cubic handles -> reproduces exact graded cubic with 0.0 m bow).
+    base.lines.push(InternalLine {
+        id: "full_arm_curve".into(),
+        points: vec![arm_cubic[0], arm_cubic[3]],
+        tangents: vec![arm_cubic[1] - arm_cubic[0], arm_cubic[3] - arm_cubic[2]],
+        closed: false,
+        group: None,
+    });
+
+    // (d) Strictly interior curved ellipse (tangents != ZERO -> transformed by J_field)
+    // and strictly interior straight line (tangents == ZERO -> bit-identical to field.map).
+    let ellipse = shapes2d::internal_shape(
+        "inner_ellipse".into(),
+        InternalShapeKind::Ellipse,
+        DVec2::new(0.18, 0.36),
+        DVec2::new(0.08, 0.05),
+    )
+    .unwrap();
+    base.lines.push(ellipse);
+    base.lines
+        .push(line("inner_straight", &[(0.06, 0.22), (0.14, 0.28)], false));
+
+    // Verify base size itself compiles.
+    base.build(&Material::default())
+        .expect("base curved panel compiles");
+
+    // Set up S / M (base) / L grading with point rules + curve-bump rule on armhole.
+    let mut grading = Grading::new("body", &["S", "M", "L"], 1).unwrap();
+    let group_id = grading.groups[0].id.clone();
+    grading.assign(&["p0".into()], &group_id).unwrap();
+    let group = grading.groups[0].clone();
+    let mut rules = PanelRules::default();
+    rules.points.insert(
+        "armhole".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.03, 0.0)),
+        },
+    );
+    rules.points.insert(
+        "shoulder".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.03, 0.04)),
+        },
+    );
+    rules.points.insert(
+        "center".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.0, 0.04)),
+        },
+    );
+    // Curve-bump rule on armhole shifts tau_graded != tau_base!
+    rules.curves.insert(
+        "armhole".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(-0.020, 0.012)),
+        },
+    );
+    grading.panels.insert("p0".into(), rules.clone());
+
+    let mut template = single_panel_template(base.clone(), 0.2);
+    template.grading = Some(grading);
+
+    for size in &group.sizes {
+        let graded = grade_polygon(&base, Some(&rules), &group, &size.id)
+            .unwrap_or_else(|e| panic!("grade_polygon failed in size {}: {e}", size.name));
+        assert!(
+            graded.problem.is_none(),
+            "size {} reported grading problem: {:?}",
+            size.name,
+            graded.problem
+        );
+
+        // Compile full graded template in every size!
+        let graded_t = template_in_size(&template, &group.id, &size.id).unwrap();
+        let compiled = graded_t.compile().unwrap_or_else(|e| {
+            panic!("graded template failed compile in size {}: {e}", size.name)
+        });
+        assert_manifold_and_ccw(&compiled.mesh);
+
+        if !group.is_base(&size.id) {
+            // Corner anchor mapped to exact graded corner out.points[2].
+            let corner_line = graded
+                .polygon
+                .lines
+                .iter()
+                .find(|l| l.id == "corner_curved")
+                .unwrap();
+            assert_eq!(corner_line.points[0], graded.polygon.points[2]);
+
+            // Zero-gap endpoint on curved armhole sits at distance 0 on graded armhole polyline.
+            let straight_arm = graded
+                .polygon
+                .lines
+                .iter()
+                .find(|l| l.id == "straight_arm")
+                .unwrap();
+            let graded_arm = graded.polygon.edge_points(1).unwrap();
+            let dist_to_arm = graded_arm
+                .windows(2)
+                .map(|w| {
+                    let d = w[1] - w[0];
+                    let t = ((straight_arm.points[1] - w[0]).dot(d)
+                        / d.length_squared().max(1e-30))
+                    .clamp(0.0, 1.0);
+                    straight_arm.points[1].distance(w[0] + d * t)
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                dist_to_arm < 1e-12,
+                "size {}: graded endpoint drifted {dist_to_arm} from curved armhole",
+                size.name
+            );
+
+            // Strictly interior curved ellipse transforms tangents with the grading field.
+            let base_ell = base.lines.iter().find(|l| l.id == "inner_ellipse").unwrap();
+            let graded_ell = graded
+                .polygon
+                .lines
+                .iter()
+                .find(|l| l.id == "inner_ellipse")
+                .unwrap();
+            let changed = base_ell
+                .tangents
+                .iter()
+                .zip(&graded_ell.tangents)
+                .any(|(a, b)| a.distance(*b) > 1e-4);
+            assert!(
+                changed,
+                "size {}: interior curved ellipse tangents must transform with grading field",
+                size.name
+            );
+
+            // Strictly interior straight line remains bit-identical to field.map.
+            let base_str = base
+                .lines
+                .iter()
+                .find(|l| l.id == "inner_straight")
+                .unwrap();
+            let graded_str = graded
+                .polygon
+                .lines
+                .iter()
+                .find(|l| l.id == "inner_straight")
+                .unwrap();
+            for (bp, gp) in base_str.points.iter().zip(&graded_str.points) {
+                let expected = graded.field.map(*bp);
+                assert_eq!(gp.x.to_bits(), expected.x.to_bits());
+                assert_eq!(gp.y.to_bits(), expected.y.to_bits());
+            }
+            assert!(graded_str.tangents.iter().all(|t| *t == DVec2::ZERO));
+        }
+    }
+
+    // Also verify a symmetric-handle curved closed outline (capsule with explicit cubic edges)
+    // copied via `shapes2d::outline_to_shape` (taking the exact symmetric-handle cubic path)
+    // grades with zero bow across S, M, L under point + curve-bump rules that preserve C1
+    // handle symmetry (`(4/3) * bump == (1/3) * delta_y`).
+    let mut smooth_poly = PolygonPattern {
+        points: vec![
+            DVec2::new(0.40, 0.10),
+            DVec2::new(0.40, 0.40),
+            DVec2::new(0.00, 0.40),
+            DVec2::new(0.00, 0.10),
+        ],
+        edges: vec![
+            "e_right".into(),
+            "e_top".into(),
+            "e_left".into(),
+            "e_bottom".into(),
+        ],
+        subdivisions: 0,
+        meshing: Some(MeshingSettings {
+            target_edge_m: 0.04,
+            ..Default::default()
+        }),
+        curves: BTreeMap::from([
+            (
+                "e_right".into(),
+                [DVec2::new(0.40, 0.20), DVec2::new(0.40, 0.30)],
+            ),
+            (
+                "e_top".into(),
+                [DVec2::new(0.40, 0.50), DVec2::new(0.00, 0.50)],
+            ),
+            (
+                "e_left".into(),
+                [DVec2::new(0.00, 0.30), DVec2::new(0.00, 0.20)],
+            ),
+            (
+                "e_bottom".into(),
+                [DVec2::new(0.00, 0.00), DVec2::new(0.40, 0.00)],
+            ),
+        ]),
+        holes: vec![],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+    let copied = shapes2d::outline_to_shape("copied_outline".into(), &smooth_poly).unwrap();
+    assert_eq!(
+        copied.points.len(),
+        4,
+        "symmetric outline takes exact cubic path"
+    );
+    smooth_poly.lines.push(copied);
+    let mut sm_grading = Grading::new("capsule", &["S", "M", "L"], 1).unwrap();
+    let sm_gid = sm_grading.groups[0].id.clone();
+    sm_grading.assign(&["p0".into()], &sm_gid).unwrap();
+    let sm_group = sm_grading.groups[0].clone();
+    let mut sm_rules = PanelRules::default();
+    sm_rules.points.insert(
+        "e_top".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.0, 0.03)),
+        },
+    );
+    sm_rules.points.insert(
+        "e_left".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.0, 0.03)),
+        },
+    );
+    sm_rules.curves.insert(
+        "e_top".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.0, 0.0075)),
+        },
+    );
+    sm_rules.curves.insert(
+        "e_bottom".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.0, -0.0075)),
+        },
+    );
+    sm_grading.panels.insert("p0".into(), sm_rules.clone());
+    let mut sm_template = single_panel_template(smooth_poly.clone(), 0.2);
+    sm_template.grading = Some(sm_grading);
+    for size in &sm_group.sizes {
+        let graded = grade_polygon(&smooth_poly, Some(&sm_rules), &sm_group, &size.id).unwrap();
+        assert!(
+            graded.problem.is_none(),
+            "smooth outline_to_shape size {} problem: {:?}",
+            size.name,
+            graded.problem
+        );
+        let gt = template_in_size(&sm_template, &sm_group.id, &size.id).unwrap();
+        let compiled = gt.compile().expect("smooth graded template compiles");
+        assert_manifold_and_ccw(&compiled.mesh);
+    }
+
+    // And verify both a de Casteljau sub-arc (testing sub_arc_ratio + tau_graded != tau_base)
+    // and a `shape_from_ring`-backed curved shape sharing a curved edge grade cleanly within
+    // the arrangement's 1..10 µm collinear band across S, M, L.
+    let mut ring_poly = PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.4, 0.0),
+            DVec2::new(0.4, 0.5),
+            DVec2::new(0.0, 0.5),
+        ],
+        edges: vec![
+            "hem".into(),
+            "armhole".into(),
+            "shoulder".into(),
+            "center".into(),
+        ],
+        subdivisions: 0,
+        meshing: Some(MeshingSettings {
+            target_edge_m: 0.04,
+            ..Default::default()
+        }),
+        curves: BTreeMap::from([(
+            "armhole".into(),
+            [DVec2::new(0.39, 0.16), DVec2::new(0.388, 0.34)],
+        )]),
+        holes: vec![],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+    let rc = [
+        ring_poly.points[1],
+        ring_poly.curves["armhole"][0],
+        ring_poly.curves["armhole"][1],
+        ring_poly.points[2],
+    ];
+    let rm0 = rc[0].lerp(rc[1], 0.5);
+    let rm1 = rc[1].lerp(rc[2], 0.5);
+    let rm2 = rc[2].lerp(rc[3], 0.5);
+    let rq0 = rm0.lerp(rm1, 0.5);
+    let rq1 = rm1.lerp(rm2, 0.5);
+    let rr = rq0.lerp(rq1, 0.5);
+    let ring_copy = shapes2d::outline_to_shape("ring_copy".into(), &ring_poly).unwrap();
+    assert!(
+        ring_copy.points.len() > 4,
+        "asymmetric corner uses shape_from_ring"
+    );
+    let mut sub_arc_poly = ring_poly.clone();
+    sub_arc_poly.lines.push(InternalLine {
+        id: "sub_arc_arm".into(),
+        points: vec![rr, rc[3]],
+        tangents: vec![rq1 - rr, rc[3] - rm2],
+        closed: false,
+        group: None,
+    });
+    ring_poly.lines.push(ring_copy);
+
+    let mut rp_rules = PanelRules::default();
+    rp_rules.points.insert(
+        "armhole".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.04, 0.0)),
+        },
+    );
+    rp_rules.points.insert(
+        "shoulder".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.04, 0.05)),
+        },
+    );
+    rp_rules.points.insert(
+        "center".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(0.0, 0.05)),
+        },
+    );
+    let mut sub_rules = rp_rules.clone();
+    sub_rules.curves.insert(
+        "armhole".into(),
+        Rule {
+            deltas: BTreeMap::new(),
+            step: Some(DVec2::new(-0.002, 0.0002)),
+        },
+    );
+    for size in &group.sizes {
+        let graded_sub = grade_polygon(&sub_arc_poly, Some(&sub_rules), &group, &size.id).unwrap();
+        assert!(
+            graded_sub.problem.is_none(),
+            "sub_arc grade size {} problem: {:?}",
+            size.name,
+            graded_sub.problem
+        );
+        graded_sub
+            .polygon
+            .build(&Material::default())
+            .expect("graded sub_arc builds cleanly");
+
+        let graded_ring = grade_polygon(&ring_poly, Some(&rp_rules), &group, &size.id).unwrap();
+        assert!(
+            graded_ring.problem.is_none(),
+            "shape_from_ring grade size {} problem: {:?}",
+            size.name,
+            graded_ring.problem
+        );
+        graded_ring
+            .polygon
+            .build(&Material::default())
+            .expect("graded shape_from_ring builds cleanly");
+    }
+}
+
+#[test]
+fn performance_200_crossing_lines_quilting_grid() {
+    let mat = Material::default();
+    let settings = MeshingSettings::default(); // 25 mm target_edge_m, max_vertices = 20_000.
+    let mut poly = rect_poly(1.0, 1.0, settings.clone());
+    // 100 x 100 orthogonal quilting grid (200 lines, 10,000 crossings, 400 outline T-junctions).
+    for i in 1..=100 {
+        let c = i as f64 / 101.0;
+        poly.lines
+            .push(line(&format!("v_{i}"), &[(c, 0.0), (c, 1.0)], false));
+        poly.lines
+            .push(line(&format!("h_{i}"), &[(0.0, c), (1.0, c)], false));
+    }
+
+    let t0 = Instant::now();
+    let built = poly
+        .build(&mat)
+        .expect("100x100 quilting grid compiles inside default 20_000-vertex budget");
+    let elapsed = t0.elapsed();
+    eprintln!(
+        "performance_200_crossing_lines_quilting_grid: {} vertices, {} triangles, {} junctions in {:.3} s",
+        built.mesh.uv.len(),
+        built.mesh.triangles.len(),
+        built.junction_vertices.len(),
+        elapsed.as_secs_f64()
+    );
+
+    assert_eq!(built.mesh.uv.len(), 10_404);
+    assert_eq!(built.mesh.triangles.len(), 20_402);
+    assert_eq!(built.junction_vertices.len(), 10_400);
+    assert_manifold_and_ccw(&built.mesh);
+    let area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+    assert!((area - 1.0).abs() < 1e-10);
+}
