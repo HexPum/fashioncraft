@@ -3,12 +3,25 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const FORMAT: &str = "clothcraft-pattern-clipboard";
+const FORMAT: &str = "fashioncraft-pattern-clipboard";
+/// Tag written by earlier builds; read as [`FORMAT`] (old clipboard text, and the pieces kept in
+/// an older project's archive). Never written; refused inside a `.fcraft` archive.
+pub const LEGACY_FORMATS: &[&str] = &["clothcraft-pattern-clipboard"];
+
+fn clipboard_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let tag = String::deserialize(d)?;
+    Ok(if LEGACY_FORMATS.contains(&tag.as_str()) {
+        FORMAT.into()
+    } else {
+        tag
+    })
+}
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatternClipboard {
+    #[serde(deserialize_with = "clipboard_format")]
     format: String,
     version: u32,
     // Boxed: a template is large and travels inside `Command::Paste`.

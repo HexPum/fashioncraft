@@ -311,10 +311,13 @@ fn asked_detail(tool: &str, arguments: &Value) -> Option<String> {
     let dot_format = format!(".{format}");
     let export_stem = fashioncraft::agent::strip_case_insensitive_suffix(name, &dot_format);
     let file = match tool {
-        "save_project" => format!(
-            "{}.json",
-            fashioncraft::agent::strip_case_insensitive_suffix(name, ".json")
-        ),
+        // The name the tool will write: `.json`, or `.fcraft` when asked for an archive.
+        "save_project" => {
+            fashioncraft::agent::project_copy_path(std::path::Path::new(""), name, true)
+                .ok()?
+                .display()
+                .to_string()
+        }
         "export_garment" => format!("{export_stem}.{format}"),
         "render" => format!("{name}.png"),
         _ => return None,

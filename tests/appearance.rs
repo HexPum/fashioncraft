@@ -75,7 +75,7 @@ fn cached_drape_reopens_after_appearance_change_with_identical_signature() {
     let dir = tempfile::tempdir().unwrap();
     let avatar = dir.path().join("avatar.obj");
     std::fs::write(&avatar, "v 10 0 -10\nv 11 0 -10\nv 10 1 -10\nf 1 2 3\n").unwrap();
-    let file = dir.path().join("garment.clothcraft");
+    let file = dir.path().join("garment.fashioncraft");
     let mut p = FittingProject::basic(GarmentKind::Tshirt, 0, avatar);
     p.template = GarmentTemplate::two_panel_demo();
     let mut state = p.template.compile().unwrap().initial_state;
@@ -147,6 +147,7 @@ fn clipboard_keeps_optical_identity_and_material_split_inherits_it() {
             name: "Custom mechanical fabric".into(),
             properties: colored.fabrics[0].properties.clone(),
             all_panels: false,
+            provenance: None,
         },
     )
     .unwrap();
@@ -355,6 +356,7 @@ fn panel_fabric_appearance_isolates_one_piece_without_resetting_drape() {
             name: "Heavier".into(),
             properties: heavier,
             all_panels: false,
+            provenance: None,
         },
     )
     .unwrap();

@@ -22,6 +22,9 @@ pub(super) struct DocumentUi {
     staged_avatar: Option<fashioncraft::avatar_import::StagedAvatar>,
     pub(super) path: Option<PathBuf>,
     pub dirty: bool,
+    /// The open file carries identifiers of an earlier build: saving it in place converts it,
+    /// and older builds no longer open it. Said once, on that save.
+    converts_legacy: bool,
     last_recovery: Instant,
     recovery: PathBuf,
     /// Held locked while this window is open, so another window starting knows that this
@@ -58,6 +61,7 @@ impl DocumentUi {
             dxf_aama: Default::default(),
             svg_import: Default::default(),
             staged_avatar: None,
+            converts_legacy: false,
             // The example the app opens with is not the user's work until they change it, so
             // New and Open do not ask to save it.
             dirty: modified,
@@ -626,13 +630,21 @@ impl Atelier {
         }
         match self.snapshot_document().save(&path) {
             Ok(()) => {
+                let converted = std::mem::take(&mut self.document.converts_legacy)
+                    && self.document.path.as_ref() == Some(&path);
                 self.document.path = Some(path.clone());
                 self.document.dirty = false;
                 self.remove_recovery();
                 self.remember_recent(&path);
                 self.status = format!(
-                    "Saved {}{}",
+                    "Saved {}{}{}",
                     path.display(),
+                    if converted {
+                        " · converted to FashionCraft identifiers: FashionCraft 0.2.8 and \
+                         earlier can no longer open it"
+                    } else {
+                        ""
+                    },
                     if self.has_document_draft() {
                         " · unfinished drawing/sewing is not included"
                     } else {
@@ -661,15 +673,17 @@ impl Atelier {
             }
             return ok;
         }
+        // JSON first: it stays the default until the owner decides otherwise (docs/fcraft.md).
         let dialog = AsyncFileDialog::new()
             .add_filter("FashionCraft project", &["json"])
+            .add_filter("FashionCraft archive", &[fashioncraft::fcraft::EXTENSION])
             .set_file_name(
                 self.document
                     .path
                     .as_ref()
                     .and_then(|p| p.file_name())
                     .and_then(|s| s.to_str())
-                    .unwrap_or("garment.clothcraft.json"),
+                    .unwrap_or("garment.fashioncraft.json"),
             );
         self.spawn_save_file(dialog, move |atelier, ctx, path| {
             let Some(path) = path else {
@@ -724,8 +738,8 @@ impl Atelier {
         });
     }
     pub(super) fn open_document_path(&mut self, path: PathBuf, recovered: bool) {
-        let mut project = match FittingProject::load(&path) {
-            Ok(project) => project,
+        let (mut project, warnings) = match FittingProject::load_with_warnings(&path) {
+            Ok(opened) => opened,
             Err(e) => {
                 self.status = format!("Open failed; current document retained: {e}");
                 return;
@@ -754,11 +768,11 @@ impl Atelier {
                     return;
                 };
                 project.avatar_path = avatar;
-                atelier.finish_open_document(project, path, recovered, true);
+                atelier.finish_open_document(project, path, recovered, true, warnings);
             });
             return;
         }
-        self.finish_open_document(project, path, recovered, false);
+        self.finish_open_document(project, path, recovered, false, warnings);
     }
     fn finish_open_document(
         &mut self,
@@ -766,6 +780,7 @@ impl Atelier {
         path: PathBuf,
         recovered: bool,
         relinked: bool,
+        warnings: Vec<String>,
     ) {
         let scene = match project.compile() {
             Ok(scene) => scene,
@@ -810,16 +825,26 @@ impl Atelier {
         }
         self.document.path = (!recovered).then_some(path);
         self.document.dirty = recovered || relinked;
+        self.document.converts_legacy = warnings
+            .iter()
+            .any(|w| w == fashioncraft::fitting::LEGACY_DOCUMENT_WARNING);
         self.status = if recovered {
             "Recovery opened · Save As to keep it"
         } else {
             "Project opened"
         }
         .into();
+        for warning in warnings {
+            self.status.push_str(" · ");
+            self.status.push_str(&warning);
+        }
     }
     pub(super) fn open_document(&mut self, ctx: &egui::Context, recovery: bool) {
         self.confirm_replace_document(ctx, move |atelier, _ctx| {
-            let picker = AsyncFileDialog::new().add_filter("FashionCraft project", &["json"]);
+            let picker = AsyncFileDialog::new().add_filter(
+                "FashionCraft project",
+                &["json", fashioncraft::fcraft::EXTENSION],
+            );
             let picker = if recovery {
                 picker
                     .set_directory(&atelier.output)
@@ -1268,7 +1293,7 @@ mod template_tests {
 // Atomically refuse an existing fixture, including a dangling symlink. The file
 // is reserved for this scenario before the ordinary atomic project writer runs.
 fn reserve_appearance_fixture(output: &std::path::Path) -> Result<PathBuf, String> {
-    let path = output.join("appearance-acceptance.clothcraft.json");
+    let path = output.join("appearance-acceptance.fashioncraft.json");
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

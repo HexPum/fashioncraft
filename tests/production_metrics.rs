@@ -49,7 +49,7 @@ fn exact_rectangles_aggregate_shared_fabric_independently_of_mesh_density() {
         close(p.material_bounds.max_m[1], 0.6);
     }
     let json = serde_json::to_value(&output).unwrap();
-    assert_eq!(json["format"], "clothcraft-net-material-metrics");
+    assert_eq!(json["format"], "fashioncraft-net-material-metrics");
     assert_eq!(json["geometry_basis"], "compiled_material_rest_mesh");
 }
 

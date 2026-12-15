@@ -2,7 +2,7 @@
 //! No solver, renderer, network listener or caller-controlled filesystem paths.
 //!
 //! Start `cloth-session` and send one JSON object per line:
-//! `{"protocol":"clothcraft.authoring","protocolVersion":1,"requestId":"1","payload":{"op":"hello"}}`.
+//! `{"protocol":"fashioncraft.authoring","protocolVersion":1,"requestId":"1","payload":{"op":"hello"}}`.
 //! The response lists actual commands and the initial session identity. Every
 //! mutation includes `guard: {documentSession, expectedRevision}` in its payload.
 //! `open` takes a native `template` and returns a fresh identity; use that identity
@@ -30,7 +30,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
-pub const PROTOCOL: &str = "clothcraft.authoring";
+pub const PROTOCOL: &str = "fashioncraft.authoring";
+/// The protocol name earlier builds used: accepted in requests, never sent.
+pub const LEGACY_PROTOCOLS: &[&str] = &["clothcraft.authoring"];
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const OPERATIONS: &[&str] = &[
     "hello",
@@ -125,6 +127,7 @@ impl WireCommand {
                 name,
                 properties,
                 all_panels,
+                provenance: None,
             },
             Self::Layout { panel, origin } => Command::Layout { panel, origin },
             Self::BoardTransform {
@@ -239,7 +242,7 @@ pub struct Session {
 }
 fn identity() -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
-        .prefix("clothcraft-session-")
+        .prefix("fashioncraft-session-")
         .tempdir_in(crate::document::temp_dir())
 }
 impl Session {
@@ -406,8 +409,9 @@ impl Session {
                 .and_then(Value::as_str)
                 .filter(|s| s.len() <= 128)
                 .map(str::to_owned);
-            if value.get("protocol") != Some(&json!(PROTOCOL)) {
-                return Err(fail("unsupported_protocol", "Use clothcraft.authoring"));
+            let named = value.get("protocol").and_then(Value::as_str);
+            if !named.is_some_and(|p| p == PROTOCOL || LEGACY_PROTOCOLS.contains(&p)) {
+                return Err(fail("unsupported_protocol", "Use fashioncraft.authoring"));
             }
             if value.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
                 return Err(fail("unsupported_protocol_version", "Supported version: 1"));
@@ -439,7 +443,10 @@ impl Session {
                     "requestId must contain 1–128 bytes",
                 ));
             }
-            debug_assert_eq!(request.protocol, PROTOCOL);
+            debug_assert!(
+                request.protocol == PROTOCOL
+                    || LEGACY_PROTOCOLS.contains(&request.protocol.as_str())
+            );
             debug_assert_eq!(request.protocol_version, 1);
             self.apply(request.payload)
         })();

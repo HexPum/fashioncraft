@@ -357,7 +357,7 @@ fn curved_boundary_audit_matches_compiler_and_finds_local_mismatch() {
 fn cli_project_mode_reads_rest_template_without_loading_avatar() {
     use fashioncraft::{fitting::FittingProject, garment::presets::GarmentKind};
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("Garment.clothcraft");
+    let file = dir.path().join("Garment.fashioncraft");
     let mut p = FittingProject::basic(
         GarmentKind::Tshirt,
         0,

@@ -54,7 +54,7 @@ fn issue_capture_is_portable_material_based_and_preserves_the_accepted_state() {
     let moved = dir.path().join("moved");
     fs::rename(&folder, &moved).unwrap();
     fs::remove_file(&avatar).unwrap();
-    let loaded = FittingProject::load(&moved.join("project.clothcraft.json")).unwrap();
+    let loaded = FittingProject::load(&moved.join("project.fashioncraft.json")).unwrap();
     assert_eq!(loaded.simulation.as_ref(), Some(&settings));
     let replay = loaded.compile().unwrap();
     assert_eq!(replay.state.x, before.x);

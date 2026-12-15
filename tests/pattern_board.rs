@@ -118,7 +118,7 @@ fn board_motion_is_not_a_physical_transform_and_does_not_stale_state_cache() {
     p.template = t;
     p.state = Some(a.initial_state);
     let file = std::env::temp_dir().join(format!(
-        "clothcraft-layout-test-{}.json",
+        "fashioncraft-layout-test-{}.json",
         std::process::id()
     ));
     p.save(&file).unwrap();

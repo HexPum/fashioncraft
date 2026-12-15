@@ -32,7 +32,7 @@ impl Shelf {
     }
     fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::Garments => &["json"],
+            Self::Garments => &["json", "fcraft"],
             Self::Avatars => &[
                 "obj", "gltf", "glb", "vrm", "stl", "ply", "dae", "fbx", "abc", "usda", "usd",
                 "usdz",

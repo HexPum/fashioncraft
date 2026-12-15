@@ -796,9 +796,10 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "save_project",
             "Save a copy of the project as <name>.json in Documents/FashionCraft (the folder is \
-             made if needed). The open project stays tied to its own file: the person's Save \
-             still goes there. An existing file is not replaced unless overwrite is true (ask \
-             the person first). Reports the path.",
+             made if needed), or as a single-file .fcraft archive when the name ends in .fcraft. \
+             The open project stays tied to its own file: the person's Save still goes there. \
+             An existing file is not replaced unless overwrite is true (ask the person first). \
+             Reports the path.",
             object(
                 json!({
                     "name": {"type": "string", "description": "A file name without folders."},
@@ -935,8 +936,18 @@ pub fn strip_case_insensitive_suffix<'a>(text: &'a str, suffix: &str) -> &'a str
 /// already unless `overwrite`.
 pub fn project_copy_path(dir: &Path, name: &str, overwrite: bool) -> Result<PathBuf, String> {
     let name = plain_name(name)?;
+    let archive = format!(".{}", crate::fcraft::EXTENSION);
+    let extension = if strip_case_insensitive_suffix(&name, &archive).len() < name.len() {
+        crate::fcraft::EXTENSION
+    } else {
+        "json"
+    };
     let name = strip_case_insensitive_suffix(&name, ".json");
-    let path = dir.join(format!("{name}.json"));
+    let name = strip_case_insensitive_suffix(name, &archive);
+    if name.is_empty() {
+        return Err("The file needs a name".into());
+    }
+    let path = dir.join(format!("{name}.{extension}"));
     if !overwrite && path.exists() {
         return Err(format!(
             "{} already exists: nothing was saved. Choose another name, or ask the person \

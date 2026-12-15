@@ -206,6 +206,7 @@ pub fn basic(kind: GarmentKind, subdivisions: u32) -> GarmentTemplate {
             id: "woven-reference".into(),
             name: "Uncalibrated woven reference".into(),
             properties: FabricProperties::default(),
+            provenance: None,
         }],
         panels,
         seams,

@@ -289,6 +289,7 @@ fn material_binding_mass_grain_and_placement_are_independent() {
         id: "second".into(),
         name: "Second fabric".into(),
         properties: props,
+        provenance: None,
     });
     t.panels[1].fabric = "second".into();
     t.panels[1].placement.rotation_degrees = DVec3::new(13.0, 24.0, 35.0);
@@ -408,6 +409,7 @@ fn disconnected_panels_match_independent_solves_with_distinct_materials() {
             thickness: 0.003,
             ..Default::default()
         },
+        provenance: None,
     });
     t.panels[1].fabric = "heavy".into();
     let g = t.compile().unwrap();

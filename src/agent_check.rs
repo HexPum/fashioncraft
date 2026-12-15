@@ -1074,6 +1074,7 @@ mod tests {
             id: preset.id.into(),
             name: preset.name.into(),
             properties: preset.properties(),
+            provenance: None,
         }
     }
 

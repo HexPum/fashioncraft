@@ -23,6 +23,8 @@ pub(super) enum BasePending {
         thread: std::thread::JoinHandle<Result<fashioncraft::fabric_kit::FitReport, String>>,
         name: String,
         pieces: Vec<String>,
+        /// What was measured, for the fabric's provenance.
+        measurements: Box<fashioncraft::fabric_kit::Measurements>,
     },
     /// A picture of the 3D view once the camera has moved: frames waited, and the text that
     /// goes with it.
@@ -258,6 +260,7 @@ impl Atelier {
                     thread,
                     name,
                     pieces,
+                    measurements,
                 } = std::mem::replace(
                     pending,
                     BasePending::Shot {
@@ -270,7 +273,9 @@ impl Atelier {
                 };
                 Some(
                     match thread.join() {
-                        Ok(Ok(report)) => self.use_measured_fabric(&name, &pieces, report),
+                        Ok(Ok(report)) => {
+                            self.use_measured_fabric(&name, &pieces, &measurements, report)
+                        }
                         Ok(Err(e)) => Err(format!("The fit failed: {e}")),
                         Err(_) => Err("The fit stopped unexpectedly".into()),
                     }
@@ -1609,6 +1614,7 @@ impl Atelier {
             .and_then(Value::as_str)
             .unwrap_or("Measured fabric")
             .to_owned();
+        let measurements = Box::new(m.clone());
         let thread = std::thread::spawn(move || {
             fabric_kit::fit(
                 &m,
@@ -1621,6 +1627,7 @@ impl Atelier {
             thread,
             name,
             pieces,
+            measurements,
         }))
     }
 
@@ -1628,8 +1635,13 @@ impl Atelier {
         &mut self,
         name: &str,
         pieces: &[String],
+        measurements: &fashioncraft::fabric_kit::Measurements,
         report: fashioncraft::fabric_kit::FitReport,
     ) -> Result<ToolResult, String> {
+        let provenance = fashioncraft::garment::template::FabricProvenance::measured(
+            measurements,
+            &report.properties,
+        );
         let every = pieces.is_empty();
         let targets: Vec<String> = if every {
             self.project
@@ -1648,6 +1660,7 @@ impl Atelier {
                 name: name.to_owned(),
                 properties: report.properties.clone(),
                 all_panels: every,
+                provenance: Some(provenance.clone()),
             }) {
                 return Err(self.status.clone());
             }

@@ -51,6 +51,7 @@ fn squares(layers: &[(f64, f64)]) -> GarmentTemplate {
                 density: *density,
                 ..Default::default()
             },
+            provenance: None,
         });
         t.panels.push(p);
     }

@@ -18,8 +18,9 @@ writes `presentation.json` there, containing camera and viewport appearance;
 Restore validates the entire snapshot before applying it. Neither operation
 edits material rest coordinates, garment history or solver settings.
 
-New snapshots use version 2 and `clothcraft-directional-v2`. Version 1 snapshots
-with `clothcraft-fixed-v1` remain accepted with default light parameters.
+New snapshots use version 2 and `fashioncraft-directional-v2`. Version 2 snapshots
+written by earlier builds with `clothcraft-directional-v2` remain accepted, and so
+do version 1 snapshots with `clothcraft-fixed-v1`, with default light parameters.
 A version 1 identity with nondefault light parameters is rejected. Unsupported
 rigs, invalid camera/light/shadow values and oversized snapshots are rejected
 without partially changing the live view. Missing light fields in older

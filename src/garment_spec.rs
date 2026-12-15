@@ -52,7 +52,7 @@ use crate::garment::{
     meshing::MeshingSettings,
     presets::{self, GarmentKind},
     seam::{BoundaryRef, SeamSpec, Side},
-    template::{Fabric, Panel, PanelWrap, Placement, Tack, TackPoint},
+    template::{Fabric, FabricProvenance, Panel, PanelWrap, Placement, Tack, TackPoint},
 };
 use crate::model::Pattern;
 use glam::{DVec2, DVec3};
@@ -2180,6 +2180,7 @@ fn finish(
         id: preset.id.to_owned(),
         name: format!("{} (approx.)", preset.name),
         properties: preset.properties(),
+        provenance: Some(FabricProvenance::preset(preset.id)),
     }];
     let mut looks = vec![(preset.id.to_owned(), preset, spec.color_rgb)];
     for (id, rgb) in &d.tipping {
@@ -2187,6 +2188,7 @@ fn finish(
             id: id.clone(),
             name: format!("{} (approx.), {}", preset.name, id.replace('-', " ")),
             properties: preset.properties(),
+            provenance: Some(FabricProvenance::preset(preset.id)),
         });
         looks.push((id.clone(), preset, Some(*rgb)));
     }
@@ -2195,6 +2197,7 @@ fn finish(
             id: c.id.clone(),
             name: format!("{} (approx.), {}", c.preset.name, c.id.replace('-', " ")),
             properties: c.preset.properties(),
+            provenance: Some(FabricProvenance::preset(c.preset.id)),
         });
         looks.push((c.id.clone(), c.preset, c.color_rgb.or(spec.color_rgb)));
     }

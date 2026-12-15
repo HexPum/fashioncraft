@@ -105,7 +105,7 @@ fn serde_round_trip(template: &GarmentTemplate) -> GarmentTemplate {
 
 fn file_round_trip(template: &GarmentTemplate, tag: &str) -> GarmentTemplate {
     let path = std::env::temp_dir().join(format!(
-        "clothcraft-drawing-{tag}-{}.json",
+        "fashioncraft-drawing-{tag}-{}.json",
         std::process::id()
     ));
     template.save(&path).unwrap();
@@ -208,11 +208,18 @@ fn existing_fixtures_keep_their_content_and_gain_no_targets() {
         // The schema addition must not add, remove or change one field value.
         // Compare the parsed trees: some existing fixtures use non-canonical
         // float text (`8e-05`), which is pre-existing and not regenerated here.
+        // The one intended change: a legacy format tag loads as the current one (docs/fcraft.md).
+        let mut expected = serde_json::from_str::<serde_json::Value>(&original).unwrap();
+        expected["format"] = fashioncraft::garment::template::TEMPLATE_FORMAT.into();
         assert_eq!(
             serde_json::to_value(&template).unwrap(),
-            serde_json::from_str::<serde_json::Value>(&original).unwrap(),
+            expected,
             "{} changed content when loaded",
             path.display()
+        );
+        let original = original.replace(
+            "\"clothcraft-template\"",
+            &format!("\"{}\"", fashioncraft::garment::template::TEMPLATE_FORMAT),
         );
         if reserialized != original.trim_end_matches('\n') {
             // Pre-existing text formatting only (a trailing newline or exponent

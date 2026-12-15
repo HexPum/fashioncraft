@@ -1156,6 +1156,9 @@ impl Atelier {
                 name: name.clone(),
                 properties: preset.properties(),
                 all_panels: every,
+                provenance: Some(fashioncraft::garment::template::FabricProvenance::preset(
+                    preset.id,
+                )),
             }) {
                 return Err(self.status.clone());
             }

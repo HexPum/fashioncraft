@@ -150,7 +150,7 @@ fn saved_drape_reopens_after_graphic_metadata_change() {
     let dir = tempfile::tempdir().unwrap();
     let avatar = dir.path().join("avatar.obj");
     std::fs::write(&avatar, "v 10 0 -10\nv 11 0 -10\nv 10 1 -10\nf 1 2 3\n").unwrap();
-    let file = dir.path().join("garment.clothcraft");
+    let file = dir.path().join("garment.fashioncraft");
     let mut project = FittingProject::basic(GarmentKind::Tshirt, 0, avatar);
     project.template = GarmentTemplate::two_panel_demo();
     let mut state = project.template.compile().unwrap().initial_state;
@@ -203,7 +203,7 @@ fn graphic_edit_and_removal_survive_project_save_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let avatar = dir.path().join("avatar.obj");
     std::fs::write(&avatar, "v 10 0 -10\nv 11 0 -10\nv 10 1 -10\nf 1 2 3\n").unwrap();
-    let file = dir.path().join("garment.clothcraft");
+    let file = dir.path().join("garment.fashioncraft");
     let mut project = FittingProject::basic(GarmentKind::Tshirt, 0, avatar);
     project.template = GarmentTemplate::two_panel_demo();
     let mut drape = project.template.compile().unwrap().initial_state;

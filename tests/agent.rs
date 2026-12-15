@@ -256,6 +256,11 @@ fn save_project_never_replaces_a_file_unless_told() {
         fresh
     );
     assert!(project_copy_path(dir.path(), "../elsewhere", true).is_err());
+    assert_eq!(
+        project_copy_path(dir.path(), "summer-tee.FCRAFT", false).unwrap(),
+        dir.path().join("summer-tee.fcraft")
+    );
+    assert!(project_copy_path(dir.path(), ".fcraft", false).is_err());
     let save = tools()
         .into_iter()
         .find(|t| t.name == "save_project")

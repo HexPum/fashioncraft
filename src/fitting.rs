@@ -4,6 +4,7 @@ use crate::{
     garment::{
         CompiledGarment, GarmentTemplate,
         presets::{self, GarmentKind},
+        template::FabricProvenance,
     },
     model::State,
     solver::{Metrics, ReferenceSolver, SolverSettings},
@@ -14,6 +15,29 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// What [`FittingProject::load_with_warnings`] says about a document saved by an earlier build
+/// or by upstream ClothCraft.
+pub const LEGACY_DOCUMENT_WARNING: &str = "Saved by an earlier version: saving converts it to \
+     FashionCraft identifiers, which FashionCraft 0.2.8 and earlier, and ClothCraft, cannot open.";
+
+/// What opening says about a fabric whose stored measurements no longer match their hash. The
+/// file still opens and its fabric keeps its properties.
+pub fn measurements_warning(fabric: &str) -> String {
+    format!(
+        "Fabric {fabric:?}: its recorded measurements do not match their checksum; its values \
+         are kept as saved."
+    )
+}
+
+/// What opening says about a fabric whose provenance this build cannot read. The file still
+/// opens; the fabric's source is unknown and is not written back.
+pub fn unrecognized_provenance_warning(fabric: &str) -> String {
+    format!(
+        "Fabric {fabric:?}: its recorded source was written by a newer FashionCraft or is \
+         damaged; it is ignored and will not be saved again."
+    )
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -672,13 +696,62 @@ impl FittingProject {
             assistant_notes: Vec::new(),
         }
     }
+    /// The project at `path`: a `.fcraft` archive or a loose JSON document, by extension.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let mut project: Self =
+        Self::load_with_warnings(path).map(|(project, _)| project)
+    }
+
+    /// [`Self::load`], with what was set aside while opening (a `.fcraft` cache that no longer
+    /// matches its pattern, for instance), one sentence each.
+    pub fn load_with_warnings(path: &Path) -> Result<(Self, Vec<String>), String> {
+        if crate::fcraft::is_archive_path(path) {
+            let opened = crate::fcraft::open(path)?;
+            return Ok((opened.project, opened.warnings));
+        }
+        let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+        let legacy = value
+            .pointer("/template/format")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|tag| crate::garment::template::LEGACY_TEMPLATE_FORMATS.contains(&tag));
+        let project: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let directory = path.parent().unwrap_or(Path::new("."));
+        let mut warnings = if legacy {
+            vec![LEGACY_DOCUMENT_WARNING.to_owned()]
+        } else {
+            Vec::new()
+        };
+        let mut project = project;
+        warnings.extend(project.provenance_warnings());
+        Ok((project.resolved_in(directory)?, warnings))
+    }
+
+    /// One warning per fabric whose recorded measurements disagree with their hash, and per
+    /// fabric whose provenance could not be read (which then becomes unknown), also logged.
+    /// Nothing is refitted: the stored properties stay authoritative.
+    pub(crate) fn provenance_warnings(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for fabric in &mut self.template.fabrics {
+            let warning = match &fabric.provenance {
+                Some(FabricProvenance::Unrecognized) => {
+                    fabric.provenance = None;
+                    unrecognized_provenance_warning(&fabric.name)
+                }
+                Some(p) if p.measurements_disagree() => measurements_warning(&fabric.name),
+                _ => continue,
+            };
+            tracing::warn!("{warning}");
+            warnings.push(warning);
+        }
+        warnings
+    }
+
+    /// Validates a freshly read project and resolves its relative paths against `directory`.
+    pub(crate) fn resolved_in(mut self, directory: &Path) -> Result<Self, String> {
+        let project = &mut self;
         validate_views(&project.saved_views)?;
         project.board_guides.validate()?;
-        let directory = path.parent().unwrap_or(Path::new("."));
         if project.avatar_path.is_relative() {
             project.avatar_path = directory.join(&project.avatar_path);
         }
@@ -709,7 +782,38 @@ impl FittingProject {
                 object.path = directory.join(&object.path);
             }
         }
-        Ok(project)
+        Ok(self)
+    }
+
+    /// Every file path the project refers to, for a `.fcraft` archive to rewrite.
+    pub(crate) fn file_paths_mut(&mut self) -> Vec<&mut PathBuf> {
+        let (avatar, mut others) = self.avatar_and_other_paths_mut();
+        others.insert(0, avatar);
+        others
+    }
+
+    /// The avatar's path, and every other file path the project refers to.
+    pub(crate) fn avatar_and_other_paths_mut(&mut self) -> (&mut PathBuf, Vec<&mut PathBuf>) {
+        let mut paths = Vec::new();
+        if let Some(background) = self.board_background.as_mut() {
+            paths.push(&mut background.path);
+        }
+        paths.extend(self.image_assets.iter_mut().map(|a| &mut a.path));
+        paths.extend(self.scene_objects.iter_mut().map(|o| &mut o.path));
+        if let Some(take) = self.animation_take.as_mut() {
+            paths.push(&mut take.path);
+        }
+        (&mut self.avatar_path, paths)
+    }
+
+    /// Every file path the project refers to, avatar first.
+    pub fn file_paths(&self) -> Vec<&Path> {
+        let mut paths = vec![self.avatar_path.as_path()];
+        paths.extend(self.board_background.as_ref().map(|b| b.path.as_path()));
+        paths.extend(self.image_assets.iter().map(|a| a.path.as_path()));
+        paths.extend(self.scene_objects.iter().map(|o| o.path.as_path()));
+        paths.extend(self.animation_take.as_ref().map(|t| t.path.as_path()));
+        paths
     }
     /// The avatar's surface as the cloth meets it, posed, without the scene's props; `None`
     /// when the avatar was deleted.
@@ -745,9 +849,12 @@ impl FittingProject {
             settings.validate()?;
         }
         let garment = Arc::new(self.template.compile()?);
-        if self.state.is_some()
-            && self.mesh_signature.as_ref() != Some(&mesh_signature(&self.template, &garment)?)
-        {
+        let signed = match (&self.state, &self.mesh_signature) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(_), Some(stored)) => signature_matches(&self.template, &garment, stored, true)?,
+        };
+        if !signed {
             return Err("Stale fitting cache: clear state and mesh_signature, then rebuild".into());
         }
         let mut surface = if self.avatar_removed {
@@ -833,7 +940,18 @@ impl FittingProject {
             next_dt: self.solver.dt,
         })
     }
+    /// Saves to `path`: a `.fcraft` archive or a loose JSON document with its `.assets`
+    /// folder, by extension. Either way FashionCraft identifiers only.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        if crate::fcraft::is_archive_path(path) {
+            crate::fcraft::save(self, path)
+        } else {
+            self.save_json(path)
+        }
+    }
+
+    /// Saves a loose JSON document at `path`, copying its files into `<file name>.assets`.
+    pub fn save_json(&self, path: &Path) -> Result<(), String> {
         if self.version != 1 {
             return Err("Unsupported fitting project version".into());
         }
@@ -841,7 +959,15 @@ impl FittingProject {
         if let Some(settings) = &self.simulation {
             settings.validate()?;
         }
+        // Files a `.fcraft` open extracted may have been removed since; they come back from
+        // the archive, checked against its hashes, before anything is copied.
+        crate::fcraft::restore_missing(self.file_paths())?;
         let mut copy = self.clone();
+        for fabric in &mut copy.template.fabrics {
+            if let Some(provenance) = fabric.provenance.as_mut() {
+                provenance.refresh_edited(&fabric.properties);
+            }
+        }
         let garment = copy.template.compile()?;
         copy.mesh_signature = if copy.state.is_some() {
             Some(mesh_signature(&copy.template, &garment)?)
@@ -893,7 +1019,40 @@ impl FittingProject {
     }
 }
 
-fn mesh_signature(template: &GarmentTemplate, g: &CompiledGarment) -> Result<String, String> {
+/// The signature of `template`'s physical data and its compiled mesh `g`, as saved next to a
+/// cached state.
+pub fn mesh_signature(template: &GarmentTemplate, g: &CompiledGarment) -> Result<String, String> {
+    mesh_signature_tagged(template, g, &template.format)
+}
+
+/// Whether `stored` is `template`'s signature. A loose JSON document (`legacy_tags`) may have
+/// been signed by an earlier build under a legacy template tag: the signature covers the
+/// serialized template, tag included, and loading maps the tag to the current one. A `.fcraft`
+/// archive has no legacy, so only the current tag counts there.
+pub fn signature_matches(
+    template: &GarmentTemplate,
+    g: &CompiledGarment,
+    stored: &str,
+    legacy_tags: bool,
+) -> Result<bool, String> {
+    if mesh_signature(template, g)? == stored {
+        return Ok(true);
+    }
+    if legacy_tags {
+        for tag in crate::garment::template::LEGACY_TEMPLATE_FORMATS {
+            if mesh_signature_tagged(template, g, tag)? == stored {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn mesh_signature_tagged(
+    template: &GarmentTemplate,
+    g: &CompiledGarment,
+    format: &str,
+) -> Result<String, String> {
     // Stable FNV-1a fingerprint, not a security/integrity hash.
     let mut hash = 0xcbf29ce484222325_u64;
     let mut append = |bytes: &[u8]| {
@@ -903,8 +1062,13 @@ fn mesh_signature(template: &GarmentTemplate, g: &CompiledGarment) -> Result<Str
         }
     };
     let mut physical_template = template.clone();
+    physical_template.format = format.into();
     physical_template.mirror_links.clear();
     physical_template.fabric_appearance.clear();
+    // Where a fabric's values came from is metadata: recording it keeps the saved drape.
+    for fabric in &mut physical_template.fabrics {
+        fabric.provenance = None;
+    }
     physical_template.archive.clear();
     physical_template.graphics.clear();
     physical_template.trims.clear();

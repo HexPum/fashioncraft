@@ -32,6 +32,7 @@ pub mod fabric_kit;
 pub mod fabrics;
 pub mod fbx_export;
 pub mod fbx_import;
+pub mod fcraft;
 pub mod fitting;
 pub mod garment;
 pub mod garment_spec;

@@ -577,7 +577,9 @@ pub type PaintedWeights = BTreeMap<usize, Vec<(String, f64)>>;
 pub struct Pose(pub BTreeMap<String, [f64; 3]>);
 
 /// Format tag of a pose saved on its own ([`Pose::to_file`]).
-pub const POSE_FILE_FORMAT: &str = "clothcraft-pose";
+pub const POSE_FILE_FORMAT: &str = "fashioncraft-pose";
+/// Tag written by earlier builds; such pose files still open. Never written.
+pub const LEGACY_POSE_FILE_FORMATS: &[&str] = &["clothcraft-pose"];
 
 #[derive(Serialize, Deserialize)]
 struct PoseFile {
@@ -607,7 +609,9 @@ impl Pose {
     pub fn from_file(text: &str) -> Result<Self, String> {
         let file: PoseFile =
             serde_json::from_str(text).map_err(|e| format!("Not a pose file: {e}"))?;
-        if file.format != POSE_FILE_FORMAT {
+        if file.format != POSE_FILE_FORMAT
+            && !LEGACY_POSE_FILE_FORMATS.contains(&file.format.as_str())
+        {
             return Err(format!("Not a pose file (format {:?})", file.format));
         }
         if file.version != 1 {

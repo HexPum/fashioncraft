@@ -365,7 +365,7 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         .iter()
         .all(|s| s.errors.is_empty() && s.a.iter().chain(&s.b).all(|r| r.errors.is_empty()));
     Ok(SewingAudit {
-        format: "clothcraft-sewing-audit",
+        format: "fashioncraft-sewing-audit",
         version: 1,
         geometry_basis: "compiled_material_rest_boundaries",
         valid,

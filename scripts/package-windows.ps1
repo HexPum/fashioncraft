@@ -211,8 +211,8 @@ if ($Verify) {
     $sessionOutput = Join-Path $verifyRoot 'session-output.jsonl'
     $sessionError = Join-Path $verifyRoot 'session-error.log'
     $requests = @(
-        '{"protocol":"clothcraft.authoring","protocolVersion":1,"requestId":"package-hello","payload":{"op":"hello"}}',
-        '{"protocol":"clothcraft.authoring","protocolVersion":1,"requestId":"package-snapshot","payload":{"op":"snapshot"}}'
+        '{"protocol":"fashioncraft.authoring","protocolVersion":1,"requestId":"package-hello","payload":{"op":"hello"}}',
+        '{"protocol":"fashioncraft.authoring","protocolVersion":1,"requestId":"package-snapshot","payload":{"op":"snapshot"}}'
     )
     [IO.File]::WriteAllText($sessionInput, ($requests -join "`n") + "`n", $utf8)
     # Start-Process -PassThru can lose a very fast child's exit code on
@@ -258,7 +258,7 @@ if ($Verify) {
     if ($responses.Count -ne 2) { throw 'Packaged session did not return exactly two JSON responses' }
     for ($i = 0; $i -lt 2; $i++) {
         $expectedId = @('package-hello', 'package-snapshot')[$i]
-        if ($responses[$i].ok -ne $true -or $responses[$i].protocol -ne 'clothcraft.authoring' -or
+        if ($responses[$i].ok -ne $true -or $responses[$i].protocol -ne 'fashioncraft.authoring' -or
             $responses[$i].protocolVersion -ne 1 -or $responses[$i].requestId -ne $expectedId) {
             throw "Invalid packaged session response: $expectedId"
         }

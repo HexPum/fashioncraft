@@ -96,7 +96,7 @@ fn the_saved_drape_keeps_its_signature_when_cutting_data_changes() {
     let dir = tempfile::tempdir().unwrap();
     let avatar = dir.path().join("avatar.obj");
     std::fs::write(&avatar, "v 10 0 -10\nv 11 0 -10\nv 10 1 -10\nf 1 2 3\n").unwrap();
-    let file = dir.path().join("garment.clothcraft");
+    let file = dir.path().join("garment.fashioncraft");
     let mut p = FittingProject::basic(GarmentKind::Tshirt, 0, avatar);
     p.template = GarmentTemplate::two_panel_demo();
     let mut state = p.template.compile().unwrap().initial_state;

@@ -85,6 +85,126 @@ pub struct Fabric {
     pub id: String,
     pub name: String,
     pub properties: FabricProperties,
+    /// Where the properties came from. Metadata only: physics never reads it and it does not
+    /// invalidate a saved drape. Absent means unknown (every older document). Read leniently:
+    /// provenance this build cannot read (a newer kind, a malformed value) becomes
+    /// [`FabricProvenance::Unrecognized`] instead of refusing the whole document.
+    #[serde(
+        default,
+        deserialize_with = "lenient_provenance",
+        skip_serializing_if = "provenance_is_unknown"
+    )]
+    pub provenance: Option<FabricProvenance>,
+}
+
+fn lenient_provenance<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<FabricProvenance>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.map(|v| FabricProvenance::deserialize(v).unwrap_or(FabricProvenance::Unrecognized)))
+}
+
+fn provenance_is_unknown(provenance: &Option<FabricProvenance>) -> bool {
+    matches!(provenance, None | Some(FabricProvenance::Unrecognized))
+}
+
+/// Where a fabric's physical values came from. The complete values always stay in
+/// [`Fabric::properties`]; this only records their origin. Fields this build does not know are
+/// ignored, so a later build can add some.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FabricProvenance {
+    /// Taken from the fabric library preset `preset` (an id of `fabrics::PRESETS`).
+    Preset {
+        preset: String,
+        /// The values differ from that preset's. Derived on save, never typed in.
+        #[serde(default)]
+        edited: bool,
+    },
+    /// Fitted from workshop measurements (`fabric_kit`).
+    Measured {
+        /// SHA-256 of the measurements' canonical JSON.
+        measurement_sha256: String,
+        /// The measurements themselves, so a file received without the sender's fabric library
+        /// still says what was measured and a later fit can be run again. Kept as recorded: the
+        /// stored properties stay authoritative and nothing refits on load. Absent in files
+        /// written before this field existed. `Measurements` denies unknown fields, so it is
+        /// part of the file format now: a new field needs a reader that accepts it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        measurements: Option<Box<crate::fabric_kit::Measurements>>,
+        /// SHA-256 of the fitted properties' canonical JSON, to tell later edits apart.
+        values_sha256: String,
+        /// The values differ from the fitted ones. Derived on save, never typed in.
+        #[serde(default)]
+        edited: bool,
+    },
+    /// Typed in by hand.
+    Custom,
+    /// Provenance this build cannot read, written by a newer one or damaged. Opening says so;
+    /// it is never written back, which leaves the fabric's source unknown.
+    #[serde(skip)]
+    Unrecognized,
+}
+
+/// Lowercase hex SHA-256 of `value`'s canonical JSON (serde_json's field order).
+pub fn canonical_sha256<T: Serialize>(value: &T) -> String {
+    use sha2::Digest;
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl FabricProvenance {
+    /// From preset `id` of the fabric library.
+    pub fn preset(id: &str) -> Self {
+        Self::Preset {
+            preset: id.into(),
+            edited: false,
+        }
+    }
+    /// From a fit of `measurements` that produced `properties`.
+    pub fn measured(
+        measurements: &crate::fabric_kit::Measurements,
+        properties: &FabricProperties,
+    ) -> Self {
+        Self::Measured {
+            measurement_sha256: canonical_sha256(measurements),
+            measurements: Some(Box::new(measurements.clone())),
+            values_sha256: canonical_sha256(properties),
+            edited: false,
+        }
+    }
+    /// Whether stored measurements no longer hash to `measurement_sha256` (edited by hand or
+    /// damaged). Provenance without measurements always agrees.
+    pub fn measurements_disagree(&self) -> bool {
+        matches!(
+            self,
+            Self::Measured {
+                measurement_sha256,
+                measurements: Some(m),
+                ..
+            } if canonical_sha256(m) != *measurement_sha256
+        )
+    }
+    /// Sets `edited` from `properties`: whether they still are the source's values. A preset
+    /// the library no longer has counts as edited.
+    pub fn refresh_edited(&mut self, properties: &FabricProperties) {
+        match self {
+            Self::Preset { preset, edited } => {
+                *edited = !crate::fabrics::PRESETS
+                    .iter()
+                    .any(|p| p.id == preset && p.properties() == *properties);
+            }
+            Self::Measured {
+                values_sha256,
+                edited,
+                ..
+            } => *edited = canonical_sha256(properties) != *values_sha256,
+            Self::Custom | Self::Unrecognized => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -469,14 +589,16 @@ pub struct ArchivedPieces {
     pub pieces: crate::authoring::clipboard::PatternClipboard,
 }
 
-/// Format tag of a native garment template.
-pub const TEMPLATE_FORMAT: &str = "clothcraft-template";
-/// Legacy tag written by early builds; kept so old files open (read as [`TEMPLATE_FORMAT`]).
-const LEGACY_TEMPLATE_FORMAT: &str = "marvelous-cloth-template";
+/// Format tag of a native garment template. Everything FashionCraft writes uses it.
+pub const TEMPLATE_FORMAT: &str = "fashioncraft-template";
+/// Tags written by earlier builds and by upstream ClothCraft. Loose JSON documents carrying one
+/// still open (read as [`TEMPLATE_FORMAT`]); nothing ever writes them, and a `.fcraft` archive
+/// carrying one is refused.
+pub const LEGACY_TEMPLATE_FORMATS: &[&str] = &["clothcraft-template", "marvelous-cloth-template"];
 
 fn template_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let tag = String::deserialize(d)?;
-    Ok(if tag == LEGACY_TEMPLATE_FORMAT {
+    Ok(if LEGACY_TEMPLATE_FORMATS.contains(&tag.as_str()) {
         TEMPLATE_FORMAT.into()
     } else {
         tag
@@ -1768,6 +1890,7 @@ impl GarmentTemplate {
                 id: "woven-demo".into(),
                 name: "Uncalibrated woven reference".into(),
                 properties,
+                provenance: None,
             }],
             panels: vec![
                 Panel {

@@ -6,7 +6,7 @@ Open the saved garment, reproduce the problem, then choose **Mark issue** on the
 
 Use the brush size slider, add an optional description, then **Export report**. The application creates a unique folder under `output/diagnostics/` and copies its full path to the clipboard. **Copy path** retrieves it again. The folder contains:
 
-- `project.clothcraft.json` and its adjacent avatar asset directory: editable geometry, materials, seams, the accepted positions/velocities and simulation settings.
+- `project.fashioncraft.json` and its adjacent avatar asset directory: editable geometry, materials, seams, the accepted positions/velocities and simulation settings.
 - `report.json`: the description, marked faces identified by panel and three material-space coordinates, per-face stretch, current/rest area ratio and minimum altitude, vertex velocities/masses/pins, fresh contact bounds and nearby contact counts; global seam gaps, the highest-extension, most compressed and most restricted faces. The count below one percent of rest area is diagnostic only; it does not affect simulation or certify intersections.
 - `README.txt`: replay instructions and scope.
 
@@ -21,7 +21,7 @@ The contact probe runs once during export, on CPU, using the existing solver's t
 The same probe can inspect a saved scene without opening a window or advancing physics:
 
 ```powershell
-cargo run --locked --no-default-features -j 2 --example issue_probe -- path/to/garment.clothcraft.json output/diagnostics
+cargo run --locked --no-default-features -j 2 --example issue_probe -- path/to/garment.fashioncraft.json output/diagnostics
 ```
 
 ## Commands beside the canvas
