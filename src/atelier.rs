@@ -1662,11 +1662,7 @@ impl Atelier {
         self.status = i18n::tr(ui_lang, "New arrangement · run to assemble the seams").into();
     }
     fn preset(&mut self, kind: GarmentKind) -> bool {
-        self.load(FittingProject::basic(
-            kind,
-            2,
-            self.project.avatar_path.clone(),
-        ))
+        self.load(FittingProject::basic_on_avatar_of(&self.project, kind, 2))
     }
     fn reset(&mut self) -> bool {
         let mut p = self.project.clone();

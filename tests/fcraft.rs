@@ -1267,6 +1267,69 @@ fn an_avatar_chosen_after_opening_is_saved_instead_of_the_original() {
     }
 }
 
+/// Drafting another garment on an opened project's avatar keeps what the open extracted: the
+/// avatar still lives there.
+#[test]
+fn a_garment_drafted_on_an_opened_avatar_still_saves_without_the_extracted_files() {
+    use fashioncraft::agent_headless::{HeadlessOptions, HeadlessSession};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.fcraft");
+    FittingProject::basic(
+        fashioncraft::garment::presets::GarmentKind::Tshirt,
+        0,
+        manifest_dir().join("assets/makehuman/mannequin.obj"),
+    )
+    .save(&file)
+    .unwrap();
+    let original = asset_entries(&file);
+    assert!(original.iter().any(|(n, _)| n.ends_with(".obj")));
+    for (tool, arguments) in [
+        (
+            "draft_garment",
+            serde_json::json!({"kind": "skirt", "mode": "replace"}),
+        ),
+        (
+            "garment_spec",
+            serde_json::json!({"kind": "dress", "mode": "replace"}),
+        ),
+    ] {
+        let root = dir.path().join(format!("root-{tool}"));
+        let source = dir.path().join(format!("{tool}-source.fcraft"));
+        fs::copy(&file, &source).unwrap();
+        let opened = fcraft::open_in(&source, &root).unwrap();
+        let before = opened.project.template.name.clone();
+        let (folder, avatar) = (opened.folder.clone(), opened.project.avatar_path.clone());
+        let options = HeadlessOptions {
+            documents_dir: dir.path().join("documents"),
+            work_dir: dir.path().join("work"),
+            sim_seconds_cap: 0.,
+            ..Default::default()
+        };
+        let mut session = HeadlessSession::new(opened.project, options).unwrap();
+        let result = session.call_tool(tool, &arguments);
+        assert_ne!(
+            session.project.template.name,
+            before,
+            "{tool}: {}",
+            result.joined_text()
+        );
+        assert_eq!(session.project.avatar_path, avatar, "{tool}");
+
+        // The folder still counts as in use.
+        let stale = fcraft::remove_stale_extractions(&root, std::time::Duration::ZERO);
+        assert_eq!(stale, 0, "{tool}");
+        // And the save needs neither it nor the archive.
+        if fs::remove_dir_all(&folder).is_err() {
+            fs::remove_dir_all(folder.join("assets")).unwrap();
+        }
+        fs::remove_file(&source).unwrap();
+        assert!(!avatar.exists());
+        let saved = dir.path().join(format!("{tool}.fcraft"));
+        session.project.save(&saved).unwrap();
+        assert_eq!(asset_entries(&saved), original, "{tool}");
+    }
+}
+
 #[test]
 fn a_recovery_snapshot_outlives_the_extraction_folder() {
     let dir = tempfile::tempdir().unwrap();

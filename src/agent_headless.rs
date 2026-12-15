@@ -2266,8 +2266,7 @@ impl HeadlessSession {
             let done = self.wear_over(template, word)?;
             return Ok(format!("Drafted a {word} (cm): {used}. {done}"));
         }
-        let mut project =
-            FittingProject::basic(GarmentKind::Tshirt, 2, self.project.avatar_path.clone());
+        let mut project = FittingProject::basic_on_avatar_of(&self.project, GarmentKind::Tshirt, 2);
         project.template = template;
         project.avatar_pose = self.project.avatar_pose.clone();
         project.scene_objects = self.project.scene_objects.clone();
@@ -2361,8 +2360,7 @@ impl HeadlessSession {
             let done = self.wear_over(built.template, spec.kind.word())?;
             return Ok(format!("{text}. {done}"));
         }
-        let mut project =
-            FittingProject::basic(GarmentKind::Tshirt, 2, self.project.avatar_path.clone());
+        let mut project = FittingProject::basic_on_avatar_of(&self.project, GarmentKind::Tshirt, 2);
         project.template = built.template;
         project.avatar_pose = self.project.avatar_pose.clone();
         project.scene_objects = self.project.scene_objects.clone();

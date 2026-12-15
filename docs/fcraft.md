@@ -383,6 +383,8 @@ Saving an opened archive:
   matches its SHA-256 is written back from those bytes. A save therefore needs neither the
   extracted files nor the source archive. A file is rehashed only when its size or modification
   time changed since it was last found intact.
+- A garment started or drafted on an opened project's avatar keeps those bytes and the folder's
+  lock: its avatar and props may still live there (`FittingProject::basic_on_avatar_of`).
 - Only the files of the extraction folder are restored. An avatar, image or prop the person
   chose after opening lives elsewhere and is saved as it is: the new file wins.
 - Memory: the kept bytes equal the archive's asset sizes, within the 512 MiB asset budget of one
@@ -499,6 +501,11 @@ that fixture is a genuine file with that tag. The checks run are recorded in `do
   typical project, at most the 512 MiB asset budget).
 - Extracted files removed while a project is open come back at its next save. Until then,
   anything that reads them (recompiling with the avatar) fails with the missing file's name.
+- Every extracted file is put back before a save, also one the project no longer uses. If the
+  session folder cannot be written (a full or read-only disk), the save fails with a message even
+  when nothing in it is needed; the previous file is untouched.
+- An extracted file edited in another program while the project is open is put back as it was at
+  the next save. To change an avatar, image or prop, choose the edited file in FashionCraft.
 - A deflate bomb is bounded by the 512 MiB asset budget of one open, not by a compression-ratio
   limit.
 - No in-place partial update: every save rewrites the whole archive.

@@ -703,6 +703,15 @@ impl FittingProject {
             opened_assets: None,
         }
     }
+    /// [`Self::basic`] on the avatar of `current`, for a garment that replaces the one there.
+    /// It keeps the assets a `.fcraft` open extracted: the avatar, and any prop the caller
+    /// carries over, may still be among them.
+    pub fn basic_on_avatar_of(current: &Self, kind: GarmentKind, subdivisions: u32) -> Self {
+        Self {
+            opened_assets: current.opened_assets.clone(),
+            ..Self::basic(kind, subdivisions, current.avatar_path.clone())
+        }
+    }
     /// The project at `path`: a `.fcraft` archive or a loose JSON document, by extension.
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::load_with_warnings(path).map(|(project, _)| project)

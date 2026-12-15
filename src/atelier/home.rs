@@ -109,11 +109,14 @@ impl Start {
 /// trousers take the default measurements here; the card drafts them from the avatar's own
 /// when it can (see [`Atelier::start_from_home`]).
 pub(super) fn project(start: Start, current: &FittingProject) -> Result<FittingProject, String> {
-    let avatar = current.avatar_path.clone();
+    let basic = |kind| FittingProject::basic_on_avatar_of(current, kind, 2);
     let mut project = match start {
-        Start::Empty => FittingProject::empty(avatar),
-        Start::Tshirt => FittingProject::basic(GarmentKind::Tshirt, 2, avatar),
-        Start::Dress => FittingProject::basic(GarmentKind::Dress, 2, avatar),
+        Start::Empty => FittingProject {
+            opened_assets: current.opened_assets.clone(),
+            ..FittingProject::empty(current.avatar_path.clone())
+        },
+        Start::Tshirt => basic(GarmentKind::Tshirt),
+        Start::Dress => basic(GarmentKind::Dress),
         Start::Skirt | Start::Trousers => {
             let template = if start == Start::Skirt {
                 presets::skirt(&Default::default(), 2)?
@@ -122,7 +125,7 @@ pub(super) fn project(start: Start, current: &FittingProject) -> Result<FittingP
             };
             FittingProject {
                 template,
-                ..FittingProject::basic(GarmentKind::Tshirt, 2, avatar)
+                ..basic(GarmentKind::Tshirt)
             }
         }
     };
@@ -590,6 +593,39 @@ mod tests {
             project(Start::Skirt, &current).unwrap().template.name,
             project(Start::Trousers, &current).unwrap().template.name
         );
+    }
+
+    /// The avatar of a project opened from a `.fcraft` lives among its extracted files: a
+    /// garment started on it saves without them, and without the archive.
+    #[test]
+    fn a_garment_started_on_an_opened_avatar_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.fcraft");
+        FittingProject::basic(GarmentKind::Tshirt, 0, mannequin())
+            .save(&file)
+            .unwrap();
+        let root = dir.path().join("root");
+        let opened = fashioncraft::fcraft::open_in(&file, &root).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        for start in [
+            Start::Empty,
+            Start::Tshirt,
+            Start::Dress,
+            Start::Skirt,
+            Start::Trousers,
+        ] {
+            let p = project(start, &opened.project).unwrap();
+            std::fs::remove_dir_all(opened.folder.join("assets")).unwrap();
+            assert!(!p.avatar_path.exists(), "{start:?}");
+            let saved = dir.path().join(format!("{start:?}.fcraft"));
+            p.save(&saved).unwrap();
+            let back = fashioncraft::fcraft::open_in(&saved, &root).unwrap();
+            assert_eq!(
+                std::fs::read(&back.project.avatar_path).unwrap(),
+                std::fs::read(mannequin()).unwrap(),
+                "{start:?}"
+            );
+        }
     }
 
     /// The recent list has each project once, newest first, and keeps the last few.

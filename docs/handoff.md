@@ -53,6 +53,7 @@ Implements [fcraft.md](fcraft.md), approved by the owner on 14 December 2026. No
   - A deflate bomb is bounded by the 512 MiB asset budget per open, not by a compression-ratio limit.
   - The Library's empty Garments shelf still says "(.json)": changing that string needs its Spanish and Chinese translations.
   - Assets are stored byte for byte, so metadata inside imported files (photo EXIF, exporter headers) travels with the archive.
+- **Garments started on an opened avatar** (15 December 2026): File > New, the Home starts, the presets, `draft_garment` and `garment_spec` with `replace` built the new project without the opened assets, so it could not be saved once the extracted files went away. They now go through `FittingProject::basic_on_avatar_of`. Tests: `a_garment_drafted_on_an_opened_avatar_still_saves_without_the_extracted_files` (failed before the fix) and `home::tests::a_garment_started_on_an_opened_avatar_keeps_its_files`.
 - **Verification (14 December 2026, macOS arm64, CPU only, on the final tree with assets kept in memory for saving (15 December); shared target with this worktree's own crate hash, `CARGO_INCREMENTAL=0`, `-j 2`, two test threads):**
   - `cargo fmt --all -- --check` and `cargo build --locked -j 2` pass.
   - CPU suite `cargo test --locked --no-default-features --no-fail-fast -j 2 -- --test-threads=2`: `216` test suites, `1342` passed, `0` failed, `4` ignored; `tests/fcraft.rs` 29/29. This is the no-GPU feature set, so the count differs from the default-feature totals of other entries.
