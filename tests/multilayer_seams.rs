@@ -1300,44 +1300,91 @@ fn ownership_shifted_self_cycle_and_cut_overflow_audit_parity() {
             .all(|s| s.errors.iter().any(|e| e.code == "overlapping_ownership"))
     );
 
-    // 2. Contractive shifted self-cycle hitting MAX_CUTS_PER_EDGE = 4096:
-    //    E0[0, 1] <-> E1[0, 1] <-> E2[0, 1] <-> E0[0, 0.999] (x -> 0.999 * x).
-    let mut contractive = multi_rect_template(&[
+    // 2. Contractive shifted self-cycle hitting MAX_CUTS_PER_EDGE = 4096 before the 10 um
+    //    co-refinement snap applies:
+    //    E0[0, 1] <-> E1[0, 1] <-> E2[0, 1] <-> E0[0, 0.9995] on L = 0.40 m (x -> 0.9995 * x).
+    //    Step k spacing is L * (1 - r) * r^k = 0.40 * 0.0005 * 0.9995^k = 200 * 0.9995^k um.
+    //    At k = 4096, spacing is 200 * 0.9995^4096 ≈ 25.8 um > 10 um (reaching 10 um would
+    //    take ln(0.05)/ln(0.9995) ≈ 5990 > 4096 cuts), so co-refinement overflows the budget.
+    let mut contractive_overflow = multi_rect_template(&[
         ("e0", 0.25, 0.40, 1, 1),
         ("e1", 0.25, 0.40, 1, 1),
         ("e2", 0.25, 0.40, 1, 1),
     ]);
-    contractive.seams.push(make_seam(
+    contractive_overflow.seams.push(make_seam(
         "c01",
         rect_ref("e0", Side::Right, [0.0, 1.0]),
         rect_ref("e1", Side::Right, [0.0, 1.0]),
         true,
     ));
-    contractive.seams.push(make_seam(
+    contractive_overflow.seams.push(make_seam(
         "c12",
         rect_ref("e1", Side::Right, [0.0, 1.0]),
         rect_ref("e2", Side::Right, [0.0, 1.0]),
         true,
     ));
-    contractive.seams.push(make_seam(
+    contractive_overflow.seams.push(make_seam(
         "c20",
         rect_ref("e2", Side::Right, [0.0, 1.0]),
-        rect_ref("e0", Side::Right, [0.0, 0.999]),
+        rect_ref("e0", Side::Right, [0.0, 0.9995]),
         true,
     ));
-    let overflow_err = contractive
+    let overflow_err = contractive_overflow
         .compile()
         .expect_err("contractive self-cycle exceeding MAX_CUTS_PER_EDGE must fail compile");
     assert!(
         overflow_err.contains("unbounded refinement"),
         "unexpected cut-overflow error: {overflow_err}"
     );
-    let overflow_audit = audit_report(&contractive).expect(
+    let overflow_audit = audit_report(&contractive_overflow).expect(
         "MAX_CUTS_PER_EDGE overflow in audit::report must return Ok(valid=false), NEVER Err",
     );
     assert!(!overflow_audit.valid);
     assert!(
         overflow_audit
+            .seams
+            .iter()
+            .all(|s| s.errors.iter().any(|e| e.code == "overlapping_ownership"))
+    );
+
+    // 3. Ratio 0.999 on L = 0.40 m:
+    //    Step k spacing is 0.40 * 0.001 * 0.999^k = 400 * 0.999^k um, which reaches the 10 um
+    //    co-refinement snap at k = ln(0.025)/ln(0.999) ≈ 3687 < 4096 cuts. Co-refinement
+    //    terminates within budget, and Rule 4 still rejects the cycle as shifted onto itself.
+    let mut contractive_snapped = multi_rect_template(&[
+        ("e0", 0.25, 0.40, 1, 1),
+        ("e1", 0.25, 0.40, 1, 1),
+        ("e2", 0.25, 0.40, 1, 1),
+    ]);
+    contractive_snapped.seams.push(make_seam(
+        "c01",
+        rect_ref("e0", Side::Right, [0.0, 1.0]),
+        rect_ref("e1", Side::Right, [0.0, 1.0]),
+        true,
+    ));
+    contractive_snapped.seams.push(make_seam(
+        "c12",
+        rect_ref("e1", Side::Right, [0.0, 1.0]),
+        rect_ref("e2", Side::Right, [0.0, 1.0]),
+        true,
+    ));
+    contractive_snapped.seams.push(make_seam(
+        "c20",
+        rect_ref("e2", Side::Right, [0.0, 1.0]),
+        rect_ref("e0", Side::Right, [0.0, 0.999]),
+        true,
+    ));
+    let snapped_err = contractive_snapped
+        .compile()
+        .expect_err("0.999 contractive self-cycle on 0.40 m must still fail compile");
+    assert!(
+        snapped_err.contains("Transitive seam cycle shifts a boundary onto itself"),
+        "unexpected 0.999 contractive self-cycle error: {snapped_err}"
+    );
+    let snapped_audit = audit_report(&contractive_snapped).unwrap();
+    assert!(!snapped_audit.valid);
+    assert!(
+        snapped_audit
             .seams
             .iter()
             .all(|s| s.errors.iter().any(|e| e.code == "overlapping_ownership"))
@@ -1350,7 +1397,7 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
     let assert_both_reject = |label: &str, t: &GarmentTemplate| {
         assert!(
             t.compile().is_err(),
-            "{label}: compile() must reject conflict even when inactive/deactivated/unzipped"
+            "{label}: compile() must reject conflict even when unzipped"
         );
         let audit = audit_report(t).expect("audit::report must return Ok");
         assert!(
@@ -1364,6 +1411,38 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
                 .any(|s| s.errors.iter().any(|e| e.code == "overlapping_ownership")),
             "{label}: audit must emit overlapping_ownership"
         );
+    };
+
+    // Helper: assert compile() succeeds AND audit::report() returns Ok(valid=true) with
+    // non-fatal `inactive_overlapping_ownership` warnings naming each expected suppressed seam.
+    let assert_suppressed_warns = |label: &str, t: &GarmentTemplate, expected_seams: &[&str]| {
+        t.compile().unwrap_or_else(|e| {
+            panic!("{label}: suppressed conflict must keep opening/compiling: {e}")
+        });
+        let audit = audit_report(t).expect("audit::report must return Ok");
+        assert!(
+            audit.valid,
+            "{label}: audit::report() must report valid=true (parity with compile())"
+        );
+        let warnings: Vec<_> = audit
+            .warnings
+            .iter()
+            .filter(|w| w.code == "inactive_overlapping_ownership")
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            expected_seams.len(),
+            "{label}: expected {} inactive_overlapping_ownership warning(s), got {:?}",
+            expected_seams.len(),
+            warnings
+        );
+        for seam_id in expected_seams {
+            assert!(
+                warnings.iter().any(|w| w.message.contains(seam_id)),
+                "{label}: expected warning naming {seam_id}, got {:?}",
+                warnings
+            );
+        }
     };
 
     // Case A: Same-pair conflict on an inactive seam, deactivated panel (sewing: true),
@@ -1388,13 +1467,12 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
 
     let mut dup_inactive = base_dup();
     dup_inactive.inactive_seams.insert("s1".into());
-    assert_both_reject("dup_inactive", &dup_inactive);
+    assert_suppressed_warns("dup_inactive", &dup_inactive, &["s1"]);
 
-    // Inactive-vs-inactive conflict (previously missed by front 1's active-only check!).
     let mut dup_both_inactive = base_dup();
     dup_both_inactive.inactive_seams.insert("s0".into());
     dup_both_inactive.inactive_seams.insert("s1".into());
-    assert_both_reject("dup_both_inactive", &dup_both_inactive);
+    assert_suppressed_warns("dup_both_inactive", &dup_both_inactive, &["s0", "s1"]);
 
     let deactivate_panel = |t: &GarmentTemplate, panel_id: &str| -> GarmentTemplate {
         let mut geom = t.clone();
@@ -1415,7 +1493,7 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
     };
 
     let dup_deactivated = deactivate_panel(&base_dup(), "partner");
-    assert_both_reject("dup_deactivated", &dup_deactivated);
+    assert_suppressed_warns("dup_deactivated", &dup_deactivated, &["s0", "s1"]);
 
     let mut dup_zipper_open = base_dup();
     dup_zipper_open.seam_zippers.insert(
@@ -1459,10 +1537,10 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
 
     let mut chain9_inactive = build_chain9();
     chain9_inactive.inactive_seams.insert("ch-7".into());
-    assert_both_reject("chain9_inactive", &chain9_inactive);
+    assert_suppressed_warns("chain9_inactive", &chain9_inactive, &["ch-7"]);
 
     let chain9_deactivated = deactivate_panel(&build_chain9(), "c8");
-    assert_both_reject("chain9_deactivated", &chain9_deactivated);
+    assert_suppressed_warns("chain9_deactivated", &chain9_deactivated, &["ch-7"]);
 
     let mut chain9_zipper = build_chain9();
     chain9_zipper.seam_zippers.insert(
@@ -1504,7 +1582,7 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
 
     let mut sh_inactive = build_shifted();
     sh_inactive.inactive_seams.insert("sh2".into());
-    assert_both_reject("shifted_inactive", &sh_inactive);
+    assert_suppressed_warns("shifted_inactive", &sh_inactive, &["sh2"]);
 
     let mut sh_zipper = build_shifted();
     sh_zipper.seam_zippers.insert(
@@ -1647,4 +1725,453 @@ fn ownership_redundant_unshifted_cycle_warning_dedup_and_torn_handling() {
     let audit_in = audit_report(&inactive).unwrap();
     assert!(audit_in.valid);
     assert_eq!(audit_in.warnings.len(), 1);
+}
+
+#[test]
+fn co_refinement_alternating_zipper_sub_micrometre_rounding_passes_at_two_mesh_sizes() {
+    // Shell S (120 mm) sewn to facing F (125 mm, ease allowed). Zipper tape Z (120 mm) is sewn
+    // in consecutive intervals alternating between S and F, with 0.25 um of rounding mismatch
+    // at each transition so S's cut mapped through S-F lands 0.25 um past F's cut.
+    let l_s = 0.120;
+    let l_f = 0.125;
+    let mismatch_m = 0.25e-6;
+    let df = mismatch_m / l_f;
+    let z1 = 1.0 / 3.0;
+    let z2 = 2.0 / 3.0;
+
+    for ny in [2usize, 25usize] {
+        let mut t = multi_rect_template(&[
+            ("shell", 0.10, l_s, 2, ny),
+            ("facing", 0.10, l_f, 2, ny),
+            ("zipper", 0.04, l_s, 1, ny),
+        ]);
+        t.seams.push(make_seam(
+            "shell-facing",
+            rect_ref("shell", Side::Right, [0.0, 1.0]),
+            rect_ref("facing", Side::Left, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-0",
+            rect_ref("zipper", Side::Right, [0.0, z1]),
+            rect_ref("shell", Side::Right, [0.0, z1]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-1",
+            rect_ref("zipper", Side::Right, [z1, z2]),
+            rect_ref("facing", Side::Left, [z1 - df, z2 + df]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-2",
+            rect_ref("zipper", Side::Right, [z2, 1.0]),
+            rect_ref("shell", Side::Right, [z2, 1.0]),
+            true,
+        ));
+
+        let compiled = t.compile().unwrap_or_else(|e| {
+            panic!("alternating zipper with 0.25 um rounding must compile at ny={ny}: {e}")
+        });
+        assert_eq!(compiled.seams.len(), 4);
+        assert!(
+            !compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("Redundant seam cycle")),
+            "alternating zipper is not a cycle (ny={ny}): {:?}",
+            compiled.warnings
+        );
+
+        let audit = audit_report(&t).unwrap();
+        assert!(
+            audit.valid,
+            "alternating zipper with 0.25 um rounding must audit valid at ny={ny}: {:?}",
+            audit.seams
+        );
+        assert!(
+            audit.warnings.is_empty(),
+            "unexpected audit warnings at ny={ny}: {:?}",
+            audit.warnings
+        );
+    }
+}
+
+#[test]
+fn co_refinement_closed_three_edge_cycle_sub_micrometre_mismatch_compiles_with_one_warning() {
+    // Three 0.40 m edges sewn in a closed cycle over their full length with 0.25 um mismatch on
+    // the closing seam: must snap cleanly (not hit MAX_CUTS_PER_EDGE) and compile as a redundant
+    // unshifted cycle with its single deduplicated warning.
+    let len = 0.40;
+    let mismatch = 0.25e-6 / len;
+    let expected_msg =
+        "Redundant seam cycle (c01, c12, c20) adds stiffness; star topology is recommended";
+
+    for (label, subdivisions) in [("coarse-1", [1usize, 1, 1]), ("mixed-3-4-5", [3, 4, 5])] {
+        let mut t = multi_rect_template(&[
+            ("e0", 0.25, len, 1, subdivisions[0]),
+            ("e1", 0.25, len, 1, subdivisions[1]),
+            ("e2", 0.25, len, 1, subdivisions[2]),
+        ]);
+        t.seams.push(make_seam(
+            "c01",
+            rect_ref("e0", Side::Right, [0.0, 1.0]),
+            rect_ref("e1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c12",
+            rect_ref("e1", Side::Right, [0.0, 1.0]),
+            rect_ref("e2", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c20",
+            rect_ref("e2", Side::Right, [0.0, 1.0]),
+            rect_ref("e0", Side::Right, [0.0, 1.0 - mismatch]),
+            true,
+        ));
+
+        let compiled = t.compile().unwrap_or_else(|e| {
+            panic!("{label}: 3-edge cycle with 0.25 um mismatch must compile: {e}")
+        });
+        assert!(
+            compiled.warnings.iter().any(|w| w == expected_msg),
+            "{label}: expected single redundant-cycle warning, got {:?}",
+            compiled.warnings
+        );
+        assert_eq!(
+            compiled
+                .warnings
+                .iter()
+                .filter(|w| w.contains("Redundant seam cycle"))
+                .count(),
+            1,
+            "{label}: redundant-cycle warning must be deduplicated"
+        );
+
+        let audit = audit_report(&t).unwrap();
+        assert!(audit.valid, "{label}: audit must be valid");
+        assert_eq!(audit.warnings.len(), 1, "{label}: {:?}", audit.warnings);
+        assert_eq!(audit.warnings[0].code, "redundant_seam_cycle");
+        assert_eq!(audit.warnings[0].message, expected_msg);
+    }
+}
+
+#[test]
+fn co_refinement_shifts_between_10um_and_1mm_and_above_1mm_are_rejected() {
+    // 1. Real shift of 1 mm on a 0.40 m 3-edge cycle: still rejected as a shifted self-cycle.
+    let len = 0.40;
+    let shift_1mm = 1e-3 / len;
+    let mut cycle_1mm = multi_rect_template(&[
+        ("e0", 0.25, len, 1, 2),
+        ("e1", 0.25, len, 1, 2),
+        ("e2", 0.25, len, 1, 2),
+    ]);
+    cycle_1mm.seams.push(make_seam(
+        "s01",
+        rect_ref("e0", Side::Right, [0.0, 1.0 - shift_1mm]),
+        rect_ref("e1", Side::Right, [shift_1mm, 1.0]),
+        true,
+    ));
+    cycle_1mm.seams.push(make_seam(
+        "s12",
+        rect_ref("e1", Side::Right, [shift_1mm, 1.0]),
+        rect_ref("e2", Side::Right, [shift_1mm, 1.0]),
+        true,
+    ));
+    cycle_1mm.seams.push(make_seam(
+        "s20",
+        rect_ref("e2", Side::Right, [shift_1mm, 1.0]),
+        rect_ref("e0", Side::Right, [shift_1mm, 1.0]),
+        true,
+    ));
+    let err_1mm = cycle_1mm
+        .compile()
+        .expect_err("1 mm shifted self-cycle must be rejected");
+    assert!(
+        err_1mm.contains("shifts a boundary onto itself"),
+        "unexpected 1 mm shift error: {err_1mm}"
+    );
+    let audit_1mm = audit_report(&cycle_1mm).unwrap();
+    assert!(!audit_1mm.valid);
+
+    // 2. Intermediate shift strictly above 10 um (50 um) — does NOT snap:
+    //    (a) Alternating zipper with 50 um overlap -> rejected as shifted self-cycle.
+    let l_s = 0.120;
+    let l_f = 0.125;
+    let df_50um = 50e-6 / l_f;
+    let mut zip_50um = multi_rect_template(&[
+        ("shell", 0.10, l_s, 2, 5),
+        ("facing", 0.10, l_f, 2, 5),
+        ("zipper", 0.04, l_s, 1, 5),
+    ]);
+    zip_50um.seams.push(make_seam(
+        "shell-facing",
+        rect_ref("shell", Side::Right, [0.0, 1.0]),
+        rect_ref("facing", Side::Left, [0.0, 1.0]),
+        true,
+    ));
+    zip_50um.seams.push(make_seam(
+        "zip-0",
+        rect_ref("zipper", Side::Right, [0.0, 0.5]),
+        rect_ref("shell", Side::Right, [0.0, 0.5]),
+        true,
+    ));
+    zip_50um.seams.push(make_seam(
+        "zip-1",
+        rect_ref("zipper", Side::Right, [0.5, 1.0]),
+        rect_ref("facing", Side::Left, [0.5 - df_50um, 1.0]),
+        true,
+    ));
+    let err_zip_50 = zip_50um
+        .compile()
+        .expect_err("50 um zipper overlap must be rejected (exceeds 10 um snap)");
+    assert!(
+        err_zip_50.contains("shifts a boundary onto itself"),
+        "unexpected 50 um zipper error: {err_zip_50}"
+    );
+    assert!(!audit_report(&zip_50um).unwrap().valid);
+
+    //    (b) Non-contractive 50 um shift on a 0.10 m edge (0.10 / 50e-6 = 2000 < 4096 cuts) ->
+    //        converges within budget and is rejected as a shifted self-cycle.
+    let shift_50um = 50e-6 / 0.10;
+    let mut trans_50um = multi_rect_template(&[
+        ("e0", 0.10, 0.10, 1, 1),
+        ("e1", 0.10, 0.10, 1, 1),
+        ("e2", 0.10, 0.10, 1, 1),
+    ]);
+    trans_50um.seams.push(make_seam(
+        "t01",
+        rect_ref("e0", Side::Right, [0.0, 1.0 - shift_50um]),
+        rect_ref("e1", Side::Right, [shift_50um, 1.0]),
+        true,
+    ));
+    trans_50um.seams.push(make_seam(
+        "t12",
+        rect_ref("e1", Side::Right, [shift_50um, 1.0]),
+        rect_ref("e2", Side::Right, [shift_50um, 1.0]),
+        true,
+    ));
+    trans_50um.seams.push(make_seam(
+        "t20",
+        rect_ref("e2", Side::Right, [shift_50um, 1.0]),
+        rect_ref("e0", Side::Right, [shift_50um, 1.0]),
+        true,
+    ));
+    let err_trans_50 = trans_50um
+        .compile()
+        .expect_err("50 um translation cycle on 0.10 m edge must be rejected");
+    assert!(
+        err_trans_50.contains("shifts a boundary onto itself"),
+        "unexpected 50 um translation error: {err_trans_50}"
+    );
+    assert!(!audit_report(&trans_50um).unwrap().valid);
+
+    //    (c) Contractive 50 um mismatch on a 0.40 m edge (r = 0.999875; decay from 50 um to
+    //        10 um takes ln(0.2)/ln(0.999875) ≈ 12,875 > 4,096 cuts) -> rejected as unbounded
+    //        refinement with compile/audit parity.
+    let mut contr_50um = multi_rect_template(&[
+        ("e0", 0.25, 0.40, 1, 1),
+        ("e1", 0.25, 0.40, 1, 1),
+        ("e2", 0.25, 0.40, 1, 1),
+    ]);
+    contr_50um.seams.push(make_seam(
+        "c01",
+        rect_ref("e0", Side::Right, [0.0, 1.0]),
+        rect_ref("e1", Side::Right, [0.0, 1.0]),
+        true,
+    ));
+    contr_50um.seams.push(make_seam(
+        "c12",
+        rect_ref("e1", Side::Right, [0.0, 1.0]),
+        rect_ref("e2", Side::Right, [0.0, 1.0]),
+        true,
+    ));
+    contr_50um.seams.push(make_seam(
+        "c20",
+        rect_ref("e2", Side::Right, [0.0, 1.0]),
+        rect_ref("e0", Side::Right, [0.0, 1.0 - 50e-6 / 0.40]),
+        true,
+    ));
+    let err_contr_50 = contr_50um
+        .compile()
+        .expect_err("50 um contractive cycle on 0.40 m edge must exceed cut budget");
+    assert!(
+        err_contr_50.contains("unbounded refinement"),
+        "unexpected 50 um contractive error: {err_contr_50}"
+    );
+    assert!(!audit_report(&contr_50um).unwrap().valid);
+}
+
+#[test]
+fn inactive_and_deactivated_duplicate_seams_routes_a_and_b_open_and_block_reactivation() {
+    // Route A: two panels A, B; s1 (A.top<->B.top), s2 (A.bottom<->B.bottom);
+    // SetSeamsActive s1 false; SewChain seam Some("s1") onto A.bottom<->B.bottom
+    // (once full [0, 1], once partial [0.6, 1.0]).
+    for range in [[0.0, 1.0], [0.6, 1.0]] {
+        let mut base = multi_rect_template(&[("A", 0.30, 0.40, 2, 2), ("B", 0.30, 0.40, 2, 2)]);
+        base.seams.push(make_seam(
+            "s1",
+            rect_ref("A", Side::Top, [0.0, 1.0]),
+            rect_ref("B", Side::Top, [0.0, 1.0]),
+            false,
+        ));
+        base.seams.push(make_seam(
+            "s2",
+            rect_ref("A", Side::Bottom, [0.0, 1.0]),
+            rect_ref("B", Side::Bottom, [0.0, 1.0]),
+            false,
+        ));
+
+        let off = authoring::apply(
+            &base,
+            Command::SetSeamsActive {
+                seams: vec!["s1".into()],
+                active: false,
+            },
+        )
+        .expect("deactivating s1 must succeed");
+
+        let edited = authoring::apply(
+            &off.template,
+            Command::SewChain {
+                seam: Some("s1".into()),
+                a: vec![rect_ref("A", Side::Bottom, range)],
+                b: vec![rect_ref("B", Side::Bottom, range)],
+                reverse: false,
+                ease: true,
+            },
+        )
+        .unwrap_or_else(|e| {
+            panic!("Route A (range={range:?}): editing inactive s1 onto s2 must succeed: {e}")
+        });
+
+        let saved_json = serde_json::to_string(&edited.template).unwrap();
+        let reloaded: GarmentTemplate = serde_json::from_str(&saved_json).unwrap();
+        let compiled = reloaded.compile().unwrap_or_else(|e| {
+            panic!("Route A (range={range:?}): reloaded template must compile: {e}")
+        });
+        assert_eq!(compiled.seams.len(), 1);
+        assert_eq!(compiled.seams[0].id, "s2");
+
+        let audit = audit_report(&reloaded).unwrap();
+        assert!(
+            audit.valid,
+            "Route A (range={range:?}): audit must be valid"
+        );
+        assert_eq!(
+            audit.warnings.len(),
+            1,
+            "Route A (range={range:?}): expected exactly one warning for s1, got {:?}",
+            audit.warnings
+        );
+        assert_eq!(audit.warnings[0].code, "inactive_overlapping_ownership");
+        assert!(
+            audit.warnings[0].message.contains("s1"),
+            "Route A (range={range:?}): warning must name s1: {}",
+            audit.warnings[0].message
+        );
+
+        let before_reactivate_json = serde_json::to_string(&reloaded).unwrap();
+        let err = authoring::apply(
+            &reloaded,
+            Command::SetSeamsActive {
+                seams: vec!["s1".into()],
+                active: true,
+            },
+        )
+        .err()
+        .expect("Route A: reactivating duplicate s1 must fail");
+        assert!(
+            err.contains("Overlapping seam ownership"),
+            "Route A (range={range:?}): unexpected reactivation error: {err}"
+        );
+        assert_eq!(
+            serde_json::to_string(&reloaded).unwrap(),
+            before_reactivate_json,
+            "Route A (range={range:?}): failed reactivation must leave template unchanged"
+        );
+    }
+
+    // Route B: A, B sewn by s1 (A.right<->B.left); prepare_deactivate_edit(B, sewing: true);
+    // Sew A.right<->B.left (full [0, 1] and partial [0.6, 1.0]).
+    for range in [[0.0, 1.0], [0.6, 1.0]] {
+        let mut base = multi_rect_template(&[("A", 0.30, 0.40, 2, 2), ("B", 0.30, 0.40, 2, 2)]);
+        base.seams.push(make_seam(
+            "s1",
+            rect_ref("A", Side::Right, [0.0, 1.0]),
+            rect_ref("B", Side::Left, [0.0, 1.0]),
+            false,
+        ));
+        let base_compiled = base.compile().unwrap();
+        let (deact, _) = authoring::prepare_deactivate_edit(
+            &base,
+            &base_compiled,
+            &base_compiled.initial_state,
+            &["B".to_string()],
+            true,
+            true,
+        )
+        .expect("deactivating B with sewing must succeed");
+
+        let sewn = authoring::apply(
+            &deact.template,
+            Command::Sew {
+                a: rect_ref("A", Side::Right, range),
+                b: rect_ref("B", Side::Left, range),
+                reverse: false,
+                ease: true,
+            },
+        )
+        .unwrap_or_else(|e| {
+            panic!("Route B (range={range:?}): sewing onto deactivated B must succeed: {e}")
+        });
+
+        let saved_json = serde_json::to_string(&sewn.template).unwrap();
+        let reloaded: GarmentTemplate = serde_json::from_str(&saved_json).unwrap();
+        let compiled = reloaded.compile().unwrap_or_else(|e| {
+            panic!("Route B (range={range:?}): reloaded template must compile: {e}")
+        });
+        assert!(compiled.seams.is_empty());
+
+        let audit = audit_report(&reloaded).unwrap();
+        assert!(
+            audit.valid,
+            "Route B (range={range:?}): audit must be valid"
+        );
+        assert_eq!(
+            audit.warnings.len(),
+            2,
+            "Route B (range={range:?}): expected one warning per suppressed conflicting seam, got {:?}",
+            audit.warnings
+        );
+        assert!(
+            audit
+                .warnings
+                .iter()
+                .all(|w| w.code == "inactive_overlapping_ownership")
+        );
+
+        let before_reactivate_json = serde_json::to_string(&reloaded).unwrap();
+        let err = authoring::prepare_deactivate_edit(
+            &reloaded,
+            &compiled,
+            &compiled.initial_state,
+            &["B".to_string()],
+            false,
+            false,
+        )
+        .err()
+        .expect("Route B: reactivating panel B with duplicate seams must fail");
+        assert!(
+            err.contains("Overlapping seam ownership"),
+            "Route B (range={range:?}): unexpected reactivation error: {err}"
+        );
+        assert_eq!(
+            serde_json::to_string(&reloaded).unwrap(),
+            before_reactivate_json,
+            "Route B (range={range:?}): failed reactivation must leave template unchanged"
+        );
+    }
 }

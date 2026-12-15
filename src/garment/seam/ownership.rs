@@ -71,16 +71,16 @@ impl OwnershipReport {
 
 fn sanitized_knots(notches: &[[f64; 2]]) -> Vec<[f64; 2]> {
     let mut knots = Vec::with_capacity(notches.len() + 2);
-    knots.push([0.0, 0.0]);
-    for knot in notches {
-        if (0..2).any(|i| {
-            !knot[i].is_finite()
-                || knot[i] <= knots.last().unwrap()[i] + 1e-9
-                || knot[i] >= 1.0 - 1e-9
-        }) {
+    let mut prev = [0.0, 0.0];
+    knots.push(prev);
+    for &knot in notches {
+        if (0..2)
+            .any(|i| !knot[i].is_finite() || knot[i] <= prev[i] + 1e-9 || knot[i] >= 1.0 - 1e-9)
+        {
             return vec![[0.0, 0.0], [1.0, 1.0]];
         }
-        knots.push(*knot);
+        knots.push(knot);
+        prev = knot;
     }
     knots.push([1.0, 1.0]);
     knots
@@ -403,7 +403,10 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         return report;
     }
 
-    let (links, eps_alpha) = extract_edge_links(&active_curves);
+    let extracted = extract_edge_links(&active_curves);
+    let links = extracted.links;
+    let eps_alpha = extracted.eps_alpha;
+    let snap_alpha = extracted.snap_alpha;
     let overlapping_edges = find_overlapping_edges(&links, &eps_alpha);
     if overlapping_edges.is_empty() {
         return report;
@@ -487,7 +490,13 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
     }
 
     // Rule 3 (global 1D transitive layer cap) & Rule 4 (shifted self-cycles and MAX_CUTS_PER_EDGE).
-    let corefined = co_refine_1d(&links, &eps_alpha, &overlapping_edges, MAX_CUTS_PER_EDGE);
+    let corefined = co_refine_1d(
+        &links,
+        &eps_alpha,
+        &snap_alpha,
+        &overlapping_edges,
+        MAX_CUTS_PER_EDGE,
+    );
     for &(pos, leaf_idx, is_b) in &corefined.overflow_participants {
         let seam = &seams[pos];
         if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
@@ -497,7 +506,7 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         }
     }
 
-    let components = build_1d_components(&links, &eps_alpha, &corefined, false);
+    let components = build_1d_components(&links, &eps_alpha, &snap_alpha, &corefined, false);
     let seam_ids: Vec<&str> = seams.iter().map(|s| s.id).collect();
     for comp in &components {
         // Rule 4: shifted self-cycle (duplicate canonical mesh edge in one transitive 1D component).
@@ -535,8 +544,12 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         }
 
         // Valid component: detect static redundant unshifted seam cycles for audit warnings.
-        for cycle in extract_cycle_seam_sets(comp, &seam_ids) {
-            report.redundant_cycles.insert(cycle);
+        // A valid redundant cycle over distinct boundaries requires at least 3 distinct sub-edges;
+        // parallel seams between 2 sub-edges are a Rule 2 duplicate conflict, not a valid cycle.
+        if comp.sub_edges.len() >= 3 {
+            for cycle in extract_cycle_seam_sets(comp, &seam_ids) {
+                report.redundant_cycles.insert(cycle);
+            }
         }
     }
 
@@ -552,8 +565,10 @@ pub(crate) fn closed_redundant_cycles(
     if active_seams.len() < 2 {
         return BTreeSet::new();
     }
-    let (all_links, eps_alpha) = extract_edge_links(active_seams);
-    let closed_links: Vec<_> = all_links.into_iter().filter(|l| l.closed).collect();
+    let extracted = extract_edge_links(active_seams);
+    let closed_links: Vec<_> = extracted.links.into_iter().filter(|l| l.closed).collect();
+    let eps_alpha = extracted.eps_alpha;
+    let snap_alpha = extracted.snap_alpha;
     let overlapping_edges = find_overlapping_edges(&closed_links, &eps_alpha);
     if overlapping_edges.is_empty() {
         return BTreeSet::new();
@@ -561,10 +576,11 @@ pub(crate) fn closed_redundant_cycles(
     let corefined = co_refine_1d(
         &closed_links,
         &eps_alpha,
+        &snap_alpha,
         &overlapping_edges,
         MAX_CUTS_PER_EDGE,
     );
-    let components = build_1d_components(&closed_links, &eps_alpha, &corefined, true);
+    let components = build_1d_components(&closed_links, &eps_alpha, &snap_alpha, &corefined, true);
     let mut cycles = BTreeSet::new();
     for comp in &components {
         for cycle in extract_cycle_seam_sets(comp, seam_ids) {

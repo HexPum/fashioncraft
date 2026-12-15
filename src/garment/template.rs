@@ -1820,6 +1820,7 @@ impl GarmentTemplate {
         };
         struct PreparedSeam {
             seam_idx: usize,
+            is_suppressed: bool,
             is_active: bool,
             closed: f64,
             valid_refs: Vec<(super::seam::BoundaryKey, [f64; 2])>,
@@ -1833,9 +1834,9 @@ impl GarmentTemplate {
                 return Err("Sewing side needs 1..128 segments".into());
             }
             let closed = self.seam_zippers.get(&spec.id).map_or(1., |z| z.closed);
-            let is_active = !spec.references().any(|r| unsewn.contains(r.panel.as_str()))
-                && !self.inactive_seams.contains(&spec.id)
-                && closed > 1e-9;
+            let is_suppressed = spec.references().any(|r| unsewn.contains(r.panel.as_str()))
+                || self.inactive_seams.contains(&spec.id);
+            let is_active = !is_suppressed && closed > 1e-9;
             let mut valid_refs = Vec::new();
             let mut a_keys = Vec::new();
             let mut b_keys = Vec::new();
@@ -1860,10 +1861,14 @@ impl GarmentTemplate {
                     b_keys.reverse();
                 }
                 Some((a_curve, b_curve))
+            } else if is_suppressed {
+                // Inactive seams and seams touching panels deactivated with `sewing: true` stay in
+                // the document without entering fatal ownership rules (Rules 1–4); reactivating
+                // them re-runs validation and rejects any conflict transactionally.
+                None
             } else {
-                // Inactive seams, seams on panels deactivated with `sewing: true`, and fully
-                // open zippers emit no compiled stitches, but still participate in structural
-                // ownership validation over `[0, 1]` whenever their curves build cleanly.
+                // Fully open zippers emit no compiled stitches, but still participate in fatal
+                // structural ownership validation over `[0, 1]` whenever their curves build cleanly.
                 let mut a_parts = Vec::with_capacity(1 + spec.a_tail.len());
                 let mut a_ok = true;
                 for r in spec.side(false) {
@@ -1913,6 +1918,7 @@ impl GarmentTemplate {
             };
             prepared_seams.push(PreparedSeam {
                 seam_idx,
+                is_suppressed,
                 is_active,
                 closed,
                 valid_refs,
@@ -1923,6 +1929,7 @@ impl GarmentTemplate {
         }
         let ownership_inputs: Vec<super::seam::OwnershipSeam<'_>> = prepared_seams
             .iter()
+            .filter(|prep| !prep.is_suppressed)
             .map(|prep| {
                 let spec = &self.seams[prep.seam_idx];
                 super::seam::OwnershipSeam {

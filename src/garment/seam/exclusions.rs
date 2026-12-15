@@ -15,6 +15,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 pub(crate) const EPS: f64 = 1e-12;
 const MAX_EPS_ALPHA: f64 = 1e-4;
+/// Physical rest-length snap tolerance (10 µm, matching `EPS_SNAP_M`) applied in 1D
+/// co-refinement (`build_initial_cuts`, `co_refine_1d`, `build_1d_components`) so
+/// sub-micrometre rounding in authored or imported seam ranges does not create sliver
+/// sub-intervals or false shifted self-cycles. Does not alter `eps_alpha` in Rules 1–2
+/// or `find_overlapping_edges`.
+pub(crate) const CO_REFINE_SNAP_M: f64 = 1e-5;
 
 /// Active compiled seam curves and metadata used to derive local OGC contact exclusions.
 pub(crate) struct ActiveSeamCurve<'a> {
@@ -54,6 +60,18 @@ struct LocatedEdge {
     edge: (usize, usize),
     alpha: [f64; 2],
     delta_k: f64,
+    edge_len_m: f64,
+}
+
+/// Output of `extract_edge_links`: elementary affine links plus per-edge normalized tolerances.
+pub(crate) struct ExtractedEdgeLinks {
+    pub links: Vec<EdgeLink>,
+    /// Knot-span-scaled numerical tolerance `(1e-12 / min_delta_k).min(1e-4)` for Rules 1–2
+    /// and `find_overlapping_edges`.
+    pub eps_alpha: BTreeMap<(usize, usize), f64>,
+    /// Physical-length co-refinement snap tolerance `(10 µm / edge_len_m).max(eps_alpha)` for
+    /// `build_initial_cuts`, `co_refine_1d`, and `build_1d_components`.
+    pub snap_alpha: BTreeMap<(usize, usize), f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -133,14 +151,37 @@ fn eps_alpha_for(min_delta_k: f64) -> f64 {
     }
 }
 
-fn snap_alpha(alpha: f64, eps: f64) -> f64 {
+fn snap_alpha_for(edge_len_m: f64, eps_alpha: f64) -> f64 {
+    if edge_len_m > 0.0 {
+        (CO_REFINE_SNAP_M / edge_len_m).max(eps_alpha)
+    } else {
+        eps_alpha
+    }
+}
+
+/// Snaps `alpha` onto canonical edge endpoints `0.0` or `1.0` when within `tol`, always
+/// choosing the closer endpoint so `1.0` never collapses onto `0.0` on sub-10 µm edges.
+fn snap_alpha_endpoint(alpha: f64, tol: f64) -> f64 {
     let clamped = alpha.clamp(0.0, 1.0);
-    if clamped <= eps {
+    if clamped <= tol && clamped <= 1.0 - clamped {
         0.0
-    } else if clamped >= 1.0 - eps {
+    } else if 1.0 - clamped <= tol {
         1.0
     } else {
         clamped
+    }
+}
+
+fn nearest_cut_index(cuts: &[f64], alpha: f64) -> usize {
+    let pos = cuts.partition_point(|&c| c < alpha);
+    if pos == 0 {
+        0
+    } else if pos >= cuts.len() {
+        cuts.len() - 1
+    } else if (alpha - cuts[pos - 1]).abs() <= (cuts[pos] - alpha).abs() {
+        pos - 1
+    } else {
+        pos
     }
 }
 
@@ -192,6 +233,12 @@ fn locate_edge_on_curve(curve: &BoundaryCurve, u0: f64, u1: f64, um: f64) -> Opt
     if delta_k <= 0.0 {
         return None;
     }
+    let range_span = leaf.range[1] - leaf.range[0];
+    let edge_len_m = if range_span > 0.0 {
+        delta_k * (leaf.length / range_span)
+    } else {
+        0.0
+    };
     let v0 = leaf.vertices[i];
     let v1 = leaf.vertices[i + 1];
     let edge = (v0.min(v1), v0.max(v1));
@@ -204,16 +251,17 @@ fn locate_edge_on_curve(curve: &BoundaryCurve, u0: f64, u1: f64, um: f64) -> Opt
         edge,
         alpha: [to_alpha(s0), to_alpha(s1)],
         delta_k,
+        edge_len_m,
     })
 }
 
 /// Extracts elementary affine mesh-edge links across `[0, until]` for every active seam,
-/// including torn stretches, and computes knot-span-scaled `eps_alpha(e)` per canonical edge.
-pub(crate) fn extract_edge_links(
-    seams: &[ActiveSeamCurve<'_>],
-) -> (Vec<EdgeLink>, BTreeMap<(usize, usize), f64>) {
+/// including torn stretches, and computes per-canonical-edge `eps_alpha(e)` and physical
+/// 10 µm co-refinement `snap_alpha(e)`.
+pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdgeLinks {
     let mut links = Vec::new();
     let mut min_delta_k: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    let mut edge_len_m: BTreeMap<(usize, usize), f64> = BTreeMap::new();
 
     for seam in seams {
         if !seam.until.is_finite() || seam.until <= 0.0 || seam.knots.len() < 2 {
@@ -282,6 +330,14 @@ pub(crate) fn extract_edge_links(
                 .entry(loc_b.edge)
                 .and_modify(|d| *d = d.min(loc_b.delta_k))
                 .or_insert(loc_b.delta_k);
+            edge_len_m
+                .entry(loc_a.edge)
+                .and_modify(|l| *l = l.min(loc_a.edge_len_m))
+                .or_insert(loc_a.edge_len_m);
+            edge_len_m
+                .entry(loc_b.edge)
+                .and_modify(|l| *l = l.min(loc_b.edge_len_m))
+                .or_insert(loc_b.edge_len_m);
 
             links.push(EdgeLink {
                 seam_idx: seam.seam_idx,
@@ -299,11 +355,22 @@ pub(crate) fn extract_edge_links(
         }
     }
 
-    let eps_alpha = min_delta_k
+    let eps_alpha: BTreeMap<(usize, usize), f64> = min_delta_k
         .into_iter()
         .map(|(edge, dk)| (edge, eps_alpha_for(dk)))
         .collect();
-    (links, eps_alpha)
+    let snap_alpha: BTreeMap<(usize, usize), f64> = eps_alpha
+        .iter()
+        .map(|(&edge, &eps)| {
+            let len = edge_len_m.get(&edge).copied().unwrap_or(0.0);
+            (edge, snap_alpha_for(len, eps))
+        })
+        .collect();
+    ExtractedEdgeLinks {
+        links,
+        eps_alpha,
+        snap_alpha,
+    }
 }
 
 /// Returns all canonical mesh edges `e` that carry at least two `EdgeLink`s whose intervals
@@ -391,14 +458,16 @@ fn mark_overflow_component(
 }
 
 /// Propagates 1D breakpoints across `links` starting from `overlapping_edges` until convergence
-/// or until a canonical edge exceeds `max_cuts_per_edge`.
+/// or until a canonical edge exceeds `max_cuts_per_edge`, snapping cuts within `snap_alpha`
+/// (10 µm rest material length) onto existing cuts deterministically.
 pub(crate) fn co_refine_1d(
     links: &[EdgeLink],
     eps_alpha: &BTreeMap<(usize, usize), f64>,
+    snap_alpha: &BTreeMap<(usize, usize), f64>,
     overlapping_edges: &BTreeSet<(usize, usize)>,
     max_cuts_per_edge: usize,
 ) -> CorefinedCuts {
-    let mut cuts = build_initial_cuts(links, eps_alpha);
+    let mut cuts = build_initial_cuts(links, snap_alpha);
     let mut links_by_edge: BTreeMap<(usize, usize), Vec<(usize, bool)>> = BTreeMap::new();
     for (idx, link) in links.iter().enumerate() {
         links_by_edge
@@ -442,6 +511,7 @@ pub(crate) fn co_refine_1d(
             continue;
         }
         let eps_src = eps_alpha.get(&e).copied().unwrap_or(EPS);
+        let snap_src = snap_alpha.get(&e).copied().unwrap_or(eps_src);
         let Some(incident) = links_by_edge.get(&e) else {
             continue;
         };
@@ -457,7 +527,7 @@ pub(crate) fn co_refine_1d(
             }
             let src_lo = src_alpha[0].min(src_alpha[1]);
             let src_hi = src_alpha[0].max(src_alpha[1]);
-            if alpha <= src_lo + eps_src || alpha >= src_hi - eps_src {
+            if alpha <= src_lo + snap_src || alpha >= src_hi - snap_src {
                 continue;
             }
             let denom = src_alpha[1] - src_alpha[0];
@@ -467,14 +537,15 @@ pub(crate) fn co_refine_1d(
             let theta = (alpha - src_alpha[0]) / denom;
             let raw_beta = dst_alpha[0] + theta * (dst_alpha[1] - dst_alpha[0]);
             let eps_opp = eps_alpha.get(&e_opp).copied().unwrap_or(EPS);
-            let beta = snap_alpha(raw_beta, eps_opp);
+            let snap_opp = snap_alpha.get(&e_opp).copied().unwrap_or(eps_opp);
+            let beta = snap_alpha_endpoint(raw_beta, snap_opp);
 
             let Some(opp_cuts) = cuts.get_mut(&e_opp) else {
                 continue;
             };
             let pos = opp_cuts.partition_point(|&c| c < beta);
-            let already_present = (pos > 0 && (beta - opp_cuts[pos - 1]).abs() <= eps_opp)
-                || (pos < opp_cuts.len() && (opp_cuts[pos] - beta).abs() <= eps_opp);
+            let already_present = (pos > 0 && (beta - opp_cuts[pos - 1]).abs() <= snap_opp)
+                || (pos < opp_cuts.len() && (opp_cuts[pos] - beta).abs() <= snap_opp);
             if !already_present {
                 opp_cuts.insert(pos, beta);
                 if opp_cuts.len() > max_cuts_per_edge {
@@ -516,6 +587,7 @@ pub(crate) struct Component1d {
 pub(crate) fn build_1d_components(
     links: &[EdgeLink],
     eps_alpha: &BTreeMap<(usize, usize), f64>,
+    snap_alpha: &BTreeMap<(usize, usize), f64>,
     corefined: &CorefinedCuts,
     closed_only: bool,
 ) -> Vec<Component1d> {
@@ -552,6 +624,7 @@ pub(crate) fn build_1d_components(
         }
         let eps_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
         let eps_b = eps_alpha.get(&link.e_b).copied().unwrap_or(EPS);
+        let snap_a = snap_alpha.get(&link.e_a).copied().unwrap_or(eps_a);
         let (Some(cuts_a), Some(cuts_b)) =
             (corefined.cuts.get(&link.e_a), corefined.cuts.get(&link.e_b))
         else {
@@ -570,19 +643,30 @@ pub(crate) fn build_1d_components(
             continue;
         }
         let scale = span_b.abs() / span_a.abs();
+        let j_start = nearest_cut_index(cuts_a, snap_alpha_endpoint(a_lo, snap_a));
+        let j_end = nearest_cut_index(cuts_a, snap_alpha_endpoint(a_hi, snap_a));
+        if j_start >= j_end {
+            continue;
+        }
 
-        for j in 0..cuts_a.len() - 1 {
+        for j in j_start..j_end {
             let c0 = cuts_a[j];
             let c1 = cuts_a[j + 1];
-            if c0 < a_lo - eps_a || c1 > a_hi + eps_a {
+            if c0 < a_lo - snap_a || c1 > a_hi + snap_a {
                 continue;
             }
             let width_a = c1 - c0;
             if width_a <= eps_a || width_a * scale <= eps_b {
                 continue;
             }
-            let alpha_m = 0.5 * (c0 + c1);
-            let theta = (alpha_m - a0) / span_a;
+            let ov0 = c0.max(a_lo);
+            let ov1 = c1.min(a_hi);
+            let alpha_m = if ov1 > ov0 + eps_a {
+                0.5 * (ov0 + ov1)
+            } else {
+                0.5 * (c0 + c1)
+            };
+            let theta = ((alpha_m - a0) / span_a).clamp(0.0, 1.0);
             let beta_m = b0 + theta * span_b;
             let pos = cuts_b.partition_point(|&c| c <= beta_m);
             let j_b = pos.saturating_sub(1).min(cuts_b.len() - 2);
@@ -761,7 +845,7 @@ fn point_key(
     eps_alpha: &BTreeMap<(usize, usize), f64>,
 ) -> PointKey {
     let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
-    let a = snap_alpha(alpha, eps);
+    let a = snap_alpha_endpoint(alpha, eps);
     if a <= eps {
         return PointKey::Vertex(edge.0);
     }
@@ -793,24 +877,38 @@ fn point_key(
 
 fn build_initial_cuts(
     links: &[EdgeLink],
-    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    snap_alpha: &BTreeMap<(usize, usize), f64>,
 ) -> BTreeMap<(usize, usize), Vec<f64>> {
     let mut cuts: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
     for link in links {
-        let eps_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
+        let tol_a = snap_alpha.get(&link.e_a).copied().unwrap_or(EPS);
         let entry_a = cuts.entry(link.e_a).or_default();
-        entry_a.push(snap_alpha(link.alpha_a[0], eps_a));
-        entry_a.push(snap_alpha(link.alpha_a[1], eps_a));
+        entry_a.push(snap_alpha_endpoint(link.alpha_a[0], tol_a));
+        entry_a.push(snap_alpha_endpoint(link.alpha_a[1], tol_a));
 
-        let eps_b = eps_alpha.get(&link.e_b).copied().unwrap_or(EPS);
+        let tol_b = snap_alpha.get(&link.e_b).copied().unwrap_or(EPS);
         let entry_b = cuts.entry(link.e_b).or_default();
-        entry_b.push(snap_alpha(link.alpha_b[0], eps_b));
-        entry_b.push(snap_alpha(link.alpha_b[1], eps_b));
+        entry_b.push(snap_alpha_endpoint(link.alpha_b[0], tol_b));
+        entry_b.push(snap_alpha_endpoint(link.alpha_b[1], tol_b));
     }
     for (edge, edge_cuts) in &mut cuts {
-        let eps = eps_alpha.get(edge).copied().unwrap_or(EPS);
+        let tol = snap_alpha.get(edge).copied().unwrap_or(EPS);
         edge_cuts.sort_by(f64::total_cmp);
-        edge_cuts.dedup_by(|a, b| (*a - *b).abs() <= eps);
+        let mut deduped: Vec<f64> = Vec::with_capacity(edge_cuts.len());
+        for &c in edge_cuts.iter() {
+            match deduped.last().copied() {
+                None => deduped.push(c),
+                Some(prev) => {
+                    // Always keep both canonical mesh vertices 0.0 and 1.0 distinct even on
+                    // sub-10 µm mesh edges so full-edge links never collapse to one point.
+                    let distinct_endpoints = prev == 0.0 && c == 1.0;
+                    if distinct_endpoints || (c - prev).abs() > tol {
+                        deduped.push(c);
+                    }
+                }
+            }
+        }
+        *edge_cuts = deduped;
     }
     cuts
 }
@@ -831,7 +929,10 @@ pub(crate) fn compute_extra_exclusions(
     if seams.is_empty() {
         return Vec::new();
     }
-    let (links, eps_alpha) = extract_edge_links(seams);
+    let extracted = extract_edge_links(seams);
+    let links = extracted.links;
+    let eps_alpha = extracted.eps_alpha;
+    let snap_alpha = extracted.snap_alpha;
     let any_overlap = has_any_edge_overlap(&links, &eps_alpha);
     if junction_vertices.is_empty() && !any_overlap {
         return Vec::new();
@@ -841,7 +942,7 @@ pub(crate) fn compute_extra_exclusions(
         return Vec::new();
     }
 
-    let cuts = build_initial_cuts(&links, &eps_alpha);
+    let cuts = build_initial_cuts(&links, &snap_alpha);
 
     let mut key_to_id: BTreeMap<PointKey, usize> = BTreeMap::new();
     let mut keys: Vec<PointKey> = Vec::new();
@@ -866,11 +967,11 @@ pub(crate) fn compute_extra_exclusions(
     }
 
     for link in &links {
-        let eps_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
+        let tol_a = snap_alpha.get(&link.e_a).copied().unwrap_or(EPS);
         let [a0, a1] = link.alpha_a;
         let [b0, b1] = link.alpha_b;
-        let a_lo = a0.min(a1) - eps_a;
-        let a_hi = a0.max(a1) + eps_a;
+        let a_lo = a0.min(a1) - tol_a;
+        let a_hi = a0.max(a1) + tol_a;
         let span_a = a1 - a0;
 
         let Some(edge_cuts_a) = cuts.get(&link.e_a) else {
@@ -880,9 +981,9 @@ pub(crate) fn compute_extra_exclusions(
             if c_j < a_lo || c_j > a_hi {
                 continue;
             }
-            let beta = if (c_j - a0).abs() <= eps_a {
+            let beta = if (c_j - a0).abs() <= tol_a {
                 b0
-            } else if (c_j - a1).abs() <= eps_a {
+            } else if (c_j - a1).abs() <= tol_a {
                 b1
             } else if span_a.abs() > 0.0 {
                 let theta = ((c_j - a0) / span_a).clamp(0.0, 1.0);
@@ -891,10 +992,10 @@ pub(crate) fn compute_extra_exclusions(
                 b0
             };
 
-            let p_a = point_key(link.e_a, c_j, &cuts, &eps_alpha);
-            let p_b = point_key(link.e_b, beta, &cuts, &eps_alpha);
+            let p_a = point_key(link.e_a, c_j, &cuts, &snap_alpha);
+            let p_b = point_key(link.e_b, beta, &cuts, &snap_alpha);
 
-            let at_upper_joint = link.upper_is_joint && (c_j - a1).abs() <= eps_a;
+            let at_upper_joint = link.upper_is_joint && (c_j - a1).abs() <= tol_a;
             let branch_a: BranchKey = (link.seam_idx, false, link.leaf_a, at_upper_joint);
             let branch_b: BranchKey = (link.seam_idx, true, link.leaf_b, at_upper_joint);
 
@@ -1306,9 +1407,9 @@ mod tests {
             },
         ];
 
-        let (links, eps_alpha) = extract_edge_links(&active);
+        let extracted = extract_edge_links(&active);
         assert!(
-            !has_any_edge_overlap(&links, &eps_alpha),
+            !has_any_edge_overlap(&extracted.links, &extracted.eps_alpha),
             "abutting partial seams within 0.5e-12 on Δk=5e-5 edge must not falsely overlap"
         );
     }
@@ -1404,5 +1505,80 @@ mod tests {
 
         // Empty candidates returns empty without scanning.
         assert!(build_tri_neighbors(&mesh, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn sub_10um_mesh_edge_preserves_distinct_endpoints_in_corefinement() {
+        // Two 5 um canonical mesh edges (0, 1) and (2, 3) sewn full-range: even though
+        // CO_REFINE_SNAP_M / edge_len_m = 2.0 > 1.0, build_initial_cuts must preserve both
+        // canonical vertices 0.0 and 1.0 and build_1d_components must keep the full sub-edge.
+        let mesh = make_mesh(
+            vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(5e-6, 0.0),
+                DVec2::new(0.0, 1e-4),
+                DVec2::new(5e-6, 1e-4),
+                DVec2::new(0.0, 2e-4),
+                DVec2::new(5e-6, 2e-4),
+            ],
+            vec![],
+        );
+        let a = BoundaryCurve::new(&mesh, vec![0, 1], [0.0, 1.0], false).unwrap();
+        let b = BoundaryCurve::new(&mesh, vec![2, 3], [0.0, 1.0], false).unwrap();
+        let c = BoundaryCurve::new(&mesh, vec![4, 5], [0.0, 1.0], false).unwrap();
+        let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let active = [
+            ActiveSeamCurve {
+                seam_idx: 0,
+                a: &a,
+                b: &b,
+                a_is_internal_line: &[false],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+            ActiveSeamCurve {
+                seam_idx: 1,
+                a: &a,
+                b: &c,
+                a_is_internal_line: &[false],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+        ];
+        let extracted = extract_edge_links(&active);
+        let overlapping = find_overlapping_edges(&extracted.links, &extracted.eps_alpha);
+        assert!(overlapping.contains(&(0, 1)));
+        let corefined = co_refine_1d(
+            &extracted.links,
+            &extracted.eps_alpha,
+            &extracted.snap_alpha,
+            &overlapping,
+            4096,
+        );
+        assert_eq!(
+            corefined.cuts.get(&(0, 1)).map(Vec::as_slice),
+            Some(&[0.0, 1.0][..])
+        );
+        assert_eq!(
+            corefined.cuts.get(&(2, 3)).map(Vec::as_slice),
+            Some(&[0.0, 1.0][..])
+        );
+        assert_eq!(
+            corefined.cuts.get(&(4, 5)).map(Vec::as_slice),
+            Some(&[0.0, 1.0][..])
+        );
+        let comps = build_1d_components(
+            &extracted.links,
+            &extracted.eps_alpha,
+            &extracted.snap_alpha,
+            &corefined,
+            false,
+        );
+        assert_eq!(comps.len(), 1);
+        assert_eq!(comps[0].sub_edges, vec![(0, 1), (2, 3), (4, 5)]);
     }
 }

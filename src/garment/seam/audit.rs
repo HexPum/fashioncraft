@@ -251,9 +251,16 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
     let mut seams = Vec::new();
     let mut endpoints = Endpoints::new();
     let mut ids: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let unsewn: BTreeSet<&str> = template
+        .deactivated_panels
+        .iter()
+        .filter(|d| d.sewing)
+        .map(|d| d.panel.as_str())
+        .collect();
     struct OwnedAuditSeam<'a> {
         seam_idx: usize,
         id: &'a str,
+        suppressed: bool,
         valid_refs: Vec<(BoundaryKey, [f64; 2])>,
         a_keys: Vec<BoundaryKey>,
         b_keys: Vec<BoundaryKey>,
@@ -333,9 +340,12 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         } else {
             None
         };
+        let suppressed = template.inactive_seams.contains(&spec.id)
+            || spec.references().any(|r| unsewn.contains(r.panel.as_str()));
         owned_seams.push(OwnedAuditSeam {
             seam_idx: index,
             id: &spec.id,
+            suppressed,
             valid_refs,
             a_keys: side_a.leaf_keys,
             b_keys: side_b.leaf_keys,
@@ -353,6 +363,7 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
     }
     let ownership_inputs: Vec<OwnershipSeam<'_>> = owned_seams
         .iter()
+        .filter(|s| !s.suppressed)
         .map(|s| OwnershipSeam {
             seam_idx: s.seam_idx,
             id: s.id,
@@ -371,8 +382,44 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             format!("Overlapping sewing intervals on {panel} / {boundary}"),
         ));
     }
-    let warnings: Vec<Diagnostic> = ownership
-        .redundant_cycles
+    let mut redundant_cycles = ownership.redundant_cycles;
+    let mut inactive_conflict_seams: BTreeSet<usize> = BTreeSet::new();
+    if owned_seams.iter().any(|s| s.suppressed) {
+        let suppressed_indices: BTreeSet<usize> = owned_seams
+            .iter()
+            .filter(|s| s.suppressed)
+            .map(|s| s.seam_idx)
+            .collect();
+        let all_inputs: Vec<OwnershipSeam<'_>> = owned_seams
+            .iter()
+            .map(|s| OwnershipSeam {
+                seam_idx: s.seam_idx,
+                id: s.id,
+                valid_refs: &s.valid_refs,
+                a_keys: &s.a_keys,
+                b_keys: &s.b_keys,
+                curves: s.curves.as_ref().map(|(a, b)| (a, b)),
+                notches: s.notches,
+            })
+            .collect();
+        let all_ownership = validate_ownership(&all_inputs);
+        let mut all_conflict_ids: BTreeSet<&str> = BTreeSet::new();
+        for (seam_idx, _) in all_ownership.boundary_conflicts {
+            all_conflict_ids.insert(template.seams[seam_idx].id.as_str());
+            if suppressed_indices.contains(&seam_idx) {
+                inactive_conflict_seams.insert(seam_idx);
+            }
+        }
+        for cycle in all_ownership.redundant_cycles {
+            if cycle
+                .iter()
+                .all(|id| !all_conflict_ids.contains(id.as_str()))
+            {
+                redundant_cycles.insert(cycle);
+            }
+        }
+    }
+    let mut warnings: Vec<Diagnostic> = redundant_cycles
         .iter()
         .map(|cycle| {
             diagnostic(
@@ -381,6 +428,15 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             )
         })
         .collect();
+    for seam_idx in inactive_conflict_seams {
+        let id = &template.seams[seam_idx].id;
+        warnings.push(diagnostic(
+            "inactive_overlapping_ownership",
+            format!(
+                "Inactive or deactivated seam {id} would conflict with seam ownership if reactivated"
+            ),
+        ));
+    }
     let junctions = endpoints
         .into_iter()
         .filter_map(|((panel_id, x, y), endpoints)| {

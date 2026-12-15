@@ -71,25 +71,41 @@ equality is intentional; near-coincident endpoints can remain separate.
 High degree is informational, not automatically an error.
 
 Ownership checks share `garment::seam::validate_ownership` with the compiler
-over the full `[0, 1]` authored span of every seam whose boundary curves build
-cleanly (including inactive seams, seams on deactivated panels with
-`sewing: true`, and unzipped zipper tails). Multiple seams may share an
-overlapping boundary interval when joining distinct partner boundaries, subject
-to four structural rules:
+over the full `[0, 1]` authored span of every active seam and zipper seam whose
+boundary curves build cleanly (including open or partially closed
+`seam_zippers`, as on earlier builds). Seams switched off in `inactive_seams`
+and seams touching panels deactivated with `sewing: true` are left out of the
+fatal ownership rules (Rules 1–4) in both the compiler and `audit::report` so
+previously saved documents keep opening; when reactivating such a seam would
+violate Rules 1–4, `audit::report` emits one non-fatal
+`inactive_overlapping_ownership` entry in `SewingAudit.warnings` per
+conflicting suppressed seam (keeping `valid == compile().is_ok()`). Multiple
+active seams may share an overlapping boundary interval when joining distinct
+partner boundaries, subject to four structural rules:
 
 1. No intra-seam self-overlap on the same boundary or canonical compiled mesh
    edge.
 2. No two distinct seams joining the same corresponding boundary pair (Level 1
    exact leaf-pair correspondence) or canonical compiled mesh-edge pair (Level 2
    with knot-span-scaled `eps_alpha(e)`) with overlapping intervals on either
-   side; touching intervals remain allowed.
+   side; touching intervals remain allowed. (Known limit: a closed ring whose
+   ends overlap when both ends are sewn to the same partner edge — overlap on
+   one side, touching on the other — is rejected by Rule 2, matching
+   `tests/sewing_audit.rs:146-169`.)
 3. At most 8 distinct cloth layers (`MAX_LAYERS_PER_POINT = 8`) transitively
    sewn together at any 1D seam point (with an $O(M \log M)$ per-boundary fast
    pre-filter).
 4. No shifted self-cycles and bounded 1D co-refinement
-   (`MAX_CUTS_PER_EDGE = 4096`). Cut-budget overflow is classified as an
-   `overlapping_ownership` conflict (`valid = false`), never a fatal audit
-   error, preserving compiler/audit validity parity.
+   (`MAX_CUTS_PER_EDGE = 4096`). Co-refinement snaps cuts within 10 µm of
+   material rest length (`CO_REFINE_SNAP_M = 1e-5`, matching `EPS_SNAP_M`) onto
+   existing cuts deterministically (without altering `eps_alpha` in Rules 1–2
+   or overlap detection) so sub-micrometre rounding does not produce sliver
+   sub-intervals or false shifted cycles; shifts strictly above 10 µm (e.g.
+   50 µm or >= 1 mm) do not snap and are rejected either as a shifted
+   self-cycle or as unbounded refinement when exceeding `MAX_CUTS_PER_EDGE`.
+   Cut-budget overflow is classified as an `overlapping_ownership` conflict
+   (`valid = false`), never a fatal audit error, preserving compiler/audit
+   validity parity.
 
 Diagnostics are deduplicated to at most one `overlapping_ownership` entry per
 `(seam_index, boundary)` rather than enumerating conflicting pairs. Redundant
