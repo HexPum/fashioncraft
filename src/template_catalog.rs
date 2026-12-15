@@ -214,6 +214,8 @@ impl Selection {
             // A take belongs to the garment it was recorded on.
             animation_take: None,
             assistant_notes: current.assistant_notes.clone(),
+            // The avatar and images may still be the ones a `.fcraft` open extracted.
+            opened_assets: current.opened_assets.clone(),
         };
         let scene = project.compile()?;
         Ok(Prepared { project, scene })

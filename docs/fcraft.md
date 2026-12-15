@@ -365,22 +365,42 @@ fabric may add:
    would let another account on the machine prepare it with links. Rewrite path fields to point
    there. Every path field must be a safe `assets/…` name that the manifest lists as an asset.
    The one exception is the avatar, which may instead resolve through `avatar.bundled`, or be
-   left for relinking with a warning. If any later step fails, the folder is removed; only an
-   open that succeeds keeps it, with a `.in-use` file the process holds locked.
+   left for relinking with a warning. Each asset's verified bytes are also kept in memory with
+   the opened project (below). If any later step fails, the folder is removed; only an open
+   that succeeds keeps it, with a `.in-use` file locked for as long as the project is open.
 9. Load the cache under the non-fatal rules above.
 10. Return the project and a list of warnings: cache dropped, preview ignored, unknown
     `format_version`.
 
 Opened archives are never modified in place.
 
+Saving an opened archive:
+
+- The opened project holds the verified bytes of every asset it extracted (avatar and its
+  sidecars, images, props, recorded take), shared by its copies and freed with the last of them.
+  Before any save writes anything (`.fcraft`, JSON with its `.assets` folder, the desktop's
+  recovery snapshot, the agent's copies), every extracted file that is missing or no longer
+  matches its SHA-256 is written back from those bytes. A save therefore needs neither the
+  extracted files nor the source archive. A file is rehashed only when its size or modification
+  time changed since it was last found intact.
+- Only the files of the extraction folder are restored. An avatar, image or prop the person
+  chose after opening lives elsewhere and is saved as it is: the new file wins.
+- Memory: the kept bytes equal the archive's asset sizes, within the 512 MiB asset budget of one
+  open. Measured on macOS arm64 (debug build, peak resident set size, open then save as
+  `.fcraft`): the T-shirt on the mannequin with its simulation state keeps 1.07 MB, and peak
+  memory was 12.3 MB against 11.5 MB for the same project opened from JSON. With a 50 MiB board
+  image it keeps 53.5 MB (170 MB against 117 MB); with 200 MiB, 211 MB (642 MB against 432 MB).
+  No threshold above which bytes stay on disk: it would bring back the dependence on files that
+  can disappear, and the asset budget already bounds the cost.
+
 Extraction folders:
 
+- Nothing saved refers to an extraction folder: every save, the recovery snapshot included,
+  copies its assets next to itself. A folder is needed only while its project is open.
 - The desktop removes, at startup, `fashioncraft-open-*` folders older than three days whose
-  `.in-use` lock no running FashionCraft holds. The CLI and the agent server do not clean.
-- If files of an open project's folder disappear anyway (removed by hand or by a cleaning tool),
-  saving puts them back from the archive they came from, each checked against the size and
-  SHA-256 read at open, before anything is written. If that archive is gone or changed, the save
-  fails with a message and the previous file is untouched.
+  `.in-use` lock no open project of any running FashionCraft holds. After a crash the lock is
+  free, and the folder may go before or after the recovery snapshot is opened: the snapshot
+  carries its own copies. The CLI and the agent server do not clean.
 
 ### Errors
 
@@ -475,7 +495,10 @@ that fixture is a genuine file with that tag. The checks run are recorded in `do
 ### Known limits of this version
 
 - Projects saved by this version do not open in FashionCraft ≤ 0.2.8 or in ClothCraft.
-- Saving after extracted files were removed needs the source archive in place and unchanged.
+- An opened archive's assets stay in memory as long as the project is open (1 MB for a
+  typical project, at most the 512 MiB asset budget).
+- Extracted files removed while a project is open come back at its next save. Until then,
+  anything that reads them (recompiling with the avatar) fails with the missing file's name.
 - A deflate bomb is bounded by the 512 MiB asset budget of one open, not by a compression-ratio
   limit.
 - No in-place partial update: every save rewrites the whole archive.

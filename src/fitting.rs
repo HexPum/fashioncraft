@@ -99,6 +99,12 @@ pub struct FittingProject {
     /// workshop), one note each; the person sees and edits them. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assistant_notes: Vec<String>,
+    /// The verified bytes of the assets a `.fcraft` open extracted, when this project came from
+    /// one. Shared by clones and dropped with the last of them. Saving writes any of them back
+    /// that went missing or changed on disk, so it never depends on the extracted files or on
+    /// the archive. Never serialized.
+    #[serde(skip)]
+    pub opened_assets: Option<std::sync::Arc<crate::fcraft::OpenedAssets>>,
 }
 
 /// Where a recorded take's point cache is kept and the frame rate it was recorded at.
@@ -694,6 +700,7 @@ impl FittingProject {
             avatar_animation: None,
             animation_take: None,
             assistant_notes: Vec::new(),
+            opened_assets: None,
         }
     }
     /// The project at `path`: a `.fcraft` archive or a loose JSON document, by extension.
@@ -806,15 +813,6 @@ impl FittingProject {
         (&mut self.avatar_path, paths)
     }
 
-    /// Every file path the project refers to, avatar first.
-    pub fn file_paths(&self) -> Vec<&Path> {
-        let mut paths = vec![self.avatar_path.as_path()];
-        paths.extend(self.board_background.as_ref().map(|b| b.path.as_path()));
-        paths.extend(self.image_assets.iter().map(|a| a.path.as_path()));
-        paths.extend(self.scene_objects.iter().map(|o| o.path.as_path()));
-        paths.extend(self.animation_take.as_ref().map(|t| t.path.as_path()));
-        paths
-    }
     /// The avatar's surface as the cloth meets it, posed, without the scene's props; `None`
     /// when the avatar was deleted.
     pub fn body_surface(&self) -> Result<Option<SurfaceMesh>, String> {
@@ -959,9 +957,11 @@ impl FittingProject {
         if let Some(settings) = &self.simulation {
             settings.validate()?;
         }
-        // Files a `.fcraft` open extracted may have been removed since; they come back from
-        // the archive, checked against its hashes, before anything is copied.
-        crate::fcraft::restore_missing(self.file_paths())?;
+        // Files a `.fcraft` open extracted may have been removed or changed since; they come
+        // back from the bytes verified at open before anything is copied.
+        if let Some(opened) = &self.opened_assets {
+            opened.restore()?;
+        }
         let mut copy = self.clone();
         for fabric in &mut copy.template.fabrics {
             if let Some(provenance) = fabric.provenance.as_mut() {

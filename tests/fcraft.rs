@@ -130,13 +130,10 @@ fn extraction_root(path: &Path) -> PathBuf {
     path.parent().unwrap().join("opened")
 }
 
-/// [`fcraft::open`], below [`extraction_root`]. The folder's lock is released at once so the
-/// test's temporary folder can be removed on every system.
+/// [`fcraft::open`], below [`extraction_root`]. The folder's lock goes with the project, so
+/// it is released before the test's temporary folder is removed.
 fn open_archive(path: &Path) -> Result<fcraft::Opened, String> {
-    let root = extraction_root(path);
-    let opened = fcraft::open_in(path, &root);
-    fcraft::release_extractions_in(&root);
-    opened
+    fcraft::open_in(path, &extraction_root(path))
 }
 
 /// [`FittingProject::load_with_warnings`], with archives opened by [`open_archive`].
@@ -1191,41 +1188,130 @@ fn a_failed_open_leaves_no_folder_and_a_successful_one_leaves_one() {
         std::slice::from_ref(&opened.folder)
     );
     assert!(opened.project.avatar_path.starts_with(&opened.folder));
-    fcraft::release_extractions_in(&root);
+}
+
+/// Removes an open's extracted files, and the folder itself where the system allows it while
+/// its lock file is open (Windows does not).
+fn remove_extracted(opened: &fcraft::Opened) {
+    if fs::remove_dir_all(&opened.folder).is_err() {
+        fs::remove_dir_all(opened.folder.join("assets")).unwrap();
+    }
+    assert!(!opened.project.avatar_path.exists());
+}
+
+/// The `assets/` entries of an archive, by name.
+fn asset_entries(path: &Path) -> Vec<(String, Vec<u8>)> {
+    entries(&fs::read(path).unwrap())
+        .into_iter()
+        .filter(|(n, _)| n.starts_with("assets/"))
+        .collect()
 }
 
 #[test]
-fn saving_still_works_when_the_extracted_files_are_removed() {
+fn saving_needs_neither_the_extracted_files_nor_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.fcraft");
+    project_with_state(dir.path()).save(&file).unwrap();
+    let original = asset_entries(&file);
+    assert!(original.iter().any(|(n, _)| n.ends_with(".obj")));
+    let root = dir.path().join("root");
+    let opened = fcraft::open_in(&file, &root).unwrap();
+    let kept = opened.project.opened_assets.as_ref().unwrap();
+    assert_eq!(
+        kept.bytes(),
+        original.iter().map(|(_, d)| d.len() as u64).sum::<u64>()
+    );
+    // A cleaning tool takes the extracted files, and the archive is deleted or moved away.
+    remove_extracted(&opened);
+    fs::remove_file(&file).unwrap();
+
+    let archive = dir.path().join("again.fcraft");
+    opened.project.save(&archive).unwrap();
+    assert_eq!(asset_entries(&archive), original);
+    remove_extracted(&opened);
+    let json = dir.path().join("again.json");
+    opened.project.save(&json).unwrap();
+    let back = load(&json).unwrap();
+    let avatar = original.iter().find(|(n, _)| n.ends_with(".obj")).unwrap();
+    assert_eq!(fs::read(&back.avatar_path).unwrap(), avatar.1);
+    assert!(back.state.is_some());
+
+    // An extracted file overwritten with other bytes is put back too.
+    fs::write(&opened.project.avatar_path, b"v 0 0 0\n").unwrap();
+    let third = dir.path().join("third.fcraft");
+    opened.project.save(&third).unwrap();
+    assert_eq!(asset_entries(&third), original);
+}
+
+#[test]
+fn an_avatar_chosen_after_opening_is_saved_instead_of_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.fcraft");
+    project_with_state(dir.path()).save(&file).unwrap();
+    let root = dir.path().join("root");
+    let mut opened = fcraft::open_in(&file, &root).unwrap();
+    remove_extracted(&opened);
+    let other = dir.path().join("other.obj");
+    let replaced = BOX_OBJ.replace("v -0.15", "v -0.17");
+    fs::write(&other, &replaced).unwrap();
+    opened.project.avatar_path = other.clone();
+    opened.project.state = None;
+    fs::remove_file(&file).unwrap();
+    for saved in [
+        dir.path().join("relinked.fcraft"),
+        dir.path().join("relinked.json"),
+    ] {
+        opened.project.save(&saved).unwrap();
+        let back = load(&saved).unwrap();
+        assert_eq!(fs::read_to_string(&back.avatar_path).unwrap(), replaced);
+    }
+}
+
+#[test]
+fn a_recovery_snapshot_outlives_the_extraction_folder() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("source.fcraft");
     let p = project_with_state(dir.path());
     p.save(&file).unwrap();
+    let avatar = asset_entries(&file)
+        .into_iter()
+        .find(|(n, _)| n.ends_with(".obj"))
+        .unwrap()
+        .1;
     let root = dir.path().join("root");
-    let opened = fcraft::open_in(&file, &root).unwrap();
-    // A cleaning tool takes the extracted files while the project is open.
-    fs::remove_dir_all(opened.folder.join("assets")).unwrap();
-    assert!(!opened.project.avatar_path.exists());
-
-    let archive = dir.path().join("again.fcraft");
-    opened.project.save(&archive).unwrap();
-    let json = dir.path().join("again.json");
-    opened.project.save(&json).unwrap();
-    for saved in [&archive, &json] {
-        let back = load(saved).unwrap();
-        assert_eq!(fs::read_to_string(&back.avatar_path).unwrap(), BOX_OBJ);
-        assert!(back.state.is_some());
+    let sessions = dir.path().join("session");
+    fs::create_dir_all(&sessions).unwrap();
+    for cleanup_first in [true, false] {
+        // The desktop writes its recovery snapshot as an ordinary save of the open project.
+        let opened = fcraft::open_in(&file, &root).unwrap();
+        let recovery = sessions.join(format!("recovery-{cleanup_first}.json"));
+        opened.project.save(&recovery).unwrap();
+        let text = fs::read_to_string(&recovery).unwrap();
+        assert!(
+            !text.contains(root.to_str().unwrap()) && !text.contains(fcraft::EXTRACTION_PREFIX)
+        );
+        // Then the process ends without saving: the lock goes with it.
+        drop(opened);
+        assert_eq!(extraction_folders(&root).len(), 1);
+        // Three days pass; the next start cleans before or after the snapshot is restored.
+        let three_days = std::time::Duration::ZERO;
+        if cleanup_first {
+            assert_eq!(fcraft::remove_stale_extractions(&root, three_days), 1);
+        }
+        let restored = load(&recovery).unwrap();
+        if !cleanup_first {
+            assert_eq!(fcraft::remove_stale_extractions(&root, three_days), 1);
+        }
+        assert!(extraction_folders(&root).is_empty());
+        assert_eq!(fs::read(&restored.avatar_path).unwrap(), avatar);
+        assert_eq!(
+            restored.state.as_ref().unwrap().x,
+            p.state.as_ref().unwrap().x
+        );
+        let kept = sessions.join(format!("kept-{cleanup_first}.fcraft"));
+        restored.save(&kept).unwrap();
+        assert!(load(&kept).unwrap().state.is_some());
     }
-
-    // With the archive gone too, saving says what happened instead of writing a broken file.
-    fs::remove_dir_all(opened.folder.join("assets")).unwrap();
-    fs::remove_file(&file).unwrap();
-    let error = opened
-        .project
-        .save(&dir.path().join("lost.json"))
-        .err()
-        .unwrap();
-    assert!(error.contains("cannot be restored"), "{error}");
-    fcraft::release_extractions_in(&root);
 }
 
 #[test]
@@ -1234,7 +1320,9 @@ fn stale_extraction_folders_are_removed_unless_in_use() {
     let root = dir.path().join("root");
     let file = dir.path().join("source.fcraft");
     project_with_state(dir.path()).save(&file).unwrap();
-    let ours = fcraft::open_in(&file, &root).unwrap().folder;
+    // Open in this process: its lock is held for as long as the project lives.
+    let opened = fcraft::open_in(&file, &root).unwrap();
+    let ours = opened.folder.clone();
     let left = root.join(format!("{}left", fcraft::EXTRACTION_PREFIX));
     fs::create_dir_all(left.join("assets")).unwrap();
     fs::write(left.join(".in-use"), b"").unwrap();
@@ -1255,7 +1343,13 @@ fn stale_extraction_folders_are_removed_unless_in_use() {
         fcraft::remove_stale_extractions(&root, fcraft::STALE_EXTRACTION),
         0
     );
-    fcraft::release_extractions_in(&root);
+    // Once the project is gone, its folder is no longer in use.
+    drop(opened);
+    assert_eq!(
+        fcraft::remove_stale_extractions(&root, std::time::Duration::ZERO),
+        2
+    );
+    assert!(!ours.exists() && !busy.exists() && other.exists());
 }
 
 #[test]

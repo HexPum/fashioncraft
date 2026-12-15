@@ -667,11 +667,19 @@ pub fn open_in(path: &Path, root: &Path) -> Result<Opened, String> {
         .filter(|(_, e)| e.role == "asset")
         .map(|(name, e)| (name.clone(), e.clone()))
         .collect();
+    let mut kept = Vec::with_capacity(assets.len());
     for (name, entry) in &assets {
         if !name.starts_with(ASSETS) {
             return Err(format!("{shown}: asset {name} is outside assets/"));
         }
-        extract(&mut zip, name, entry, &folder.join(name)).map_err(|e| format!("{shown}: {e}"))?;
+        let target = folder.join(name);
+        let bytes = extract(&mut zip, name, entry, &target).map_err(|e| format!("{shown}: {e}"))?;
+        kept.push(KeptAsset {
+            name: name.clone(),
+            sha256: entry.sha256.to_ascii_lowercase(),
+            seen: Mutex::new(stamp(&target)),
+            bytes,
+        });
     }
     let asset_names: Vec<&String> = assets.iter().map(|(name, _)| name).collect();
     let avatar_removed = project.avatar_removed;
@@ -737,15 +745,14 @@ pub fn open_in(path: &Path, root: &Path) -> Result<Opened, String> {
             warnings.push("The preview picture is damaged and was ignored.".into());
         }
     }
-    // Only now is the folder kept, marked as in use by this process.
+    // Only now is the folder kept, marked as in use for as long as the project lives.
     let lock = lock_folder(&folder).ok();
     let folder = dir.keep();
-    registry().push(Extraction {
+    project.opened_assets = Some(std::sync::Arc::new(OpenedAssets {
         folder: folder.clone(),
-        archive: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
-        assets,
-        _lock: lock,
-    });
+        assets: kept,
+        lock: Mutex::new(lock),
+    }));
     Ok(Opened {
         project,
         warnings,
@@ -756,20 +763,93 @@ pub fn open_in(path: &Path, root: &Path) -> Result<Opened, String> {
 // ---------------------------------------------------------------------------------------------
 // Extraction folders
 
-/// A folder an open of this process extracted into, and where its files came from.
-struct Extraction {
+/// The assets an open extracted, with the bytes verified at open. A project opened from a
+/// `.fcraft` holds them (shared by its clones), so its saves never depend on the extracted files
+/// or on the archive: [`OpenedAssets::restore`] writes back any that went missing or changed.
+/// Dropping the last project that holds them frees the bytes and the folder's lock.
+pub struct OpenedAssets {
     folder: PathBuf,
-    archive: PathBuf,
-    assets: Vec<(String, Entry)>,
-    /// Held while the process runs, so [`remove_stale_extractions`] in another FashionCraft
-    /// leaves the folder alone.
-    _lock: Option<fs::File>,
+    assets: Vec<KeptAsset>,
+    /// The folder's [`IN_USE`] lock, so [`remove_stale_extractions`] in any FashionCraft leaves
+    /// it alone while the project is open.
+    lock: Mutex<Option<fs::File>>,
 }
 
-static EXTRACTIONS: Mutex<Vec<Extraction>> = Mutex::new(Vec::new());
+struct KeptAsset {
+    name: String,
+    bytes: Vec<u8>,
+    sha256: String,
+    /// Size and modification time of the file when last found intact: unchanged, it is not
+    /// hashed again.
+    seen: Mutex<Option<Stamp>>,
+}
 
-fn registry() -> std::sync::MutexGuard<'static, Vec<Extraction>> {
-    EXTRACTIONS.lock().unwrap_or_else(|e| e.into_inner())
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+impl std::fmt::Debug for OpenedAssets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedAssets")
+            .field("folder", &self.folder)
+            .field("assets", &self.assets.len())
+            .field("bytes", &self.bytes())
+            .finish()
+    }
+}
+
+impl OpenedAssets {
+    /// The folder the assets were extracted into.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// How many asset bytes are kept in memory.
+    pub fn bytes(&self) -> u64 {
+        self.assets.iter().map(|a| a.bytes.len() as u64).sum()
+    }
+
+    /// Writes back, from the bytes verified at open, every extracted file that is missing or no
+    /// longer holds them: removed by hand, by a cleaning tool or by the operating system, or
+    /// overwritten. Neither the files nor the archive need to exist. Files the project refers to
+    /// outside the folder (an avatar or image the person chose since) are not touched.
+    pub fn restore(&self) -> Result<(), String> {
+        let mut recreated = false;
+        for asset in &self.assets {
+            let path = self.folder.join(&asset.name);
+            let mut seen = asset.seen.lock().unwrap_or_else(|e| e.into_inner());
+            let now = stamp(&path);
+            if now.is_some() && now == *seen {
+                continue;
+            }
+            let intact = now.is_some_and(|(len, _)| len == asset.bytes.len() as u64)
+                && fs::read(&path).is_ok_and(|b| sha256_hex(&b) == asset.sha256);
+            if !intact {
+                if !self.folder.is_dir() {
+                    recreated = true;
+                }
+                let parent = path.parent().unwrap_or(&self.folder);
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Cannot put back {}: {e}", asset.name))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&self.folder, fs::Permissions::from_mode(0o700));
+                }
+                document::atomic_write(&path, &asset.bytes)
+                    .map_err(|e| format!("Cannot put back {}: {e}", asset.name))?;
+            }
+            *seen = stamp(&path);
+        }
+        if recreated || !self.folder.join(IN_USE).exists() {
+            *self.lock.lock().unwrap_or_else(|e| e.into_inner()) = lock_folder(&self.folder).ok();
+        }
+        Ok(())
+    }
 }
 
 fn new_extraction_folder(root: &Path) -> std::io::Result<tempfile::TempDir> {
@@ -795,65 +875,15 @@ fn lock_folder(folder: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
-/// Puts back, from the archive they came from, the extracted files of any folder that holds one
-/// of `paths` and lost some of them: deleted by hand, by a cleaning tool, or by an operating
-/// system that cleans its temporary folder. Each file is checked against the hashes read when
-/// the archive was opened. Paths no open of this process extracted are left alone.
-pub fn restore_missing<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<(), String> {
-    let mut extractions = registry();
-    for path in paths {
-        let Some(x) = extractions.iter_mut().find(|x| path.starts_with(&x.folder)) else {
-            continue;
-        };
-        let missing: Vec<&(String, Entry)> = x
-            .assets
-            .iter()
-            .filter(|(name, _)| !x.folder.join(name).exists())
-            .collect();
-        if missing.is_empty() {
-            continue;
-        }
-        let shown = x.archive.display();
-        let gone = |e: String| {
-            format!(
-                "Files of {shown} were removed while it was open, and cannot be restored from it \
-                 ({e}). Open the archive again."
-            )
-        };
-        let file = fs::File::open(&x.archive).map_err(|e| gone(e.to_string()))?;
-        let mut zip = zip::ZipArchive::new(file).map_err(|e| gone(e.to_string()))?;
-        fs::create_dir_all(&x.folder).map_err(|e| gone(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&x.folder, fs::Permissions::from_mode(0o700));
-        }
-        for (name, entry) in missing {
-            extract(&mut zip, name, entry, &x.folder.join(name)).map_err(gone)?;
-        }
-        if !x.folder.join(IN_USE).exists() {
-            x._lock = lock_folder(&x.folder).ok();
-        }
-    }
-    Ok(())
-}
-
-/// Forgets the extraction folders of this process below `root` and releases their locks, so
-/// they can be removed (tests, which remove their own folders; a lock held open would keep
-/// Windows from deleting them).
-pub fn release_extractions_in(root: &Path) {
-    registry().retain(|x| !x.folder.starts_with(root));
-}
-
-/// Removes extraction folders below `root` older than `older_than` that no running FashionCraft
-/// uses (their [`IN_USE`] lock is free) and that this process did not make. Returns how many
-/// were removed. Run at startup: an open project's files live as long as its process, and a few
+/// Removes extraction folders below `root` older than `older_than` that no open project of any
+/// running FashionCraft uses (their [`IN_USE`] lock is free). Returns how many were removed.
+/// Nothing saved refers to these folders (every save, the recovery snapshot included, copies
+/// its assets next to itself), so only open projects need them. Run at startup: an open project's files live as long as its process, and a few
 /// days more in case it ended without saving.
 pub fn remove_stale_extractions(root: &Path, older_than: Duration) -> usize {
     let Ok(items) = fs::read_dir(root) else {
         return 0;
     };
-    let ours: Vec<PathBuf> = registry().iter().map(|x| x.folder.clone()).collect();
     let now = std::time::SystemTime::now();
     let mut removed = 0;
     for item in items.flatten() {
@@ -866,7 +896,7 @@ pub fn remove_stale_extractions(root: &Path, older_than: Duration) -> usize {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !named || !meta.is_dir() || ours.contains(&path) {
+        if !named || !meta.is_dir() {
             continue;
         }
         let old = meta
@@ -892,24 +922,48 @@ pub fn remove_stale_extractions(root: &Path, older_than: Duration) -> usize {
 }
 
 /// Writes entry `name` to `target`, checking its size and SHA-256 against `entry` as it
-/// streams. A failed copy leaves no file behind.
+/// streams, and returns its bytes. A failed copy leaves no file behind.
 fn extract<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
     entry: &Entry,
     target: &Path,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
+    /// Copies everything written to both the file and memory.
+    struct Both<'a>(&'a mut fs::File, &'a mut Vec<u8>);
+    impl Write for Both<'_> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.write_all(data)?;
+            self.1.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{name}: {e}"))?;
     }
     let mut file = fs::File::create(target).map_err(|e| format!("{name}: {e}"))?;
-    let copied = copy_checked(zip, name, entry, MAX_ENTRY_BYTES, &mut file)
-        .and_then(|()| file.sync_all().map_err(|e| format!("{name}: {e}")));
-    if copied.is_err() {
-        drop(file);
-        let _ = fs::remove_file(target);
+    // The declared sizes were held to MAX_ENTRY_BYTES and MAX_ASSET_BYTES before anything was
+    // extracted, and a stream longer than declared is refused, so this is the final size.
+    let mut bytes = Vec::with_capacity(entry.bytes.min(MAX_ENTRY_BYTES) as usize);
+    let copied = copy_checked(
+        zip,
+        name,
+        entry,
+        MAX_ENTRY_BYTES,
+        &mut Both(&mut file, &mut bytes),
+    )
+    .and_then(|()| file.sync_all().map_err(|e| format!("{name}: {e}")));
+    match copied {
+        Ok(()) => Ok(bytes),
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(target);
+            Err(e)
+        }
     }
-    copied
 }
 
 fn limits(shown: &impl std::fmt::Display, what: &str) -> String {
