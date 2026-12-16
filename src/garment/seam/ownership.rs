@@ -6,9 +6,9 @@
 use super::{
     BoundaryCurve, BoundaryRef, MAX_CUTS_PER_EDGE, MAX_LAYERS_PER_POINT,
     exclusions::{
-        ActiveSeamCurve, EPS, OVERLAP_ULP_SLACK, build_1d_components, co_refine_1d,
-        component_has_shifted_self_cycle, component_is_non_sliver, extract_cycle_seam_sets,
-        extract_edge_links, find_overlapping_edges,
+        ActiveSeamCurve, EPS, build_1d_components, co_refine_1d, component_has_shifted_self_cycle,
+        component_is_non_sliver, extract_cycle_seam_sets, extract_edge_links,
+        find_overlapping_edges,
     },
     interpolate,
 };
@@ -178,6 +178,85 @@ fn sweep_distinct_seam_overlaps<T: Copy>(
                 }
             }
         }
+    }
+}
+
+/// Distinct-seam overlap sweep over `(lo, hi, eps, seam_pos, tag)` intervals where each span
+/// carries its own mapped boundary-parameter tolerance `eps`. Uses a Pareto frontier sorted by
+/// ascending `eps` so an unrelated coarser-tolerance span never masks a finer-tolerance overlap;
+/// when all spans share one `eps`, the frontier has size 1.
+fn sweep_distinct_seam_overlaps_per_span<T: Copy>(
+    mut spans: Vec<(f64, f64, f64, usize, T)>,
+    mut on_conflict: impl FnMut(usize, T),
+) {
+    if spans.len() < 2 {
+        return;
+    }
+    spans.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    type Best<T> = (f64, usize, T);
+    let mut frontier: Vec<(f64, Best<T>, Option<Best<T>>)> = Vec::new();
+    for (lo, hi, eps, seam_pos, tag) in spans {
+        if hi - lo <= eps {
+            continue;
+        }
+        frontier.retain_mut(|(_, b1, b2)| {
+            if b2.is_some_and(|(end2, _, _)| end2 <= lo) {
+                *b2 = None;
+            }
+            b1.0 > lo
+        });
+        for &(prev_eps, (end1, owner1, tag1), best2) in &frontier {
+            let tol = prev_eps.max(eps);
+            if owner1 != seam_pos {
+                if lo < end1.min(hi) - tol {
+                    on_conflict(seam_pos, tag);
+                    on_conflict(owner1, tag1);
+                }
+            } else if let Some((end2, owner2, tag2)) = best2
+                && lo < end2.min(hi) - tol
+            {
+                on_conflict(seam_pos, tag);
+                on_conflict(owner2, tag2);
+            }
+        }
+        let dominated = frontier.iter().any(|&(prev_eps, (end1, _, _), best2)| {
+            prev_eps <= eps && end1 >= hi && best2.is_some_and(|(end2, _, _)| end2 >= hi)
+        });
+        if dominated {
+            continue;
+        }
+        match frontier.binary_search_by(|(prev_eps, _, _)| prev_eps.total_cmp(&eps)) {
+            Ok(idx) => {
+                let (_, b1, b2) = &mut frontier[idx];
+                if b1.1 == seam_pos {
+                    if hi > b1.0 {
+                        *b1 = (hi, seam_pos, tag);
+                    }
+                } else if hi > b1.0 {
+                    *b2 = Some(*b1);
+                    *b1 = (hi, seam_pos, tag);
+                } else if b2.is_none_or(|(end2, _, _)| hi > end2) {
+                    *b2 = Some((hi, seam_pos, tag));
+                }
+            }
+            Err(idx) => {
+                frontier.insert(idx, (eps, (hi, seam_pos, tag), None));
+            }
+        }
+        let mut best_both_hi = f64::NEG_INFINITY;
+        frontier.retain(|&(_, (end1, _, _), best2)| {
+            if end1 <= best_both_hi {
+                return false;
+            }
+            if let Some((end2, _, _)) = best2 {
+                best_both_hi = best_both_hi.max(end1.min(end2));
+            }
+            true
+        });
     }
 }
 
@@ -410,57 +489,75 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
     let extracted = extract_edge_links(&active_curves);
     let links = extracted.links;
     let eps_alpha = extracted.eps_alpha;
-    let overlap_eps_alpha = extracted.overlap_eps_alpha;
     let snap_alpha = extracted.snap_alpha;
     let edge_len_m = extracted.edge_len_m;
     let edge_canon_key = extracted.edge_canon_key;
-    let overlapping_edges = find_overlapping_edges(&links, &overlap_eps_alpha);
+    let overlapping_edges = find_overlapping_edges(&links);
     if overlapping_edges.is_empty() {
         return report;
     }
 
     // Rule 1 (Part B): compiled intra-seam collinear self-overlap on the same canonical mesh edge.
     type CanonicalEdge = (usize, usize);
-    type SeamEdgeSpan = (f64, f64, usize, bool);
+    type SeamEdgeSpan = (f64, f64, f64, usize, bool);
     let mut by_seam_edge: BTreeMap<(usize, CanonicalEdge), Vec<SeamEdgeSpan>> = BTreeMap::new();
     for link in &links {
         let [a0, a1] = link.alpha_a;
         by_seam_edge
             .entry((link.seam_idx, link.e_a))
             .or_default()
-            .push((a0.min(a1), a0.max(a1), link.leaf_a, false));
+            .push((
+                a0.min(a1),
+                a0.max(a1),
+                link.overlap_eps_a,
+                link.leaf_a,
+                false,
+            ));
         let [b0, b1] = link.alpha_b;
         by_seam_edge
             .entry((link.seam_idx, link.e_b))
             .or_default()
-            .push((b0.min(b1), b0.max(b1), link.leaf_b, true));
+            .push((
+                b0.min(b1),
+                b0.max(b1),
+                link.overlap_eps_b,
+                link.leaf_b,
+                true,
+            ));
     }
-    for ((pos, edge), mut spans) in by_seam_edge {
+    for ((pos, _edge), mut spans) in by_seam_edge {
         if spans.len() < 2 {
             continue;
         }
-        let eps = overlap_eps_alpha
-            .get(&edge)
-            .copied()
-            .unwrap_or(EPS + OVERLAP_ULP_SLACK);
         spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        let mut furthest = (spans[0].1, spans[0].2, spans[0].3);
-        for &(lo, hi, leaf_idx, is_b) in &spans[1..] {
-            if lo < furthest.0.min(hi) - eps {
-                let seam = &seams[pos];
-                if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
-                    report.record_conflict(seam.seam_idx, key.clone(), || {
-                        format!("Overlapping seam ownership on {} / {}", key.0, key.1)
-                    });
-                }
-                if let Some(key) = seam_leaf_key(seam, furthest.1, furthest.2) {
-                    report.record_conflict(seam.seam_idx, key.clone(), || {
-                        format!("Overlapping seam ownership on {} / {}", key.0, key.1)
-                    });
+        let mut frontier: Vec<(f64, f64, usize, bool)> = Vec::new();
+        for &(lo, hi, eps, leaf_idx, is_b) in &spans {
+            if hi - lo <= eps {
+                continue;
+            }
+            frontier.retain(|&(_, prev_hi, _, _)| prev_hi > lo);
+            for &(prev_eps, prev_hi, prev_leaf, prev_is_b) in &frontier {
+                if lo < prev_hi.min(hi) - prev_eps.max(eps) {
+                    let seam = &seams[pos];
+                    if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
+                        report.record_conflict(seam.seam_idx, key.clone(), || {
+                            format!("Overlapping seam ownership on {} / {}", key.0, key.1)
+                        });
+                    }
+                    if let Some(key) = seam_leaf_key(seam, prev_leaf, prev_is_b) {
+                        report.record_conflict(seam.seam_idx, key.clone(), || {
+                            format!("Overlapping seam ownership on {} / {}", key.0, key.1)
+                        });
+                    }
                 }
             }
-            if hi > furthest.0 {
-                furthest = (hi, leaf_idx, is_b);
+            let dominated = frontier
+                .iter()
+                .any(|&(prev_eps, prev_hi, _, _)| prev_eps <= eps && prev_hi >= hi);
+            if !dominated {
+                frontier.retain(|&(prev_eps, prev_hi, _, _)| !(prev_eps >= eps && prev_hi <= hi));
+                let insert_at = frontier.partition_point(|&(prev_eps, _, _, _)| prev_eps < eps);
+                frontier.insert(insert_at, (eps, hi, leaf_idx, is_b));
             }
         }
     }
@@ -468,7 +565,7 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
     // Rule 2 (Level 2): cross-seam canonical mesh-edge pair overlap on either side
     // (covers collinear internal lines P.L1 <-> Q.edge and P.L2 <-> Q.edge).
     type EdgePairKey = (CanonicalEdge, CanonicalEdge, CanonicalEdge);
-    type EdgePairSpan = (f64, f64, usize, (usize, bool));
+    type EdgePairSpan = (f64, f64, f64, usize, (usize, bool));
     let mut edge_pair_map: BTreeMap<EdgePairKey, Vec<EdgePairSpan>> = BTreeMap::new();
     for link in &links {
         let (ep0, ep1) = if link.e_a <= link.e_b {
@@ -480,19 +577,27 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         edge_pair_map
             .entry((ep0, ep1, link.e_a))
             .or_default()
-            .push((a0.min(a1), a0.max(a1), link.seam_idx, (link.leaf_a, false)));
+            .push((
+                a0.min(a1),
+                a0.max(a1),
+                link.overlap_eps_a,
+                link.seam_idx,
+                (link.leaf_a, false),
+            ));
         let [b0, b1] = link.alpha_b;
         edge_pair_map
             .entry((ep0, ep1, link.e_b))
             .or_default()
-            .push((b0.min(b1), b0.max(b1), link.seam_idx, (link.leaf_b, true)));
+            .push((
+                b0.min(b1),
+                b0.max(b1),
+                link.overlap_eps_b,
+                link.seam_idx,
+                (link.leaf_b, true),
+            ));
     }
-    for ((_, _, side_edge), spans) in edge_pair_map {
-        let eps = overlap_eps_alpha
-            .get(&side_edge)
-            .copied()
-            .unwrap_or(EPS + OVERLAP_ULP_SLACK);
-        sweep_distinct_seam_overlaps(spans, eps, |pos, (leaf_idx, is_b)| {
+    for ((_, _, _side_edge), spans) in edge_pair_map {
+        sweep_distinct_seam_overlaps_per_span(spans, |pos, (leaf_idx, is_b)| {
             let seam = &seams[pos];
             if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
                 report.record_conflict(seam.seam_idx, key.clone(), || {
@@ -1269,5 +1374,292 @@ mod tests {
                 "{dir_label}: genuine 1e-10 self-overlap on 5e-9 micro-edge must be rejected by Rule 1 Part B"
             );
         }
+    }
+
+    #[test]
+    fn per_link_overlap_slack_decouples_unequal_collinear_lines() {
+        // Review L1 reproducer 1 (`PROBE_UNEQUAL_COLLINEAR`):
+        // L_short1 = [0.0, 0.5 + 5e-11] and L_short2 = [0.5, 1.0] share a 10 mm canonical edge
+        // (0, 1) (delta_k = 1.0) with an unrelated 2.0 m collinear line L_long (delta_k = 5e-3)
+        // sewn to BG. Adding s_bg must NEVER widen L_short1/L_short2's tolerance or hide their
+        // 5e-11 overlap.
+        let mesh = mesh_from_uvs(&[
+            [0.0, 0.0],  // 0: start of shared 10 mm edge
+            [0.01, 0.0], // 1: end of shared 10 mm edge
+            [2.0, 0.0],  // 2: end of 2.0 m L_long
+            [0.0, 0.2],  // 3: P start
+            [0.01, 0.2], // 4: P end
+            [0.0, 0.4],  // 5: BG start
+            [2.0, 0.4],  // 6: BG end
+        ]);
+        let l_short1 = BoundaryCurve::new(&mesh, vec![0, 1], [0.0, 0.5 + 5e-11], false).unwrap();
+        let l_short2 = BoundaryCurve::new(&mesh, vec![0, 1], [0.5, 1.0], false).unwrap();
+        let l_long = BoundaryCurve::new(&mesh, vec![0, 1, 2], [0.0, 1.0], false).unwrap();
+        let p_1 = BoundaryCurve::new(&mesh, vec![3, 4], [0.0, 0.5], false).unwrap();
+        let p_2 = BoundaryCurve::new(&mesh, vec![3, 4], [0.5, 1.0], false).unwrap();
+        let bg = BoundaryCurve::new(&mesh, vec![5, 6], [0.0, 1.0], false).unwrap();
+
+        let refs1 = vec![
+            (key("H", "L_short1"), [0.0, 0.5 + 5e-11]),
+            (key("P", "e"), [0.0, 0.5]),
+        ];
+        let refs2 = vec![
+            (key("H", "L_short2"), [0.5, 1.0]),
+            (key("P", "e"), [0.5, 1.0]),
+        ];
+        let refs_bg = vec![
+            (key("H", "L_long"), [0.0, 1.0]),
+            (key("BG", "e"), [0.0, 1.0]),
+        ];
+        let k_s1 = vec![key("H", "L_short1")];
+        let k_s2 = vec![key("H", "L_short2")];
+        let k_long = vec![key("H", "L_long")];
+        let k_p = vec![key("P", "e")];
+        let k_bg = vec![key("BG", "e")];
+
+        let make_s1 = || OwnershipSeam {
+            seam_idx: 0,
+            id: "s1",
+            valid_refs: &refs1,
+            a_keys: &k_s1,
+            b_keys: &k_p,
+            curves: Some((&l_short1, &p_1)),
+            notches: &[],
+        };
+        let make_s2 = || OwnershipSeam {
+            seam_idx: 1,
+            id: "s2",
+            valid_refs: &refs2,
+            a_keys: &k_s2,
+            b_keys: &k_p,
+            curves: Some((&l_short2, &p_2)),
+            notches: &[],
+        };
+        let s_bg = OwnershipSeam {
+            seam_idx: 2,
+            id: "s_bg",
+            valid_refs: &refs_bg,
+            a_keys: &k_long,
+            b_keys: &k_bg,
+            curves: Some((&l_long, &bg)),
+            notches: &[],
+        };
+
+        let alone = validate_ownership(&[make_s1(), make_s2()]);
+        assert!(
+            alone.compile_error.is_some(),
+            "s1/s2 overlap alone must fail"
+        );
+        let with_bg = validate_ownership(&[make_s1(), make_s2(), s_bg]);
+        assert_eq!(
+            with_bg.compile_error, alone.compile_error,
+            "unrelated L_long background seam must not widen L_short1/L_short2 tolerance"
+        );
+
+        // Also verify find_overlapping_edges cannot be shadowed when a coarser-eps link
+        // slightly extends past a tighter-eps link (Pareto frontier test):
+        // Use a 200 m L_very_long (delta_k = 5e-5, eps ~ 2e-8) covering [0.0, 0.5 + 1e-8] on (0, 1),
+        // l_narrow covering [0.5 - 5e-9, 0.5 + 5e-9] (len 1e-8 < 2e-8, eps ~ 1e-12), and
+        // l_short2 covering [0.5, 1.0] (eps ~ 1e-12). Neither l_narrow nor l_short2 exceeds
+        // L_very_long's 2e-8 slack, yet l_narrow and l_short2 overlap by 5e-9 >> 1e-12.
+        let mesh_frontier = mesh_from_uvs(&[
+            [0.0, 0.0],   // 0
+            [0.01, 0.0],  // 1
+            [200.0, 0.0], // 2
+            [0.0, 0.2],   // 3
+            [0.01, 0.2],  // 4
+            [0.0, 0.4],   // 5
+            [200.0, 0.4], // 6
+        ]);
+        let l_bg_partial = BoundaryCurve::new(
+            &mesh_frontier,
+            vec![0, 1, 2],
+            [0.0, (0.5 + 1e-8) * 5e-5],
+            false,
+        )
+        .unwrap();
+        let l_narrow =
+            BoundaryCurve::new(&mesh_frontier, vec![0, 1], [0.5 - 5e-9, 0.5 + 5e-9], false)
+                .unwrap();
+        let l_short2_f = BoundaryCurve::new(&mesh_frontier, vec![0, 1], [0.5, 1.0], false).unwrap();
+        let p_1_f = BoundaryCurve::new(&mesh_frontier, vec![3, 4], [0.0, 0.5], false).unwrap();
+        let p_2_f = BoundaryCurve::new(&mesh_frontier, vec![3, 4], [0.5, 1.0], false).unwrap();
+        let bg_f = BoundaryCurve::new(&mesh_frontier, vec![5, 6], [0.0, 1.0], false).unwrap();
+        let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let active = [
+            ActiveSeamCurve {
+                seam_idx: 0,
+                seam_id: "bg_partial",
+                a: &l_bg_partial,
+                b: &bg_f,
+                a_keys: &k_long,
+                b_keys: &k_bg,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+            ActiveSeamCurve {
+                seam_idx: 1,
+                seam_id: "narrow",
+                a: &l_narrow,
+                b: &p_1_f,
+                a_keys: &k_s1,
+                b_keys: &k_p,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+            ActiveSeamCurve {
+                seam_idx: 2,
+                seam_id: "s2",
+                a: &l_short2_f,
+                b: &p_2_f,
+                a_keys: &k_s2,
+                b_keys: &k_p,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+        ];
+        let extracted = extract_edge_links(&active);
+        let ov = find_overlapping_edges(&extracted.links);
+        assert!(
+            ov.contains(&(0, 1)),
+            "coarser-eps L_long span must not shadow tighter-eps overlap on (0, 1)"
+        );
+    }
+
+    #[test]
+    fn synthetic_sub_1e12_delta_k_caps_overlap_eps_below_edge_length() {
+        // Review L1 reproducer 2 (`PROBE_DELTA_K_6E13`):
+        // 2000 consecutive 6e-12 m micro-edges on a 10 m curve (delta_k = 6e-13) with L1 != L2
+        // overlapping across 1.2e-9 normalized parameter (1.2e-8 m).
+        let n_micro = 2000usize;
+        let micro_len = 6e-12;
+        let mut uvs = Vec::with_capacity(n_micro + 6);
+        uvs.push([0.0, 0.0]); // 0
+        let x_start = 5.0;
+        for i in 0..=n_micro {
+            uvs.push([x_start + (i as f64) * micro_len, 0.0]); // 1 ..= n_micro + 1
+        }
+        uvs.push([10.0, 0.0]); // n_micro + 2
+        let p0 = uvs.len();
+        uvs.push([0.0, 1.0]);
+        let p1 = uvs.len();
+        uvs.push([10.0, 1.0]);
+        let mesh = mesh_from_uvs(&uvs);
+
+        let verts: Vec<usize> = (0..=(n_micro + 2)).collect();
+        // Micro-edges span [0.5, 0.5 + 2000 * 6e-13] = [0.5, 0.5 + 1.2e-9].
+        let micro_lo = 0.5;
+        let micro_hi = 0.5 + (n_micro as f64) * 6e-13;
+        let c_l1 = BoundaryCurve::new(&mesh, verts.clone(), [0.0, micro_hi], false).unwrap();
+        let c_l2 = BoundaryCurve::new(&mesh, verts.clone(), [micro_lo, 1.0], false).unwrap();
+        let c_l2_rev = BoundaryCurve::new(&mesh, verts, [micro_lo, 1.0], true).unwrap();
+        let c_p1 = BoundaryCurve::new(&mesh, vec![p0, p1], [0.0, 0.5], false).unwrap();
+        let c_p2 = BoundaryCurve::new(&mesh, vec![p0, p1], [0.5, 1.0], false).unwrap();
+
+        let k_l1 = vec![key("H", "L1")];
+        let k_l2 = vec![key("H", "L2")];
+        let k_p = vec![key("P", "e")];
+        let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let active = [
+            ActiveSeamCurve {
+                seam_idx: 0,
+                seam_id: "s0",
+                a: &c_l1,
+                b: &c_p1,
+                a_keys: &k_l1,
+                b_keys: &k_p,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+            ActiveSeamCurve {
+                seam_idx: 1,
+                seam_id: "s1",
+                a: &c_l2,
+                b: &c_p2,
+                a_keys: &k_l2,
+                b_keys: &k_p,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+        ];
+        let extracted = extract_edge_links(&active);
+        assert!(
+            extracted
+                .links
+                .iter()
+                .all(|l| l.overlap_eps_a < 1.0 && l.overlap_eps_b < 1.0),
+            "every per-link overlap_eps must be strictly < 1.0"
+        );
+        let ov = find_overlapping_edges(&extracted.links);
+        assert!(
+            !ov.is_empty(),
+            "full-edge overlaps on delta_k=6e-13 micro-edges must be detected"
+        );
+
+        let refs0 = vec![
+            (key("H", "L1"), [0.0, micro_hi]),
+            (key("P", "e"), [0.0, 0.5]),
+        ];
+        let refs1 = vec![
+            (key("H", "L2"), [micro_lo, 1.0]),
+            (key("P", "e"), [0.5, 1.0]),
+        ];
+        let res_col = validate_ownership(&[
+            OwnershipSeam {
+                seam_idx: 0,
+                id: "s0",
+                valid_refs: &refs0,
+                a_keys: &k_l1,
+                b_keys: &k_p,
+                curves: Some((&c_l1, &c_p1)),
+                notches: &[],
+            },
+            OwnershipSeam {
+                seam_idx: 1,
+                id: "s1",
+                valid_refs: &refs1,
+                a_keys: &k_l2,
+                b_keys: &k_p,
+                curves: Some((&c_l2, &c_p2)),
+                notches: &[],
+            },
+        ]);
+        assert!(
+            res_col.compile_error.is_some(),
+            "Rule 2 Level 2 must reject 1.2e-9 overlap across delta_k=6e-13 micro-edges"
+        );
+
+        let refs_fold = vec![
+            (key("H", "L1"), [0.0, micro_hi]),
+            (key("H", "L2"), [micro_lo, 1.0]),
+        ];
+        let res_fold = validate_ownership(&[OwnershipSeam {
+            seam_idx: 0,
+            id: "fold",
+            valid_refs: &refs_fold,
+            a_keys: &k_l1,
+            b_keys: &k_l2,
+            curves: Some((&c_l1, &c_l2_rev)),
+            notches: &[],
+        }]);
+        assert!(
+            res_fold.compile_error.is_some(),
+            "Rule 1 Part B must reject 1.2e-9 self-overlap across delta_k=6e-13 micro-edges"
+        );
     }
 }

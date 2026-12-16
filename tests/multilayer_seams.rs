@@ -5842,12 +5842,12 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
     // Hostile Construction 13:
     // 13a & 13b: 2-layer abutting partial seams on a real compiled polygon edge with Δk < 1e-4
     //            at exact touch, 5e-13, and 1.0e-12 overlap.
-    // 13c: Four review B1 cases at 1.0e-12 overlap (Side::Bottom nx=1, Side::Top nx=3,
-    //      same-partner C1, single-seam self-fold C2).
-    // 13d: Micro-edge (delta_k < 1e-8) next to a macro-edge on a compiled boundary at 1.0e-12.
-    // 13e: Full sweep over overlaps 0.5e-12..1.0e-12, nx in {1, 2, 3, 7}, all 4 sides,
+    // (Note: the four review B1 cases at 1.0e-12 overlap live in standalone tests `b1_case_a_*`,
+    //  `b1_case_b_*`, `b1_case_c1_*`, and `b1_case_c2_*`.)
+    // 13c: Micro-edge (delta_k < 1e-8) next to a macro-edge on a compiled boundary at 1.0e-12.
+    // 13d: Full sweep over overlaps 0.5e-12..1.0e-12, nx in {1, 2, 3, 7}, all 4 sides,
     //      asserting fast path, legacy exclusion set, and weld_pairs == None.
-    // 13f: Isolated <= 10 um sliver (2 um) between distinct partners stays on fast path.
+    // 13e: Isolated <= 10 um sliver (2 um) between distinct partners stays on fast path.
     let mut t_base = base_v2_template();
     let fabric = t_base.fabrics[0].id.clone();
     // Build H (0.20 x 25.0 m) with nested RefineZones (outer 30 mm -> inner 2 mm) near
@@ -5959,7 +5959,7 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
         }
     }
 
-    // 13d: Real compiled polygon panel with a micro-edge (delta_k < 1e-8) next to macro-edges
+    // 13c: Real compiled polygon panel with a micro-edge (delta_k < 1e-8) next to macro-edges
     // on an internal line (total length 300 m, micro-segment 2e-6 m -> delta_k = 6.67e-9 < 1e-8).
     {
         let mut t = base_v2_template();
@@ -6030,18 +6030,18 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
                 true,
             ),
         ];
-        let c = t.compile().expect("13d micro-edge panel must compile");
+        let c = t.compile().expect("13c micro-edge panel must compile");
         let dk = min_dk(&c, "micro_line");
         assert!(
             dk < 1e-8,
-            "13d: expected micro-edge delta_k < 1e-8, got {dk:.3e}"
+            "13c: expected micro-edge delta_k < 1e-8, got {dk:.3e}"
         );
         assert!(audit_report(&t).unwrap().valid);
-        assert_exclusions_unchanged("13d_micro_edge_1e12", &c);
+        assert_exclusions_unchanged("13c_micro_edge_1e12", &c);
         assert!(c.seams.iter().all(|s| s.weld_pairs.is_none()));
     }
 
-    // 13e: Sweep over overlaps 0.5e-12..1.0e-12 and nx in {1, 2, 3, 7} on all four sides
+    // 13d: Sweep over overlaps 0.5e-12..1.0e-12 and nx in {1, 2, 3, 7} on all four sides
     // asserting compile Ok, audit valid, fast path, legacy exclusion set, and weld_pairs == None.
     let sweep_overlaps = [0.5e-12, 0.75e-12, 0.9e-12, 1.0e-12];
     let sweep_splits = [0.15, 0.25, 0.30, 0.40, 0.50, 0.61];
@@ -6053,7 +6053,7 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
                         if lo2 < hi1 - 1e-12 {
                             continue;
                         }
-                        let tag = format!("13e_{side:?}_nx{nx}_c{c}_{dir_tag}_ov{ov:.2e}");
+                        let tag = format!("13d_{side:?}_nx{nx}_c{c}_{dir_tag}_ov{ov:.2e}");
                         // Different partners:
                         let mut t = base_v2_template();
                         t.panels = vec![
@@ -6189,7 +6189,7 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
         }
     }
 
-    // 13f: A 2 um (<= 10 um) sliver overlap between two 2-layer seams on distinct partners
+    // 13e: A 2 um (<= 10 um) sliver overlap between two 2-layer seams on distinct partners
     // must still stay on the fast path (zero extra exclusions, weld_pairs == None, bit-identical VBD).
     {
         let mut t = base_v2_template();
@@ -6243,7 +6243,7 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
                 true,
             ),
         ];
-        assert_fast_path_and_bit_identical_vbd("13f_sliver_2um_fast_path", &t, 10);
+        assert_fast_path_and_bit_identical_vbd("13e_sliver_2um_fast_path", &t, 10);
     }
 }
 
@@ -9283,4 +9283,594 @@ fn b1_case_c2_single_seam_self_fold_1e12_compiles_and_keeps_fast_path() {
             "b1_case_c2_{tag}: s_fold weld_pairs must stay None"
         );
     }
+}
+
+#[test]
+fn l1_full_3503_case_overlap_slack_sweep_matches_71da698() {
+    // Re-runs the full 3,503-case overlap-slack sweep from review-v029-a2c.md Check 1 against
+    // the exact 71da698 boundary-parameter comparator `lo < hi - 1e-12`, covering:
+    //  1. Rectangle edges: 4 sides x nx in {1, 2, 3, 7} x c in {0.15, 0.30, 0.50} x 3 topologies
+    //     x 11 overlaps x 2 directions (3,168 cases).
+    //  2. Refined polygon edge (0.20 x 25.0 m, 2 mm RefineZone, Δk < 1e-4) x 3 topologies x 22 (66).
+    //  3. Compiled internal-line micro-edges (300 m with 2 um segment Δk=6.7e-9, 950 m with
+    //     1.1 um segment Δk=1.16e-9) split inside micro-edge & at macro/micro boundary
+    //     x 3 topologies x 22 (264).
+    //  4. Extreme M:N length-ratio chain (50.0 m + 0.01 m vs 50.01 m same_partner) x 5 (5).
+    // Total: 3,168 + 66 + 264 + 5 = 3,503 cases.
+    let overlaps = [
+        0.0, 1e-13, 5e-13, 9e-13, 1.0e-12, 1.01e-12, 1.1e-12, 2.0e-12, 1.0e-11, 1.0e-9, 1.0e-6,
+    ];
+    let mut total_cases = 0usize;
+    let mut same_or_fold_checked = 0usize;
+    let mut diff_fast_path = 0usize;
+    let mut diff_overlap_sliver = 0usize;
+    let mut diff_overlap_active = 0usize;
+
+    let check_case = |tag: &str,
+                      t: &GarmentTemplate,
+                      topology: &str,
+                      hi1: f64,
+                      lo2: f64,
+                      boundary_len_m: f64,
+                      total_cases: &mut usize,
+                      same_or_fold_checked: &mut usize,
+                      diff_fast_path: &mut usize,
+                      diff_overlap_sliver: &mut usize,
+                      diff_overlap_active: &mut usize| {
+        *total_cases += 1;
+        // Exact 71da698 comparator: `lo1.max(lo2) < hi1.min(hi2) - 1e-12`, where lo1=0, hi2=1.
+        let legacy_accepts = lo2 >= hi1 - 1e-12;
+        let compiled = t.compile();
+        let audit = audit_report(t).expect("audit_report must succeed");
+        assert_eq!(
+            compiled.is_ok(),
+            audit.valid,
+            "{tag}: compile/audit parity broken (compile={:?}, audit.valid={})",
+            compiled.as_ref().err(),
+            audit.valid
+        );
+
+        match topology {
+            "same" | "fold" => {
+                *same_or_fold_checked += 1;
+                if legacy_accepts {
+                    let g = compiled.unwrap_or_else(|e| {
+                        panic!("{tag}: 71da698-valid {topology} case must compile, got: {e}")
+                    });
+                    assert!(
+                        g.extra_seam_exclusions.is_empty(),
+                        "{tag}: 71da698-valid {topology} case must emit zero extra exclusions"
+                    );
+                    assert!(
+                        g.seams.iter().all(|s| s.weld_pairs.is_none()),
+                        "{tag}: 71da698-valid {topology} case must keep weld_pairs == None"
+                    );
+                } else {
+                    assert!(
+                        compiled.is_err(),
+                        "{tag}: 71da698-rejected {topology} case must be rejected"
+                    );
+                }
+            }
+            "diff" => {
+                let g = compiled.unwrap_or_else(|e| {
+                    panic!("{tag}: distinct-partner case must compile, got: {e}")
+                });
+                if legacy_accepts {
+                    *diff_fast_path += 1;
+                    assert!(
+                        g.extra_seam_exclusions.is_empty(),
+                        "{tag}: 71da698-valid diff case must stay on fast path (zero extra exclusions)"
+                    );
+                    assert!(
+                        g.seams.iter().all(|s| s.weld_pairs.is_none()),
+                        "{tag}: 71da698-valid diff case must keep weld_pairs == None"
+                    );
+                } else {
+                    let phys_ov_m = (hi1 - lo2).max(0.0) * boundary_len_m;
+                    if phys_ov_m > 1e-5 + 1e-9 {
+                        *diff_overlap_active += 1;
+                        assert!(
+                            g.seams.iter().all(|s| s.weld_pairs.is_some()),
+                            "{tag}: >10 um physical overlap ({phys_ov_m:.3e} m) must activate weld_pairs"
+                        );
+                    } else if phys_ov_m < 1e-5 - 1e-9 {
+                        *diff_overlap_sliver += 1;
+                        assert!(
+                            g.extra_seam_exclusions.is_empty(),
+                            "{tag}: <=10 um sliver ({phys_ov_m:.3e} m) must stay on fast path"
+                        );
+                        assert!(
+                            g.seams.iter().all(|s| s.weld_pairs.is_none()),
+                            "{tag}: <=10 um sliver ({phys_ov_m:.3e} m) must keep weld_pairs == None"
+                        );
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    };
+
+    let base = base_v2_template();
+    let fabric = base.fabrics[0].id.clone();
+
+    // 1. Rectangle sweep: 4 sides x nx in {1, 2, 3, 7} x c in {0.15, 0.30, 0.50} x 3 topologies x 22
+    for side in [Side::Top, Side::Bottom, Side::Left, Side::Right] {
+        for nx in [1usize, 2, 3, 7] {
+            let mut t_rect = base.clone();
+            t_rect.panels = vec![
+                make_placed_rect_panel(
+                    "H",
+                    &fabric,
+                    0.30,
+                    0.30,
+                    nx,
+                    nx,
+                    DVec3::new(0.0, 1.0, 0.0),
+                    DVec3::ZERO,
+                    vec![],
+                ),
+                make_placed_rect_panel(
+                    "P1",
+                    &fabric,
+                    0.30,
+                    0.30,
+                    1,
+                    1,
+                    DVec3::new(0.0, 1.4, 0.02),
+                    DVec3::ZERO,
+                    vec![],
+                ),
+                make_placed_rect_panel(
+                    "P2",
+                    &fabric,
+                    0.30,
+                    0.30,
+                    1,
+                    1,
+                    DVec3::new(0.0, 1.4, -0.02),
+                    DVec3::ZERO,
+                    vec![],
+                ),
+            ];
+            for &c in &[0.15, 0.30, 0.50] {
+                for &ov in &overlaps {
+                    for (dir_tag, hi1, lo2) in [("minus", c, c - ov), ("plus", c + ov, c)] {
+                        // diff
+                        t_rect.seams = vec![
+                            make_seam(
+                                "s1",
+                                rect_ref("H", side, [0.0, hi1]),
+                                rect_ref("P1", Side::Top, [0.0, 1.0]),
+                                true,
+                            ),
+                            make_seam(
+                                "s2",
+                                rect_ref("H", side, [lo2, 1.0]),
+                                rect_ref("P2", Side::Top, [0.0, 1.0]),
+                                true,
+                            ),
+                        ];
+                        check_case(
+                            &format!("rect_{side:?}_nx{nx}_c{c}_{dir_tag}_ov{ov:.2e}_diff"),
+                            &t_rect,
+                            "diff",
+                            hi1,
+                            lo2,
+                            0.30,
+                            &mut total_cases,
+                            &mut same_or_fold_checked,
+                            &mut diff_fast_path,
+                            &mut diff_overlap_sliver,
+                            &mut diff_overlap_active,
+                        );
+                        // same
+                        t_rect.seams = vec![
+                            make_seam(
+                                "s1",
+                                rect_ref("H", side, [0.0, hi1]),
+                                rect_ref("P1", Side::Top, [0.0, 0.5]),
+                                true,
+                            ),
+                            make_seam(
+                                "s2",
+                                rect_ref("H", side, [lo2, 1.0]),
+                                rect_ref("P1", Side::Top, [0.5, 1.0]),
+                                true,
+                            ),
+                        ];
+                        check_case(
+                            &format!("rect_{side:?}_nx{nx}_c{c}_{dir_tag}_ov{ov:.2e}_same"),
+                            &t_rect,
+                            "same",
+                            hi1,
+                            lo2,
+                            0.30,
+                            &mut total_cases,
+                            &mut same_or_fold_checked,
+                            &mut diff_fast_path,
+                            &mut diff_overlap_sliver,
+                            &mut diff_overlap_active,
+                        );
+                        // fold
+                        t_rect.seams = vec![make_seam(
+                            "fold",
+                            rect_ref("H", side, [0.0, hi1]),
+                            rect_ref("H", side, [lo2, 1.0]),
+                            true,
+                        )];
+                        check_case(
+                            &format!("rect_{side:?}_nx{nx}_c{c}_{dir_tag}_ov{ov:.2e}_fold"),
+                            &t_rect,
+                            "fold",
+                            hi1,
+                            lo2,
+                            0.30,
+                            &mut total_cases,
+                            &mut same_or_fold_checked,
+                            &mut diff_fast_path,
+                            &mut diff_overlap_sliver,
+                            &mut diff_overlap_active,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Refined polygon edge (0.20 x 25.0 m, 2 mm RefineZone, Δk < 1e-4): 66 cases.
+    {
+        let scale_y = 25.0;
+        let y_mid = 0.61 * scale_y;
+        let make_box_zone = |x0: f64, x1: f64, y0: f64, y1: f64, edge_m: f64| RefineZone {
+            triangles: vec![
+                [DVec2::new(x0, y0), DVec2::new(x1, y0), DVec2::new(x1, y1)],
+                [DVec2::new(x0, y0), DVec2::new(x1, y1), DVec2::new(x0, y1)],
+            ],
+            edge_m,
+        };
+        let mut t_ref = base.clone();
+        t_ref.panels = vec![
+            rect_panel(
+                "H",
+                &fabric,
+                0.20,
+                scale_y,
+                MeshingSettings {
+                    target_edge_m: 0.25,
+                    anisotropy: 1.0,
+                    min_angle_degrees: 20.0,
+                    max_vertices: 50_000,
+                    refine: vec![
+                        make_box_zone(0.05, 0.20, y_mid - 0.12, y_mid + 0.12, 0.03),
+                        make_box_zone(0.14, 0.20, y_mid - 0.025, y_mid + 0.025, 0.002),
+                    ],
+                    ..Default::default()
+                },
+                DVec3::new(0.0, 1.0, 0.0),
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "P1",
+                &fabric,
+                0.20,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.3, 1.0, 0.02),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "P2",
+                &fabric,
+                0.20,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.3, 1.0, -0.02),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ];
+        let c = 0.61;
+        for &ov in &overlaps {
+            for (dir_tag, hi1, lo2) in [("minus", c, c - ov), ("plus", c + ov, c)] {
+                t_ref.seams = vec![
+                    make_seam(
+                        "s1",
+                        edge_ref("H", "right", [0.0, hi1]),
+                        rect_ref("P1", Side::Top, [0.0, 1.0]),
+                        true,
+                    ),
+                    make_seam(
+                        "s2",
+                        edge_ref("H", "right", [lo2, 1.0]),
+                        rect_ref("P2", Side::Top, [0.0, 1.0]),
+                        true,
+                    ),
+                ];
+                check_case(
+                    &format!("refined_{dir_tag}_ov{ov:.2e}_diff"),
+                    &t_ref,
+                    "diff",
+                    hi1,
+                    lo2,
+                    scale_y,
+                    &mut total_cases,
+                    &mut same_or_fold_checked,
+                    &mut diff_fast_path,
+                    &mut diff_overlap_sliver,
+                    &mut diff_overlap_active,
+                );
+                t_ref.seams = vec![
+                    make_seam(
+                        "s1",
+                        edge_ref("H", "right", [0.0, hi1]),
+                        rect_ref("P1", Side::Top, [0.0, 0.5]),
+                        true,
+                    ),
+                    make_seam(
+                        "s2",
+                        edge_ref("H", "right", [lo2, 1.0]),
+                        rect_ref("P1", Side::Top, [0.5, 1.0]),
+                        true,
+                    ),
+                ];
+                check_case(
+                    &format!("refined_{dir_tag}_ov{ov:.2e}_same"),
+                    &t_ref,
+                    "same",
+                    hi1,
+                    lo2,
+                    scale_y,
+                    &mut total_cases,
+                    &mut same_or_fold_checked,
+                    &mut diff_fast_path,
+                    &mut diff_overlap_sliver,
+                    &mut diff_overlap_active,
+                );
+                t_ref.seams = vec![make_seam(
+                    "fold",
+                    edge_ref("H", "right", [0.0, hi1]),
+                    edge_ref("H", "right", [lo2, 1.0]),
+                    true,
+                )];
+                check_case(
+                    &format!("refined_{dir_tag}_ov{ov:.2e}_fold"),
+                    &t_ref,
+                    "fold",
+                    hi1,
+                    lo2,
+                    scale_y,
+                    &mut total_cases,
+                    &mut same_or_fold_checked,
+                    &mut diff_fast_path,
+                    &mut diff_overlap_sliver,
+                    &mut diff_overlap_active,
+                );
+            }
+        }
+    }
+
+    // 3. Compiled internal-line micro-edges (300 m / 2 um and 950 m / 1.1 um) x 2 split locations
+    //    x 3 topologies x 22 = 264 cases.
+    for (curve_tag, len_x, micro) in [("micro300", 300.0, 2.0e-6), ("micro950", 950.0, 1.1e-6)] {
+        let line_len = len_x - 2.0;
+        let x_mid = 0.5 * len_x;
+        let line = InternalLine {
+            id: "micro_line".into(),
+            points: vec![
+                DVec2::new(1.0, 0.25),
+                DVec2::new(x_mid, 0.25),
+                DVec2::new(x_mid + micro, 0.25),
+                DVec2::new(len_x - 1.0, 0.25),
+            ],
+            tangents: vec![DVec2::ZERO; 4],
+            closed: false,
+            group: None,
+        };
+        let mut t_micro = base.clone();
+        t_micro.panels = vec![
+            rect_panel(
+                "H",
+                &fabric,
+                len_x,
+                0.50,
+                MeshingSettings {
+                    target_edge_m: 0.50,
+                    anisotropy: 4.0,
+                    min_angle_degrees: 15.0,
+                    max_vertices: 100_000,
+                    ..Default::default()
+                },
+                DVec3::new(0.0, 1.0, 0.0),
+                vec![line],
+            ),
+            make_placed_rect_panel(
+                "P1",
+                &fabric,
+                1.0,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 1.5, 0.02),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "P2",
+                &fabric,
+                1.0,
+                0.20,
+                1,
+                1,
+                DVec3::new(2.0, 1.5, -0.02),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ];
+        let split_inside = (x_mid - 1.0 + 0.5 * micro) / line_len;
+        let split_boundary = (x_mid - 1.0) / line_len;
+        for (split_tag, c) in [("inside", split_inside), ("boundary", split_boundary)] {
+            for &ov in &overlaps {
+                for (dir_tag, hi1, lo2) in [("minus", c, c - ov), ("plus", c + ov, c)] {
+                    t_micro.seams = vec![
+                        make_seam(
+                            "s1",
+                            edge_ref("H", "micro_line", [0.0, hi1]),
+                            rect_ref("P1", Side::Top, [0.0, 1.0]),
+                            true,
+                        ),
+                        make_seam(
+                            "s2",
+                            edge_ref("H", "micro_line", [lo2, 1.0]),
+                            rect_ref("P2", Side::Top, [0.0, 1.0]),
+                            true,
+                        ),
+                    ];
+                    check_case(
+                        &format!("{curve_tag}_{split_tag}_{dir_tag}_ov{ov:.2e}_diff"),
+                        &t_micro,
+                        "diff",
+                        hi1,
+                        lo2,
+                        line_len,
+                        &mut total_cases,
+                        &mut same_or_fold_checked,
+                        &mut diff_fast_path,
+                        &mut diff_overlap_sliver,
+                        &mut diff_overlap_active,
+                    );
+                    t_micro.seams = vec![
+                        make_seam(
+                            "s1",
+                            edge_ref("H", "micro_line", [0.0, hi1]),
+                            rect_ref("P1", Side::Top, [0.0, 0.5]),
+                            true,
+                        ),
+                        make_seam(
+                            "s2",
+                            edge_ref("H", "micro_line", [lo2, 1.0]),
+                            rect_ref("P1", Side::Top, [0.5, 1.0]),
+                            true,
+                        ),
+                    ];
+                    check_case(
+                        &format!("{curve_tag}_{split_tag}_{dir_tag}_ov{ov:.2e}_same"),
+                        &t_micro,
+                        "same",
+                        hi1,
+                        lo2,
+                        line_len,
+                        &mut total_cases,
+                        &mut same_or_fold_checked,
+                        &mut diff_fast_path,
+                        &mut diff_overlap_sliver,
+                        &mut diff_overlap_active,
+                    );
+                    t_micro.seams = vec![make_seam(
+                        "fold",
+                        edge_ref("H", "micro_line", [0.0, hi1]),
+                        edge_ref("H", "micro_line", [lo2, 1.0]),
+                        true,
+                    )];
+                    check_case(
+                        &format!("{curve_tag}_{split_tag}_{dir_tag}_ov{ov:.2e}_fold"),
+                        &t_micro,
+                        "fold",
+                        hi1,
+                        lo2,
+                        line_len,
+                        &mut total_cases,
+                        &mut same_or_fold_checked,
+                        &mut diff_fast_path,
+                        &mut diff_overlap_sliver,
+                        &mut diff_overlap_active,
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Extreme M:N length-ratio chain (50.0 m + 0.01 m vs 50.01 m same_partner): 5 cases.
+    {
+        let mut t_mn = base.clone();
+        t_mn.panels = vec![
+            make_placed_rect_panel(
+                "H_LONG",
+                &fabric,
+                50.0,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 1.0, 0.0),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "H_SHORT",
+                &fabric,
+                0.01,
+                0.20,
+                1,
+                1,
+                DVec3::new(50.1, 1.0, 0.0),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "P",
+                &fabric,
+                50.01,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 1.4, 0.02),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ];
+        let c = 0.5;
+        for &ov in &[1.0e-12, 1.05e-12, 2.0e-12, 1.0e-11, 1.0e-9] {
+            let hi1 = c;
+            let lo2 = c - ov;
+            t_mn.seams = vec![
+                SeamSpec {
+                    id: "s1".into(),
+                    a: rect_ref("H_LONG", Side::Top, [0.0, 1.0]),
+                    a_tail: vec![rect_ref("H_SHORT", Side::Top, [0.0, hi1])],
+                    b: rect_ref("P", Side::Top, [0.0, 0.5]),
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                },
+                make_seam(
+                    "s2",
+                    rect_ref("H_SHORT", Side::Top, [lo2, 1.0]),
+                    rect_ref("P", Side::Top, [0.5, 1.0]),
+                    true,
+                ),
+            ];
+            check_case(
+                &format!("mn_extreme_ov{ov:.2e}"),
+                &t_mn,
+                "same",
+                hi1,
+                lo2,
+                0.01,
+                &mut total_cases,
+                &mut same_or_fold_checked,
+                &mut diff_fast_path,
+                &mut diff_overlap_sliver,
+                &mut diff_overlap_active,
+            );
+        }
+    }
+
+    assert_eq!(total_cases, 3503, "expected all 3,503 sweep cases");
+    assert_eq!(same_or_fold_checked, 2337);
+    assert!(diff_fast_path > 500 && diff_overlap_sliver > 500 && diff_overlap_active >= 8);
 }

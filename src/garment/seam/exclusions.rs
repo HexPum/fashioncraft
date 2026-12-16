@@ -19,6 +19,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 pub(crate) const EPS: f64 = 1e-12;
 const MAX_EPS_ALPHA: f64 = 1e-4;
+/// Upper cap on per-link edge-local overlap slack, kept strictly below the canonical edge length
+/// (`1.0`) so synthetic micro-edges with `delta_k <= 1e-12` never saturate to `>= 1.0` and hide
+/// full-edge overlaps.
+const MAX_OVERLAP_EPS_ALPHA: f64 = 1.0 - 1e-6;
 /// Extra ULP safety margin added when mapping whole-boundary `EPS` (`1e-12`) into edge-local
 /// `alpha` space for ownership/fast-path overlap checks, absorbing 1–4 ULP rounding in
 /// `locate_edge_on_curve` (`(s - k_i) / delta_k`, `1.0 - w`, and sweep subtraction).
@@ -27,7 +31,7 @@ pub(crate) const OVERLAP_ULP_SLACK: f64 = 8.0 * f64::EPSILON;
 /// cycle round-trip displacements in `co_refine_1d` and `component_has_shifted_self_cycle`,
 /// and to the non-sliver width filter in `validate_ownership` and `compute_exclusions_and_welding`.
 /// Does not snap or move cuts in `build_initial_cuts` or `build_1d_components`, and does not
-/// alter `eps_alpha` in co-refinement or `overlap_eps_alpha` in Rules 1–2 / `find_overlapping_edges`.
+/// alter `eps_alpha` in co-refinement or per-link `overlap_eps` in Rules 1–2 / `find_overlapping_edges`.
 pub(crate) const CO_REFINE_SNAP_M: f64 = 1e-5;
 
 /// Total-ordering wrapper for finite `f64` boundary positions (`-0.0` canonicalized to `0.0`).
@@ -112,8 +116,15 @@ pub(crate) struct EdgeLink {
     pub s_span: [f64; 2],
     pub e_a: (usize, usize),
     pub alpha_a: [f64; 2],
+    /// Per-link side-A overlap tolerance mapped from this link's own `delta_k` and capped
+    /// strictly below the canonical edge length (`1.0`), so unrelated links sharing `e_a` never
+    /// widen this link's `1e-12` boundary-parameter slack.
+    pub overlap_eps_a: f64,
     pub e_b: (usize, usize),
     pub alpha_b: [f64; 2],
+    /// Per-link side-B overlap tolerance mapped from this link's own `delta_k` and capped
+    /// strictly below the canonical edge length (`1.0`).
+    pub overlap_eps_b: f64,
     /// Canonical side ordering independent of `template.panels`, `template.seams`, and A/B side:
     /// `canon_e0` carries the smaller `SideCanonKey` and `canon_alpha0[0] <= canon_alpha0[1]`.
     pub canon_e0: (usize, usize),
@@ -143,11 +154,6 @@ pub(crate) struct ExtractedEdgeLinks {
     /// Knot-span-scaled numerical tolerance `(1e-12 / min_delta_k).min(1e-4)` for cut
     /// deduplication, 1D co-refinement, `build_1d_components`, and `PointKey` lookup.
     pub eps_alpha: BTreeMap<(usize, usize), f64>,
-    /// Ownership/fast-path overlap tolerance `eps_alpha.max((EPS + OVERLAP_ULP_SLACK) / min_delta_k
-    /// + OVERLAP_ULP_SLACK)` for Rule 1 Part B, Rule 2 Level 2, and `find_overlapping_edges`.
-    /// Never shrinks below whole-boundary `1e-12` touching slack on micro-edges (`min_delta_k < 1e-8`)
-    /// and absorbs 1–4 ULP rounding of edge-local `alpha`.
-    pub overlap_eps_alpha: BTreeMap<(usize, usize), f64>,
     /// Physical-length 10 µm tolerance `(10 µm / edge_len_m).max(eps_alpha)` for exact
     /// cycle-displacement checking in `co_refine_1d` and `component_has_shifted_self_cycle`.
     pub snap_alpha: BTreeMap<(usize, usize), f64>,
@@ -234,13 +240,12 @@ fn eps_alpha_for(min_delta_k: f64) -> f64 {
     }
 }
 
-fn overlap_eps_alpha_for(min_delta_k: f64, eps_alpha: f64) -> f64 {
-    let mapped = if min_delta_k > 0.0 {
-        (EPS + OVERLAP_ULP_SLACK) / min_delta_k + OVERLAP_ULP_SLACK
+pub(crate) fn overlap_eps_alpha_for(delta_k: f64) -> f64 {
+    if delta_k > 0.0 {
+        ((EPS + OVERLAP_ULP_SLACK) / delta_k + OVERLAP_ULP_SLACK).min(MAX_OVERLAP_EPS_ALPHA)
     } else {
-        1.0
-    };
-    eps_alpha.max(mapped)
+        MAX_OVERLAP_EPS_ALPHA
+    }
 }
 
 fn snap_alpha_for(edge_len_m: f64, eps_alpha: f64) -> f64 {
@@ -508,8 +513,10 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
                 s_span: [s0, s1],
                 e_a: loc_a.edge,
                 alpha_a: loc_a.alpha,
+                overlap_eps_a: overlap_eps_alpha_for(loc_a.delta_k),
                 e_b: loc_b.edge,
                 alpha_b: loc_b.alpha,
+                overlap_eps_b: overlap_eps_alpha_for(loc_b.delta_k),
                 canon_e0: loc_a.edge,
                 canon_alpha0: loc_a.alpha,
                 canon_e1: loc_b.edge,
@@ -578,11 +585,8 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
     });
 
     let mut eps_alpha: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    let mut overlap_eps_alpha: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     for (edge, dk) in min_delta_k {
-        let eps = eps_alpha_for(dk);
-        eps_alpha.insert(edge, eps);
-        overlap_eps_alpha.insert(edge, overlap_eps_alpha_for(dk, eps));
+        eps_alpha.insert(edge, eps_alpha_for(dk));
     }
     let snap_alpha: BTreeMap<(usize, usize), f64> = eps_alpha
         .iter()
@@ -594,7 +598,6 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
     ExtractedEdgeLinks {
         links,
         eps_alpha,
-        overlap_eps_alpha,
         snap_alpha,
         edge_len_m,
         edge_canon_key,
@@ -602,54 +605,62 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
 }
 
 /// Returns all canonical mesh edges `e` that carry at least two `EdgeLink`s whose intervals
-/// strictly overlap beyond `overlap_eps_alpha(e)` (including intra-seam collinear self-overlaps).
-pub(crate) fn find_overlapping_edges(
-    links: &[EdgeLink],
-    overlap_eps_alpha: &BTreeMap<(usize, usize), f64>,
-) -> BTreeSet<(usize, usize)> {
-    let mut by_edge: BTreeMap<(usize, usize), Vec<[f64; 2]>> = BTreeMap::new();
+/// strictly overlap beyond their per-link `overlap_eps` (including intra-seam collinear
+/// self-overlaps). Uses a Pareto frontier over `(eps, hi)` so a wider-tolerance link on the same
+/// canonical edge never masks an overlap between two tighter-tolerance links.
+pub(crate) fn find_overlapping_edges(links: &[EdgeLink]) -> BTreeSet<(usize, usize)> {
+    type CanonicalEdge = (usize, usize);
+    type EdgeSpanWithEps = (f64, f64, f64);
+    let mut by_edge: BTreeMap<CanonicalEdge, Vec<EdgeSpanWithEps>> = BTreeMap::new();
     for link in links {
         let [a0, a1] = link.alpha_a;
         by_edge
             .entry(link.e_a)
             .or_default()
-            .push([a0.min(a1), a0.max(a1)]);
+            .push((a0.min(a1), a0.max(a1), link.overlap_eps_a));
         let [b0, b1] = link.alpha_b;
         by_edge
             .entry(link.e_b)
             .or_default()
-            .push([b0.min(b1), b0.max(b1)]);
+            .push((b0.min(b1), b0.max(b1), link.overlap_eps_b));
     }
     let mut overlapping = BTreeSet::new();
     for (edge, mut spans) in by_edge {
         if spans.len() < 2 {
             continue;
         }
-        let eps = overlap_eps_alpha
-            .get(&edge)
-            .copied()
-            .unwrap_or(EPS + OVERLAP_ULP_SLACK);
-        spans.sort_by(|x, y| x[0].total_cmp(&y[0]).then_with(|| x[1].total_cmp(&y[1])));
-        let mut furthest = spans[0][1];
-        for span in &spans[1..] {
-            if span[0] < furthest.min(span[1]) - eps {
+        spans.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+        let mut frontier: Vec<(f64, f64)> = Vec::new();
+        for (lo, hi, eps) in spans {
+            if hi - lo <= eps {
+                continue;
+            }
+            frontier.retain(|&(_, prev_hi)| prev_hi > lo);
+            if frontier
+                .iter()
+                .any(|&(prev_eps, prev_hi)| lo < prev_hi.min(hi) - prev_eps.max(eps))
+            {
                 overlapping.insert(edge);
                 break;
             }
-            furthest = furthest.max(span[1]);
+            let dominated = frontier
+                .iter()
+                .any(|&(prev_eps, prev_hi)| prev_eps <= eps && prev_hi >= hi);
+            if !dominated {
+                frontier.retain(|&(prev_eps, prev_hi)| !(prev_eps >= eps && prev_hi <= hi));
+                let pos = frontier.partition_point(|&(prev_eps, _)| prev_eps < eps);
+                frontier.insert(pos, (eps, hi));
+            }
         }
     }
     overlapping
 }
 
 /// Returns `true` iff any canonical mesh edge `e` carries two `EdgeLink`s whose intervals
-/// strictly overlap beyond `overlap_eps_alpha(e)`.
+/// strictly overlap beyond their per-link `overlap_eps`.
 #[cfg(test)]
-pub(crate) fn has_any_edge_overlap(
-    links: &[EdgeLink],
-    overlap_eps_alpha: &BTreeMap<(usize, usize), f64>,
-) -> bool {
-    !find_overlapping_edges(links, overlap_eps_alpha).is_empty()
+pub(crate) fn has_any_edge_overlap(links: &[EdgeLink]) -> bool {
+    !find_overlapping_edges(links).is_empty()
 }
 
 /// Result of 1D co-refinement across overlapping canonical mesh edges.
@@ -1895,11 +1906,10 @@ pub(crate) fn compute_exclusions_and_welding(
     let extracted = extract_edge_links(seams);
     let links = &extracted.links;
     let eps_alpha = &extracted.eps_alpha;
-    let overlap_eps_alpha = &extracted.overlap_eps_alpha;
     let snap_alpha = &extracted.snap_alpha;
     let edge_len_m = &extracted.edge_len_m;
     let edge_canon_key = &extracted.edge_canon_key;
-    let overlapping_edges = find_overlapping_edges(links, overlap_eps_alpha);
+    let overlapping_edges = find_overlapping_edges(links);
     if junction_vertices.is_empty() && overlapping_edges.is_empty() {
         return ExclusionsAndWelding {
             extra_seam_exclusions: Vec::new(),
@@ -2580,7 +2590,7 @@ mod tests {
 
         let extracted = extract_edge_links(&active);
         assert!(
-            !has_any_edge_overlap(&extracted.links, &extracted.overlap_eps_alpha),
+            !has_any_edge_overlap(&extracted.links),
             "abutting partial seams within 0.5e-12 on Δk=5e-5 edge must not falsely overlap"
         );
     }
@@ -2736,7 +2746,7 @@ mod tests {
             },
         ];
         let extracted = extract_edge_links(&active);
-        let overlapping = find_overlapping_edges(&extracted.links, &extracted.overlap_eps_alpha);
+        let overlapping = find_overlapping_edges(&extracted.links);
         assert!(overlapping.contains(&(0, 1)));
         let corefined = co_refine_1d(
             &extracted.links,
@@ -3112,7 +3122,7 @@ mod tests {
                 ];
                 let extracted = extract_edge_links(&active);
                 assert!(
-                    !has_any_edge_overlap(&extracted.links, &extracted.overlap_eps_alpha),
+                    !has_any_edge_overlap(&extracted.links),
                     "{dir_label}/{case_label}: 1e-12 touch on delta_k=5e-9 micro-edge must not overlap"
                 );
                 let computed =
@@ -3158,7 +3168,7 @@ mod tests {
                 },
             ];
             let extracted = extract_edge_links(&active);
-            let ov = find_overlapping_edges(&extracted.links, &extracted.overlap_eps_alpha);
+            let ov = find_overlapping_edges(&extracted.links);
             assert!(
                 ov.contains(&(1, 2)),
                 "{dir_label}: genuine 1e-10 overlap on 5e-9 micro-edge must be detected, got {ov:?}"
