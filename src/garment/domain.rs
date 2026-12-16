@@ -130,8 +130,16 @@ pub(crate) fn simple(points: &[DVec2], closed: bool) -> Result<(), String> {
         }
         if closed || i + 1 < seg.len() {
             let d = seg[(i + 1) % seg.len()][1];
-            if (b - a).perp_dot(d - b).abs() < 1e-12 && (b - a).dot(d - b) < 0. {
-                return Err("A line cannot double back over its own segment".into());
+            let u = b - a;
+            let v = d - b;
+            let lu = u.length();
+            let lv = v.length();
+            if lu > 0. && lv > 0. {
+                let u_hat = u / lu;
+                let v_hat = v / lv;
+                if u_hat.perp_dot(v_hat).abs() < 1e-9 && u_hat.dot(v_hat) < 0. {
+                    return Err("A line cannot double back over its own segment".into());
+                }
             }
         }
         for (j, [c, d]) in seg.iter().copied().enumerate().skip(i + 1) {

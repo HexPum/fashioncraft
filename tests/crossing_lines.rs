@@ -2740,3 +2740,400 @@ fn grading_subnormal_squared_tangent_normalizes_without_nan_or_misdispatch() {
         t_curve_ref * scale_ratio
     );
 }
+
+/// Review Low 1: an outer contour with a `~1.1 µm`-leg `48.45°` V-notch (which built cleanly on
+/// `71da698` and has `|u x v| < 1e-12 m²`) must be accepted across all four entry points and
+/// mesh via the unmodified legacy path (bit-identical to `71da698` on Linux x86-64, and
+/// bit-identical to `build_legacy_direct` on every platform), while genuine `180°` double-backs
+/// remain rejected across all four entry points at both macro and micrometre scales.
+#[test]
+fn micro_v_notch_outline_builds_identically_and_real_double_backs_stay_rejected() {
+    let mat = Material::default();
+    let settings = MeshingSettings::default();
+    let v_notch = PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.3, 0.0),
+            DVec2::new(0.3, 0.3),
+            DVec2::new(0.15000045, 0.3),
+            DVec2::new(0.15, 0.2999990),
+            DVec2::new(0.14999955, 0.3),
+            DVec2::new(0.0, 0.3),
+        ],
+        edges: vec![
+            "bottom".into(),
+            "right".into(),
+            "top_r".into(),
+            "notch_r".into(),
+            "notch_l".into(),
+            "top_l".into(),
+            "left".into(),
+        ],
+        subdivisions: 0,
+        meshing: Some(settings.clone()),
+        curves: BTreeMap::new(),
+        holes: vec![],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+
+    let outer = v_notch
+        .validate_geometry()
+        .expect("validate_geometry must accept 1.1 µm-leg 48.45° V-notch");
+    assert_eq!(outer.len(), 7);
+    assert_eq!(
+        apply::check(&v_notch),
+        Ok(()),
+        "grading::apply::check must accept 1.1 µm-leg 48.45° V-notch"
+    );
+    assert_eq!(
+        v_notch.domain_validation_kind().unwrap(),
+        "boundary_only",
+        "V-notch without holes/lines must stay on boundary_only legacy path"
+    );
+    let built = v_notch
+        .build(&mat)
+        .expect("PolygonPattern::build must accept 1.1 µm-leg 48.45° V-notch");
+    let direct = v_notch
+        .build_legacy_direct(&mat)
+        .expect("build_legacy_direct must accept 1.1 µm-leg 48.45° V-notch");
+    assert!(built.junction_vertices.is_empty());
+    let tri = meshing::triangulate_domain(&outer, &v_notch.edges, &[], &[], &settings)
+        .expect("triangulate_domain must accept 1.1 µm-leg 48.45° V-notch");
+    assert_eq!(tri.uv.len(), built.mesh.uv.len());
+
+    // Every platform: bit-identical to direct legacy path in the same run.
+    let uv_bits = |pts: &[DVec2]| -> Vec<(u64, u64)> {
+        pts.iter().map(|p| (p.x.to_bits(), p.y.to_bits())).collect()
+    };
+    assert_eq!(uv_bits(&built.mesh.uv), uv_bits(&direct.mesh.uv));
+    let tri_verts = |m: &fashioncraft::model::Mesh| -> Vec<[usize; 3]> {
+        m.triangles.iter().map(|t| t.vertices).collect()
+    };
+    assert_eq!(tri_verts(&built.mesh), tri_verts(&direct.mesh));
+    assert_eq!(built.boundaries, direct.boundaries);
+
+    let template = single_panel_template(v_notch, 0.2);
+    let compiled = template.compile().unwrap();
+    let (uv_h, tri_h, bnd_h, sig) = fixture_hashes(&template, &compiled);
+
+    // Recorded SHA-256 hashes from base commit `71da698` on Linux x86-64 (gated to Linux x86-64
+    // because libm 1-ULP differences across OS/arch toolchains can alter triangulation bits).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        assert_eq!(compiled.mesh.uv.len(), 405);
+        assert_eq!(compiled.mesh.triangles.len(), 704);
+        assert_eq!(
+            uv_h,
+            "2aa84778ad0d254e37c1dca6053225a571123490638dd6e5a07fa327a19a152c"
+        );
+        assert_eq!(
+            tri_h,
+            "d64363c80d1a0ae808ecf2bda3d5be4cbf72f29e1b89d241f5fb6a68580c0338"
+        );
+        assert_eq!(
+            bnd_h,
+            "dfafdb766a5adea1e4be617feaab0afaa8c614527e782780b8cb7a0753529058"
+        );
+        assert_eq!(sig, "8d6b3dc2f084b9db");
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (uv_h, tri_h, bnd_h, sig);
+
+    // Genuine 180° double-backs must stay rejected across all four entry points (macro,
+    // rotated 2 µm micro scale, and open internal line).
+    let macro_fold = PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.3, 0.0),
+            DVec2::new(0.3, 0.3),
+            DVec2::new(0.15, 0.3),
+            DVec2::new(0.15, 0.25),
+            DVec2::new(0.15, 0.28),
+            DVec2::new(0.0, 0.3),
+        ],
+        edges: vec![
+            "bottom".into(),
+            "right".into(),
+            "top_a".into(),
+            "spike_down".into(),
+            "spike_up".into(),
+            "top_b".into(),
+            "left".into(),
+        ],
+        ..rect_poly(0.3, 0.3, settings.clone())
+    };
+    for err in [
+        macro_fold.validate_geometry().unwrap_err(),
+        apply::check(&macro_fold).unwrap_err(),
+        macro_fold
+            .build(&mat)
+            .err()
+            .expect("build must reject macro fold"),
+    ] {
+        assert!(
+            err.contains("double back") || err.contains("Self-intersecting"),
+            "expected double-back or self-intersection error for macro outline fold, got: {err}"
+        );
+    }
+    let tri_fold_err =
+        meshing::triangulate_domain(&macro_fold.points, &macro_fold.edges, &[], &[], &settings)
+            .err()
+            .expect("triangulate_domain must reject macro fold");
+    assert!(
+        tri_fold_err.contains("double back"),
+        "expected double-back error from triangulate_domain for macro outline fold, got: {tri_fold_err}"
+    );
+
+    let mut macro_line_poly = rect_poly(0.3, 0.3, settings.clone());
+    macro_line_poly.lines.push(line(
+        "macro_fold",
+        &[(0.05, 0.15), (0.20, 0.15), (0.10, 0.15)],
+        false,
+    ));
+    let outer_rect = macro_line_poly.outer_points().unwrap();
+    for err in [
+        macro_line_poly.validate_geometry().unwrap_err(),
+        apply::check(&macro_line_poly).unwrap_err(),
+        macro_line_poly
+            .build(&mat)
+            .err()
+            .expect("build must reject macro line fold"),
+        meshing::triangulate_domain(
+            &outer_rect,
+            &macro_line_poly.edges,
+            &[],
+            &macro_line_poly.lines,
+            &settings,
+        )
+        .err()
+        .expect("triangulate_domain must reject macro line fold"),
+    ] {
+        assert!(
+            err.contains("double back"),
+            "expected double-back error for macro line fold, got: {err}"
+        );
+    }
+
+    let theta = 37.0_f64.to_radians();
+    let dir = DVec2::new(theta.cos(), theta.sin());
+    let mut micro_line_poly = rect_poly(0.3, 0.3, settings.clone());
+    let p0 = DVec2::new(0.15, 0.15);
+    let p1 = p0 + dir * 2e-6;
+    let p2 = p0 + dir * 0.5e-6;
+    micro_line_poly.lines.push(InternalLine {
+        id: "micro_fold".into(),
+        points: vec![p0, p1, p2],
+        tangents: vec![DVec2::ZERO; 3],
+        closed: false,
+        group: None,
+    });
+    for err in [
+        micro_line_poly.validate_geometry().unwrap_err(),
+        apply::check(&micro_line_poly).unwrap_err(),
+        micro_line_poly
+            .build(&mat)
+            .err()
+            .expect("build must reject micro fold"),
+        meshing::triangulate_domain(
+            &outer_rect,
+            &micro_line_poly.edges,
+            &[],
+            &micro_line_poly.lines,
+            &settings,
+        )
+        .err()
+        .expect("triangulate_domain must reject micro fold"),
+    ] {
+        assert!(
+            err.contains("double back"),
+            "expected double-back error for rotated 2 µm line fold, got: {err}"
+        );
+    }
+}
+
+/// Review Low 2: in non-base graded sizes, `10 µm` boundary pinning skips strictly disjoint
+/// base anchors (`1e-12 < d <= 10 µm`) whenever pinning would create a new junction below the
+/// `2.0°` material / `1.0°` metric floor (letting that anchor grade via `field.map` as on
+/// `71da698`), while keeping `10 µm` pinning active for `>= 2.0°` / `>= 1.0°` angles and for
+/// anchors already at `0.0 m` on the base boundary.
+#[test]
+fn grading_skips_pinning_near_outline_anchor_that_would_violate_angle_floor() {
+    let build_size_l_rules = |size_l: &str| {
+        let mut rules = PanelRules::default();
+        for edge in ["right", "top"] {
+            rules.points.insert(
+                edge.into(),
+                Rule {
+                    deltas: BTreeMap::from([(size_l.to_string(), DVec2::new(0.02, 0.0))]),
+                    step: None,
+                },
+            );
+        }
+        rules
+    };
+
+    let grading_base = Grading::new("Default", &["M", "L"], 0).unwrap();
+    let group = grading_base.groups[0].clone();
+    let size_l = group.sizes[1].id.clone();
+
+    // Case 1: Exact review reproducer — `[0, 0.5]²` (`target_edge_m = 0.05`) with
+    // `l1 = (0.10, 5e-6) -> +0.15 @ 1.5°` (5 µm from `"bottom"`), graded M -> L.
+    {
+        let mut poly = rect_poly(
+            0.5,
+            0.5,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        let ang = 1.5_f64.to_radians();
+        let p0 = DVec2::new(0.10, 5e-6);
+        let p1 = p0 + DVec2::new(0.15 * ang.cos(), 0.15 * ang.sin());
+        poly.lines.push(InternalLine {
+            id: "l1".into(),
+            points: vec![p0, p1],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+
+        let mut tmpl = single_panel_template(poly.clone(), 0.2);
+        let mut grading = grading_base.clone();
+        grading
+            .panels
+            .insert("p0".into(), build_size_l_rules(&size_l));
+        tmpl.grading = Some(grading);
+
+        let base_compiled = tmpl.compile().expect("base size compiles");
+        assert!(!base_compiled.mesh.uv.is_empty());
+
+        let graded_panel = grade_polygon(
+            &poly,
+            tmpl.grading.as_ref().unwrap().panels.get("p0"),
+            &group,
+            &size_l,
+        )
+        .unwrap();
+        assert!(
+            graded_panel.problem.is_none(),
+            "Low 2 reproducer must grade with problem = None, got {:?}",
+            graded_panel.problem
+        );
+        // Anchor must have stayed off y = 0 (graded via field.map as on 71da698).
+        assert!(
+            graded_panel.polygon.lines[0].points[0].y > 1e-6,
+            "near-outline 1.5° anchor must skip pinning and keep ~5 µm offset, got {:?}",
+            graded_panel.polygon.lines[0].points[0]
+        );
+        assert_eq!(
+            graded_panel.polygon.domain_validation_kind().unwrap(),
+            "legacy_disjoint_with_fallback"
+        );
+        let size_l_tmpl =
+            template_in_size(&tmpl, &group.id, &size_l).expect("template_in_size must succeed");
+        let compiled_l = size_l_tmpl.compile().expect("graded size L must compile");
+        assert!(!compiled_l.mesh.uv.is_empty());
+    }
+
+    // Case 2: Anisotropic metric `< 1.0°` floor (`anisotropy = 3.5, axis_degrees = 90.0`,
+    // `2.5°` material -> `0.71°` metric at `5 µm` from `"bottom"`) — pinning skipped, grades clean.
+    {
+        let mut poly = rect_poly(
+            0.5,
+            0.5,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                anisotropy: 3.5,
+                axis_degrees: 90.0,
+                ..Default::default()
+            },
+        );
+        let ang = 2.5_f64.to_radians();
+        let p0 = DVec2::new(0.10, 5e-6);
+        let p1 = p0 + DVec2::new(0.15 * ang.cos(), 0.15 * ang.sin());
+        poly.lines.push(InternalLine {
+            id: "l_metric".into(),
+            points: vec![p0, p1],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        let rules = build_size_l_rules(&size_l);
+        let graded = grade_polygon(&poly, Some(&rules), &group, &size_l).unwrap();
+        assert!(
+            graded.problem.is_none(),
+            "anisotropic < 1.0° metric near-outline line must skip pinning, got {:?}",
+            graded.problem
+        );
+        assert!(graded.polygon.lines[0].points[0].y > 1e-6);
+    }
+
+    // Case 3: Contrast — a `5 µm` near-outline line at `10.0°` (well above both floors) MUST
+    // still be pinned onto `y = 0.0 m`, and an already-zero-gap (`0.0 m`) line at `2.02°` that
+    // grades below `2.0°` MUST stay pinned and report the angle-floor problem honestly.
+    {
+        let mut poly = rect_poly(
+            0.5,
+            0.5,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        let ang_ok = 10.0_f64.to_radians();
+        let p0_ok = DVec2::new(0.10, 5e-6);
+        let p1_ok = p0_ok + DVec2::new(0.15 * ang_ok.cos(), 0.15 * ang_ok.sin());
+        poly.lines.push(InternalLine {
+            id: "l_10deg".into(),
+            points: vec![p0_ok, p1_ok],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        let rules = build_size_l_rules(&size_l);
+        let graded_ok = grade_polygon(&poly, Some(&rules), &group, &size_l).unwrap();
+        assert!(graded_ok.problem.is_none(), "{:?}", graded_ok.problem);
+        assert!(
+            graded_ok.polygon.lines[0].points[0].y.abs() < 1e-12,
+            "10° near-outline line must still be pinned to y = 0, got {:?}",
+            graded_ok.polygon.lines[0].points[0]
+        );
+
+        let mut poly_zero = rect_poly(
+            0.5,
+            0.5,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        let ang_zero = 2.02_f64.to_radians();
+        let p0_z = DVec2::new(0.10, 0.0);
+        let p1_z = p0_z + DVec2::new(0.15 * ang_zero.cos(), 0.15 * ang_zero.sin());
+        poly_zero.lines.push(InternalLine {
+            id: "l_zero".into(),
+            points: vec![p0_z, p1_z],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        let graded_zero = grade_polygon(&poly_zero, Some(&rules), &group, &size_l).unwrap();
+        assert!(
+            graded_zero.polygon.lines[0].points[0].y.abs() < 1e-12,
+            "already-zero-gap base anchor must remain pinned to y = 0"
+        );
+        assert!(
+            graded_zero
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("minimum 2.0°")),
+            "already-zero-gap line grading below 2.0° must still report the floor, got {:?}",
+            graded_zero.problem
+        );
+    }
+}

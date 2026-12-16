@@ -885,8 +885,8 @@ fn dxf_point(layer: u32, x: f64, y: f64) -> String {
     format!("0\nPOINT\n8\n{layer}\n10\n{x:.4}\n20\n{y:.4}\n30\n0\n")
 }
 
-/// An internal line ending right on the outline or a cutout rim is pulled inward along the
-/// line (1 mm, or 10% for lines under 10 mm), noted on the piece, and `prepare` succeeds.
+/// An internal line ending right on the outline or a cutout rim keeps its full length at zero
+/// gap (no 1 mm inward pullback or shortening note), and `prepare` succeeds.
 #[test]
 fn internal_line_ending_on_outline_is_shortened_and_prepares() {
     let mut entities = String::new();
@@ -904,7 +904,7 @@ fn internal_line_ending_on_outline_is_shortened_and_prepares() {
     ));
     // Internal line 1: 100 mm dart leg starting right on the top outline edge.
     entities.push_str(&dxf_polyline(8, &[(100., 300.), (100., 200.)], false));
-    // Internal line 2: short 6 mm tick starting right on the bottom outline edge (< 10 mm -> 10%).
+    // Internal line 2: short 6 mm tick starting right on the bottom outline edge.
     entities.push_str(&dxf_polyline(8, &[(50., 0.), (50., 6.)], false));
     // Internal line 3: 50 mm line starting right on the cutout rim.
     entities.push_str(&dxf_polyline(8, &[(150., 90.), (150., 140.)], false));
@@ -915,9 +915,14 @@ fn internal_line_ending_on_outline_is_shortened_and_prepares() {
     let file = read(&text, ReadOptions::default()).unwrap();
     let converted = template::convert(&file.pieces[0]).unwrap();
     assert_eq!(
+        template::last_convert_mesh_builds(),
+        1,
+        "happy-path convert must build the arrangement/mesh exactly once"
+    );
+    assert_eq!(
         converted.polygon.lines.len(),
         3,
-        "all three lines kept after pulling ends inward: {:?}",
+        "all three lines kept at full length: {:?}",
         converted.notes
     );
     let lengths_mm: Vec<f64> = converted
@@ -927,31 +932,25 @@ fn internal_line_ending_on_outline_is_shortened_and_prepares() {
         .map(|l| polyline_length(&l.samples().unwrap()) * 1000.)
         .collect();
     assert!(
-        (lengths_mm[0] - 99.0).abs() < 0.02,
-        "100 mm line should be 1 mm shorter, got {:.4} mm",
+        (lengths_mm[0] - 100.0).abs() < 0.02,
+        "100 mm line should keep full 100.0 mm length, got {:.4} mm",
         lengths_mm[0]
     );
     assert!(
-        (lengths_mm[1] - 5.4).abs() < 0.02,
-        "6 mm line should be 10% (0.6 mm) shorter, got {:.4} mm",
+        (lengths_mm[1] - 6.0).abs() < 0.02,
+        "6 mm line should keep full 6.0 mm length, got {:.4} mm",
         lengths_mm[1]
     );
     assert!(
-        (lengths_mm[2] - 49.0).abs() < 0.02,
-        "50 mm line on cutout rim should be 1 mm shorter, got {:.4} mm",
+        (lengths_mm[2] - 50.0).abs() < 0.02,
+        "50 mm line on cutout rim should keep full 50.0 mm length, got {:.4} mm",
         lengths_mm[2]
     );
-    for idx in 1..=3 {
-        let tag = format!("Internal line {idx}");
-        assert!(
-            converted
-                .notes
-                .iter()
-                .any(|n| n.contains(&tag) && n.contains("shortened")),
-            "expected shortening note for {tag}, got {:?}",
-            converted.notes
-        );
-    }
+    assert!(
+        !converted.notes.iter().any(|n| n.contains("shortened")),
+        "zero-gap outline/cutout lines must not emit shortening notes, got {:?}",
+        converted.notes
+    );
 
     let t = sample();
     let edit = template::prepare(
@@ -965,7 +964,8 @@ fn internal_line_ending_on_outline_is_shortened_and_prepares() {
         },
         DVec3::new(3., 1.5, 0.),
     );
-    assert!(edit.is_ok(), "prepare failed: {:?}", edit.err());
+    let edit = edit.expect("prepare failed");
+    assert!(edit.template.compile().is_ok());
 }
 
 /// Crossing internal lines are kept with a shared crossing vertex, while self-intersecting
@@ -1271,8 +1271,9 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
     }
 
     // (c2) Crossing whose vertical arm starts within 0.15 mm of the outline (y = 0.10 mm) across
-    // a horizontal line at y = 1.05 mm: the importer's 1.0 mm inward pullback lands at y = 1.10 mm
-    // (0.05 mm < 0.10 mm clearance), dropping line_2 with a "too close" note while prepare succeeds.
+    // a horizontal line at y = 1.05 mm: Step 5 forward-extends/projects the near-touching end
+    // onto the bottom outline (y = 0.0 mm, zero gap) instead of pulling back 1 mm into line_1,
+    // so both lines are kept and share the crossing vertex at (0.10, 0.29895) m.
     {
         let mut entities = String::new();
         entities.push_str(&dxf_polyline(
@@ -1294,16 +1295,22 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
             .collect();
         assert_eq!(
             kept_ids,
-            vec!["line_1"],
-            "pulled-back near-outline arm within 0.05 mm of line_1 must drop line_2: {:?}",
+            vec!["line_1", "line_2"],
+            "near-outline arm within 0.15 mm must project onto outline and keep both lines: {:?}",
             converted.notes
         );
         assert!(
-            converted.notes.iter().any(|n| {
-                n.contains("Internal line 2") && n.contains("too close") && n.contains("0.0500 mm")
-            }),
-            "expected 'too close (0.0500 mm)' note for line_2, got {:?}",
+            !converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 2") || n.contains("shortened")),
+            "unexpected drop/shortening note for projected line_2: {:?}",
             converted.notes
+        );
+        assert!(
+            (converted.polygon.lines[1].points[0].y - 0.30).abs() < 1e-9,
+            "line_2 start must project onto bottom edge (material y = 0.30 m), got {:?}",
+            converted.polygon.lines[1].points[0]
         );
         let edit = template::prepare(
             &base,
@@ -1313,8 +1320,33 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
             settings.clone(),
             DVec3::new(3., 1.5, 0.),
         )
-        .expect("prepare failed for pulled-back near-outline crossing");
-        assert!(edit.template.compile().is_ok());
+        .expect("prepare failed for projected near-outline crossing");
+        let compiled = edit
+            .template
+            .compile()
+            .expect("projected near-outline crossing garment compiles");
+        let panel_range = compiled
+            .panels
+            .iter()
+            .find(|p| p.id == edit.selected.as_deref().unwrap())
+            .expect("imported panel range");
+        let chain1 = &panel_range.boundaries["line_1"];
+        let chain2 = &panel_range.boundaries["line_2"];
+        let shared: Vec<usize> = chain1
+            .iter()
+            .copied()
+            .filter(|v| chain2.contains(v))
+            .collect();
+        assert_eq!(
+            shared.len(),
+            1,
+            "projected near-outline line_1 and line_2 must share exactly one crossing vertex, got {shared:?}"
+        );
+        assert!(
+            compiled.mesh.uv[shared[0]].distance(DVec2::new(0.10, 0.29895)) < 1e-12,
+            "shared crossing vertex should lie at (0.10, 0.29895) m (Y-flipped from DXF y = 1.05 mm), got {:?}",
+            compiled.mesh.uv[shared[0]]
+        );
     }
 
     // (d) Kept crossing lines that pass domain validation (77 arrangement vertices) and the
@@ -1631,9 +1663,10 @@ fn notch_point_in_middle_of_long_curve_is_preserved() {
     );
 }
 
-/// Two internal lines that approach closer than 0.001 mm without intersecting (a T-junction
-/// gap of 0.0004 mm) would fail Delaunay refinement in `prepare`; `convert` must leave one
-/// out with a note naming it so `prepare` succeeds with default meshing.
+/// Sub-tolerance (`<= 10 µm`) T-approaches (0.4 µm at ~12° and 50 nm at 90°) are snapped and
+/// kept cleanly so `prepare` succeeds with all three lines, while a companion piece carrying
+/// genuinely unmeshable lines (`0.5°` ultra-acute crossing and `15 µm` parallel corridor) drops
+/// both bad lines with real-reason notes and still prepares cleanly.
 #[test]
 fn nearly_touching_internal_lines_are_filtered_in_convert_so_prepare_succeeds() {
     let mut entities = String::new();
@@ -1644,16 +1677,26 @@ fn nearly_touching_internal_lines_are_filtered_in_convert_so_prepare_succeeds() 
     ));
     // Line 1: horizontal internal line at y = 150 mm.
     entities.push_str(&dxf_polyline(8, &[(40., 150.), (160., 150.)], false));
-    // Line 2: nearly-touching dart-like leg approaching Line 1 at an acute angle (~12 deg)
-    // to within 0.0004 mm (0.4 µm) without touching.
+    // Line 2: nearly-touching dart-like leg approaching Line 1 at ~12 deg to within 0.4 µm.
     entities.push_str(&dxf_polyline(8, &[(100., 150.0004), (180., 167.)], false));
-    // Line 3: T-approaching line stopping 0.00005 mm (50 nm) short of Line 1.
+    // Line 3: T-approaching line stopping 50 nm short of Line 1.
     entities.push_str(&dxf_polyline(8, &[(70., 149.99995), (70., 60.)], false));
     entities.push_str("0\nLINE\n8\n7\n10\n100\n20\n40\n30\n0\n11\n100\n21\n260\n31\n0\n");
 
     let text = handmade_metric_block("NEAR_TOUCH", "NearTouchPiece", &entities);
     let file = read(&text, ReadOptions::default()).unwrap();
     let converted = template::convert(&file.pieces[0]).unwrap();
+    assert_eq!(
+        converted.polygon.lines.len(),
+        3,
+        "sub-10 µm T-approaches above 2° must be snapped and kept; notes: {:?}",
+        converted.notes
+    );
+    assert!(
+        !converted.notes.iter().any(|n| n.contains("too close")),
+        "unexpected 'too close' note for sub-10 µm T-approaches: {:?}",
+        converted.notes
+    );
 
     let t = sample();
     let edit = template::prepare(
@@ -1663,34 +1706,72 @@ fn nearly_touching_internal_lines_are_filtered_in_convert_so_prepare_succeeds() 
         &t.fabrics[0].id,
         MeshingSettings::default(),
         DVec3::new(3., 1.5, 0.),
-    );
-    assert!(
-        edit.is_ok(),
-        "prepare with default meshing failed on approved piece: {:?}",
-        edit.err()
-    );
-    assert_eq!(
-        converted.polygon.lines.len(),
+    )
+    .expect("prepare with default meshing failed on snapped sub-10 µm T-approaches");
+    assert!(edit.template.compile().is_ok());
+
+    // Companion unmeshable case: 0.5° ultra-acute crossing + 15 µm parallel corridor must be
+    // dropped with real-reason notes while Line 1 stays and prepare succeeds.
+    let mut bad_entities = String::new();
+    bad_entities.push_str(&dxf_polyline(
         1,
-        "near-touching internal lines must be filtered out in convert; notes: {:?}",
-        converted.notes
+        &[(0., 0.), (200., 0.), (200., 300.), (0., 300.)],
+        true,
+    ));
+    // Line 1: valid horizontal line at y = 150 mm.
+    bad_entities.push_str(&dxf_polyline(8, &[(30., 150.), (170., 150.)], false));
+    // Line 2: 0.5° ultra-acute crossing of Line 1 at (100, 150).
+    let angle = 0.5_f64.to_radians();
+    let dx = 60.0 * angle.cos();
+    let dy = 60.0 * angle.sin();
+    bad_entities.push_str(&dxf_polyline(
+        8,
+        &[(100. - dx, 150. - dy), (100. + dx, 150. + dy)],
+        false,
+    ));
+    // Line 3: 15 µm parallel corridor running beside Line 1 over 120 mm.
+    bad_entities.push_str(&dxf_polyline(8, &[(40., 150.015), (160., 150.015)], false));
+    bad_entities.push_str("0\nLINE\n8\n7\n10\n100\n20\n40\n30\n0\n11\n100\n21\n260\n31\n0\n");
+
+    let bad_text = handmade_metric_block("UNMESHABLE_COMP", "UnmeshableComp", &bad_entities);
+    let bad_file = read(&bad_text, ReadOptions::default()).unwrap();
+    let bad_conv = template::convert(&bad_file.pieces[0]).unwrap();
+    let kept_ids: Vec<&str> = bad_conv
+        .polygon
+        .lines
+        .iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    assert_eq!(
+        kept_ids,
+        vec!["line_1"],
+        "0.5° crossing and 15 µm parallel corridor must be dropped; notes: {:?}",
+        bad_conv.notes
     );
     assert!(
-        converted
-            .notes
-            .iter()
-            .any(|n| n.contains("Internal line 2") && n.contains("too close")),
-        "missing note naming Internal line 2 with real reason: {:?}",
-        converted.notes
+        bad_conv.notes.iter().any(|n| {
+            n.contains("Internal line 2") && n.contains("0.50°") && n.contains("minimum 2.0°")
+        }),
+        "missing acute-angle drop note for Internal line 2: {:?}",
+        bad_conv.notes
     );
     assert!(
-        converted
-            .notes
-            .iter()
-            .any(|n| n.contains("Internal line 3") && n.contains("too close")),
-        "missing note naming Internal line 3 with real reason: {:?}",
-        converted.notes
+        bad_conv.notes.iter().any(|n| {
+            n.contains("Internal line 3") && n.contains("too close") && n.contains("0.0150 mm")
+        }),
+        "missing parallel-corridor drop note for Internal line 3: {:?}",
+        bad_conv.notes
     );
+    let bad_edit = template::prepare(
+        &t,
+        &bad_file,
+        &[0],
+        &t.fabrics[0].id,
+        MeshingSettings::default(),
+        DVec3::new(3., 1.5, 0.),
+    )
+    .expect("prepare failed on companion unmeshable case");
+    assert!(bad_edit.template.compile().is_ok());
 }
 
 /// A long 100-sample S-curve between two turn points where a CAD wrote a `# n` grade-rule
@@ -1835,9 +1916,10 @@ fn non_imported_pattern_with_internal_line_at_0_05mm_still_compiles() {
     );
 }
 
-/// The DXF importer still enforces the 0.1 mm clearance margin on imported internal lines:
-/// an open line ending 0.05 mm from the outline is shortened inward with a note, a closed
-/// line running 0.05 mm from the outline is left out with a note, and `prepare` succeeds.
+/// The DXF importer projects a near-touching open line end (`0.05 mm` from the top outline)
+/// onto the outline with zero gap (no 1 mm pullback), still drops a closed `50 µm` parallel
+/// corridor beside the left outline with its `"too close"` note, keeps interior lines, and
+/// `prepare` succeeds.
 #[test]
 fn dxf_importer_handles_internal_line_at_0_05mm_with_note_and_convert_invariant() {
     let mut entities = String::new();
@@ -1846,9 +1928,9 @@ fn dxf_importer_handles_internal_line_at_0_05mm_with_note_and_convert_invariant(
         &[(0., 0.), (200., 0.), (200., 300.), (0., 300.)],
         true,
     ));
-    // Line 1: open line whose start sits 0.05 mm from the top outline (shortened by 1 mm).
+    // Line 1: open line whose start sits 0.05 mm from the top outline (projected to y = 300 mm).
     entities.push_str(&dxf_polyline(8, &[(100., 299.95), (100., 150.)], false));
-    // Line 2: closed rectangle passing 0.05 mm from the left outline (left out by 0.1 mm check).
+    // Line 2: closed rectangle passing 0.05 mm from the left outline (left out as 50 µm corridor).
     entities.push_str(&dxf_polyline(
         8,
         &[(0.05, 60.), (40., 60.), (40., 240.), (0.05, 240.)],
@@ -1862,26 +1944,39 @@ fn dxf_importer_handles_internal_line_at_0_05mm_with_note_and_convert_invariant(
     let file = read(&text, ReadOptions::default()).unwrap();
     let converted = template::convert(&file.pieces[0]).unwrap();
 
+    let kept_ids: Vec<&str> = converted
+        .polygon
+        .lines
+        .iter()
+        .map(|l| l.id.as_str())
+        .collect();
     assert_eq!(
-        converted.polygon.lines.len(),
-        2,
-        "expected line 1 (shortened) and line 3 (interior), with line 2 dropped; notes: {:?}",
+        kept_ids,
+        vec!["line_1", "line_3"],
+        "expected line_1 (projected) and line_3 (interior), with line_2 dropped; notes: {:?}",
+        converted.notes
+    );
+    // DXF y = 300.0 mm maps to material y = 0.0 m (top edge).
+    assert!(
+        converted.polygon.lines[0].points[0].y.abs() < 1e-9,
+        "Line 1 start must project onto top edge (0.0 mm gap), got {:?}",
+        converted.polygon.lines[0].points[0]
+    );
+    let line1_len_mm = polyline_length(&converted.polygon.lines[0].samples().unwrap()) * 1000.;
+    assert!(
+        (line1_len_mm - 150.0).abs() < 0.02,
+        "projected Line 1 should span 150.0 mm, got {line1_len_mm:.4} mm"
+    );
+    assert!(
+        !converted.notes.iter().any(|n| n.contains("shortened")),
+        "projected Line 1 must not emit a shortening note: {:?}",
         converted.notes
     );
     assert!(
-        converted
-            .notes
-            .iter()
-            .any(|n| n.contains("Internal line 1") && n.contains("shortened")),
-        "expected shortening note for Internal line 1: {:?}",
-        converted.notes
-    );
-    assert!(
-        converted
-            .notes
-            .iter()
-            .any(|n| n.contains("Internal line 2") && n.contains("too close")),
-        "expected 0.1 mm clearance drop note for Internal line 2: {:?}",
+        converted.notes.iter().any(|n| {
+            n.contains("Internal line 2") && n.contains("too close") && n.contains("0.0500 mm")
+        }),
+        "expected 0.1 mm parallel-corridor drop note for Internal line 2: {:?}",
         converted.notes
     );
 
@@ -1893,10 +1988,342 @@ fn dxf_importer_handles_internal_line_at_0_05mm_with_note_and_convert_invariant(
         &t.fabrics[0].id,
         MeshingSettings::default(),
         DVec3::new(3., 1.5, 0.),
+    )
+    .expect("convert invariant violated: prepare failed after Ok convert");
+    assert!(edit.template.compile().is_ok());
+}
+
+/// Curved-outline DXF multi-sample tail clipping within `FIT_BAND_M` (0.30 mm), near-touch
+/// interior end projection (0.05 mm inside -> 0.0 mm gap), out-of-band tail rejection
+/// (> 0.30 mm outside `outer` and > 0.15 mm from raw `outline`), and hole-rim touching line.
+#[test]
+fn dxf_curved_outline_tail_clipping_projection_rejection_and_hole_rim_touch() {
+    let mut extra = String::new();
+    // Cutout 40 x 40 mm inside the S-curve piece.
+    extra.push_str(&dxf_polyline(
+        11,
+        &[(60., 40.), (100., 40.), (100., 80.), (60., 80.)],
+        true,
+    ));
+
+    // At x = 75 mm (t = 0.75 on s_curve_samples_mm, where x = 300 * (1 - t)),
+    // y_curve = 200 + 25 * sin(2*pi*0.75) = 175.0 mm (local valley of the S-curve).
+    // Line 1: densely sampled 0.10 mm-step vertical line whose tail protrudes 0.20 mm outside
+    // the curved top edge (past y = 175.0 up to y = 175.20 mm) -> clipped at the boundary hit,
+    // no fold-back, kept.
+    let mut dense_tail: Vec<(f64, f64)> = Vec::new();
+    // Start inside at y = 120.0 mm, then step up at 0.10 mm increments from 170.0 to 175.20 mm.
+    dense_tail.push((75.0, 120.0));
+    for step in 0..=52 {
+        let y = 170.0 + (step as f64) * 0.10;
+        dense_tail.push((75.0, y));
+    }
+    extra.push_str(&dxf_polyline(8, &dense_tail, false));
+
+    // Line 2: interior open line ending 0.05 mm inside the curved top edge at x = 225 mm
+    // (t = 0.25 -> y_curve = 200 + 25 * sin(pi/2) = 225.0 mm; ends at y = 224.95 mm) ->
+    // projected onto the curved outer contour with 0.0 mm gap.
+    extra.push_str(&dxf_polyline(8, &[(225.0, 120.0), (225.0, 224.95)], false));
+
+    // Line 3: open line whose tail protrudes 0.50 mm outside `outer` (> FIT_BAND_M = 0.30 mm
+    // and > INTERNAL_END_TOUCH_M = 0.15 mm from raw `outline`) at x = 150 mm (y_curve = 200 mm) ->
+    // still rejected.
+    extra.push_str(&dxf_polyline(8, &[(150.0, 120.0), (150.0, 200.50)], false));
+
+    // Line 4: open line starting 0.05 mm outside the hole rim (at y = 80.05 mm, approaching
+    // y = 80.0 mm hole top) and ending right on the bottom outline -> projected onto the hole
+    // rim at 0.0 mm gap and kept.
+    extra.push_str(&dxf_polyline(8, &[(80.0, 80.05), (80.0, 120.0)], false));
+
+    // Line 5: open line whose tail protrudes 0.15 mm inside the cutout hole (y = 79.85 mm) ->
+    // clipped cleanly at the hole rim (y = 80.0 mm) and kept.
+    extra.push_str(&dxf_polyline(
+        8,
+        &[(90.0, 79.85), (90.0, 79.95), (90.0, 80.05), (90.0, 120.0)],
+        false,
+    ));
+
+    // Line 6: closed internal shape whose bottom vertices poke 0.15 mm outside the bottom
+    // outline (`y = -0.15 mm <= FIT_BAND_M`) -> clipped cyclically onto `outer` and kept.
+    extra.push_str(&dxf_polyline(
+        8,
+        &[(180.0, -0.15), (230.0, -0.15), (230.0, 40.0), (180.0, 40.0)],
+        true,
+    ));
+
+    let text = s_curve_piece_dxf(&extra);
+    let file = read(&text, ReadOptions::default()).unwrap();
+    let converted = template::convert(&file.pieces[0]).unwrap();
+    assert_eq!(
+        template::last_convert_mesh_builds(),
+        1,
+        "happy-path curved convert (after pre-mesh out-of-bounds rejection of Line 3) must build once"
+    );
+
+    let kept_ids: Vec<&str> = converted
+        .polygon
+        .lines
+        .iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    assert_eq!(
+        kept_ids,
+        vec!["line_1", "line_2", "line_4", "line_5", "line_6"],
+        "expected clipped Line 1, projected Line 2, hole-rim Line 4 & Line 5, clipped closed Line 6 kept and out-of-band Line 3 dropped; notes: {:?}",
+        converted.notes
     );
     assert!(
-        edit.is_ok(),
-        "convert invariant violated: prepare failed after Ok convert: {:?}",
-        edit.err()
+        converted
+            .notes
+            .iter()
+            .any(|n| n.contains("Internal line 3") && n.contains("stay inside the fabric")),
+        "expected out-of-bounds rejection note for Internal line 3, got {:?}",
+        converted.notes
     );
+    assert!(
+        !converted.notes.iter().any(|n| n.contains("shortened")),
+        "no line should be shortened by 1 mm: {:?}",
+        converted.notes
+    );
+
+    let outer = converted.polygon.outer_points().unwrap();
+    let ring_dist = |p: DVec2, ring: &[DVec2]| -> f64 {
+        let m = ring.len();
+        (0..m)
+            .map(|i| {
+                let a = ring[i];
+                let b = ring[(i + 1) % m];
+                let d = b - a;
+                let t = ((p - a).dot(d) / d.length_squared().max(1e-300)).clamp(0.0, 1.0);
+                p.distance(a + d * t)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+
+    // Line 1 terminal end clipped exactly onto curved `outer` (0.0 mm gap).
+    let l1_end = *converted.polygon.lines[0].points.last().unwrap();
+    let l1_gap = ring_dist(l1_end, &outer);
+    assert!(
+        l1_gap < 1e-9,
+        "Line 1 clipped tail must lie on curved outer (gap={l1_gap:.3e} m)"
+    );
+
+    // Line 2 end projected from 0.05 mm inside onto curved `outer` (0.0 mm gap).
+    let l2_end = *converted.polygon.lines[1].points.last().unwrap();
+    let l2_gap = ring_dist(l2_end, &outer);
+    assert!(
+        l2_gap < 1e-9,
+        "Line 2 end must project onto curved outer (gap={l2_gap:.3e} m)"
+    );
+
+    // Line 4 and Line 5 start endpoints sit exactly on the hole rim (0.0 mm gap).
+    let hole_ring = &converted.polygon.holes[0].points;
+    let l4_gap = ring_dist(converted.polygon.lines[2].points[0], hole_ring);
+    assert!(
+        l4_gap < 1e-9,
+        "Line 4 end must project onto hole rim (gap={l4_gap:.3e} m)"
+    );
+    let l5_gap = ring_dist(converted.polygon.lines[3].points[0], hole_ring);
+    assert!(
+        l5_gap < 1e-9,
+        "Line 5 tail must clip onto hole rim (gap={l5_gap:.3e} m)"
+    );
+    assert!(converted.polygon.lines[4].closed);
+    let l6_min_outer_gap = converted.polygon.lines[4]
+        .points
+        .iter()
+        .map(|&p| ring_dist(p, &outer))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        l6_min_outer_gap < 1e-9,
+        "Line 6 closed shape must clip flush onto outer (min gap={l6_min_outer_gap:.3e} m)"
+    );
+
+    let base = sample();
+    let edit = template::prepare(
+        &base,
+        &file,
+        &[0],
+        &base.fabrics[0].id,
+        MeshingSettings::default(),
+        DVec3::new(3., 1.5, 0.),
+    )
+    .expect("prepare failed on curved-outline clipped/projected piece");
+    assert!(edit.template.compile().is_ok());
+}
+
+/// 200-line quilting piece with one `15 µm` parallel duplicate and one isolated `0.5°` bad line:
+/// both bad lines are dropped with their real reasons, the other 198 stay at full length,
+/// `prepare` succeeds, and the number of mesh builds is O(1) via attribution / O(log N) via
+/// divide-and-conquer binary isolation for an unattributed bad line.
+#[test]
+fn dxf_200_line_piece_filters_corridor_and_isolates_bad_line_in_log_n_builds() {
+    let base = sample();
+
+    // Part 1: 99 x 99 orthogonal quilting grid (198 valid lines) + 15 µm parallel duplicate
+    // (Line 199) + isolated 0.5° crossing (Line 200).
+    let mut entities = String::new();
+    entities.push_str(&dxf_polyline(
+        1,
+        &[(0., 0.), (400., 0.), (400., 400.), (0., 400.)],
+        true,
+    ));
+    for i in 0..99 {
+        let y = 4.0 * (i + 1) as f64;
+        entities.push_str(&dxf_polyline(8, &[(0., y), (400., y)], false));
+    }
+    for j in 0..99 {
+        let x = 4.0 * (j + 1) as f64;
+        entities.push_str(&dxf_polyline(8, &[(x, 0.), (x, 400.)], false));
+    }
+    // Line 199: 15 µm parallel duplicate of Line 50 (y = 200 mm).
+    entities.push_str(&dxf_polyline(8, &[(10., 200.015), (390., 200.015)], false));
+    // Line 200: 0.5° isolated bad line crossing Line 50 at (200, 200).
+    let ang = 0.5_f64.to_radians();
+    let dx = 20.0 * ang.cos();
+    let dy = 20.0 * ang.sin();
+    entities.push_str(&dxf_polyline(
+        8,
+        &[(200. - dx, 200. - dy), (200. + dx, 200. + dy)],
+        false,
+    ));
+    entities.push_str("0\nLINE\n8\n7\n10\n200\n20\n50\n30\n0\n11\n200\n21\n350\n31\n0\n");
+
+    let text = handmade_metric_block("QUILT200", "Quilt200", &entities);
+    let file = read(&text, ReadOptions::default()).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let converted = template::convert(&file.pieces[0]).unwrap();
+    let dt_convert = t0.elapsed();
+    let builds_part1 = template::last_convert_mesh_builds();
+
+    assert_eq!(
+        converted.polygon.lines.len(),
+        198,
+        "198 valid quilting lines must be kept; notes: {:?}",
+        converted.notes
+    );
+    assert!(
+        !converted.notes.iter().any(|n| n.contains("shortened")),
+        "no quilting line should be shortened: {:?}",
+        converted.notes
+    );
+    assert!(
+        converted.notes.iter().any(|n| {
+            n.contains("Internal line 199") && n.contains("too close") && n.contains("0.0150 mm")
+        }),
+        "missing 15 µm parallel-corridor drop note for Line 199: {:?}",
+        converted.notes
+    );
+    assert!(
+        converted.notes.iter().any(|n| {
+            n.contains("Internal line 200") && n.contains("0.50°") && n.contains("minimum 2.0°")
+        }),
+        "missing 0.5° acute-angle drop note for Line 200: {:?}",
+        converted.notes
+    );
+    assert_eq!(
+        builds_part1, 2,
+        "error attribution must resolve Line 200 in 2 mesh builds (initial fail + retry), got {builds_part1}"
+    );
+    for l in &converted.polygon.lines {
+        let len_mm = polyline_length(&l.samples().unwrap()) * 1000.;
+        assert!(
+            (len_mm - 400.0).abs() < 0.02,
+            "kept quilting line {} must stay full 400.0 mm, got {len_mm:.4} mm",
+            l.id
+        );
+    }
+
+    let t1 = std::time::Instant::now();
+    let edit = template::prepare(
+        &base,
+        &file,
+        &[0],
+        &base.fabrics[0].id,
+        MeshingSettings::default(),
+        DVec3::new(3., 1.5, 0.),
+    )
+    .expect("prepare failed on 200-line quilting piece");
+    let dt_prepare = t1.elapsed();
+    assert!(edit.template.compile().is_ok());
+    eprintln!(
+        "STEP5_200LINE builds={builds_part1} convert_ms={:.2} prepare_ms={:.2} total_ms={:.2}",
+        dt_convert.as_secs_f64() * 1000.0,
+        dt_prepare.as_secs_f64() * 1000.0,
+        (dt_convert + dt_prepare).as_secs_f64() * 1000.0
+    );
+
+    // Part 2: 200-line piece with an UNATTRIBUTED bad line at position 138/200 (endpoints inside
+    // material on both sides of a concave bay, so the segment cuts outside fabric without naming
+    // a line ID), exercising divide-and-conquer binary isolation in O(log N) builds (<= 20 vs 201).
+    let mut bay_entities = String::new();
+    // 400 x 400 mm U-shaped outline with a deep top bay [150..250] x [250..400].
+    bay_entities.push_str(&dxf_polyline(
+        1,
+        &[
+            (0., 0.),
+            (400., 0.),
+            (400., 400.),
+            (250., 400.),
+            (250., 250.),
+            (150., 250.),
+            (150., 400.),
+            (0., 400.),
+        ],
+        true,
+    ));
+    // 199 valid 10 mm horizontal ticks on a 20 x 10 grid in the lower body (well inside
+    // default 20,000-vertex budget), with the bay-crossing bad line inserted as Internal line 138.
+    let mut placed_valid = 0usize;
+    for row in 0..10 {
+        for col in 0..20 {
+            if placed_valid == 137 {
+                // Internal line 138: both endpoints strictly inside the two top wings, while its
+                // midpoint crosses the empty concave bay at y = 320 mm (unattributed error).
+                bay_entities.push_str(&dxf_polyline(8, &[(100., 320.), (300., 320.)], false));
+            }
+            if placed_valid < 199 {
+                let x = 15.0 + (col as f64) * 18.5;
+                let y = 15.0 + (row as f64) * 22.0;
+                bay_entities.push_str(&dxf_polyline(8, &[(x, y), (x + 10.0, y)], false));
+                placed_valid += 1;
+            }
+        }
+    }
+    bay_entities.push_str("0\nLINE\n8\n7\n10\n200\n20\n50\n30\n0\n11\n200\n21\n220\n31\n0\n");
+
+    let bay_text = handmade_metric_block("BAY200", "Bay200", &bay_entities);
+    let bay_file = read(&bay_text, ReadOptions::default()).unwrap();
+    let bay_conv = template::convert(&bay_file.pieces[0]).unwrap();
+    let builds_part2 = template::last_convert_mesh_builds();
+    assert_eq!(
+        bay_conv.polygon.lines.len(),
+        199,
+        "199 valid lines must be kept around the bay-crossing line; notes: {:?}",
+        bay_conv.notes
+    );
+    assert!(
+        bay_conv
+            .notes
+            .iter()
+            .any(|n| { n.contains("Internal line 138") && n.contains("stay inside the fabric") }),
+        "expected bay-crossing drop note for Line 138, got {:?}",
+        bay_conv.notes
+    );
+    assert!(
+        builds_part2 <= 20,
+        "binary isolation for 1 unattributed bad line among 200 must use O(log N) <= 20 builds, got {builds_part2}"
+    );
+    eprintln!("STEP5_200LINE_UNATTRIBUTED builds={builds_part2}");
+    let bay_edit = template::prepare(
+        &base,
+        &bay_file,
+        &[0],
+        &base.fabrics[0].id,
+        MeshingSettings::default(),
+        DVec3::new(3., 1.5, 0.),
+    )
+    .expect("prepare failed on 200-line concave-bay piece");
+    assert!(bay_edit.template.compile().is_ok());
 }
