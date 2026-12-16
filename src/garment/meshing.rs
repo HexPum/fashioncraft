@@ -731,22 +731,56 @@ fn triangulate_arrangement(
         .map(|v| settings.to_metric(v.pos))
         .collect();
 
+    let cmp_dvec2 = |a: DVec2, b: DVec2| {
+        let ax = if a.x == 0.0 { 0.0 } else { a.x };
+        let ay = if a.y == 0.0 { 0.0 } else { a.y };
+        let bx = if b.x == 0.0 { 0.0 } else { b.x };
+        let by = if b.y == 0.0 { 0.0 } else { b.y };
+        ax.total_cmp(&bx).then_with(|| ay.total_cmp(&by))
+    };
+    let mut vert_order: Vec<usize> = (0..arrangement.vertices.len()).collect();
+    vert_order
+        .sort_by(|&i, &j| cmp_dvec2(arrangement.vertices[i].pos, arrangement.vertices[j].pos));
+
     let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
-    let mut arr_handles: Vec<FixedVertexHandle> = Vec::with_capacity(arrangement.vertices.len());
+    let mut arr_handles: Vec<Option<FixedVertexHandle>> = vec![None; arrangement.vertices.len()];
     let mut handle_to_arr: BTreeMap<usize, usize> = BTreeMap::new();
-    for (i, &q) in arr_metric.iter().enumerate() {
+    for i in vert_order {
+        let q = arr_metric[i];
         let h = cdt
             .insert(Point2::new(q.x, q.y))
             .map_err(|e| e.to_string())?;
         if handle_to_arr.insert(h.index(), i).is_some() {
             return Err("Non-planar or degenerate material constraint after arrangement".into());
         }
-        arr_handles.push(h);
+        arr_handles[i] = Some(h);
     }
+    let arr_handles: Vec<FixedVertexHandle> = arr_handles
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or("Missing arrangement vertex handle")?;
 
-    for e in &arrangement.edges {
-        let a = arr_metric[e.u];
-        let b = arr_metric[e.v];
+    let mut edge_order: Vec<(usize, usize)> = arrangement
+        .edges
+        .iter()
+        .map(|e| {
+            if cmp_dvec2(arrangement.vertices[e.u].pos, arrangement.vertices[e.v].pos)
+                != std::cmp::Ordering::Greater
+            {
+                (e.u, e.v)
+            } else {
+                (e.v, e.u)
+            }
+        })
+        .collect();
+    edge_order.sort_by(|&(u0, v0), &(u1, v1)| {
+        cmp_dvec2(arrangement.vertices[u0].pos, arrangement.vertices[u1].pos)
+            .then_with(|| cmp_dvec2(arrangement.vertices[v0].pos, arrangement.vertices[v1].pos))
+    });
+
+    for (eu, ev) in edge_order {
+        let a = arr_metric[eu];
+        let b = arr_metric[ev];
         let count = a.distance(b).ceil().max(1.0) as usize;
         if cdt
             .num_vertices()
@@ -756,7 +790,7 @@ fn triangulate_arrangement(
         {
             return Err("Internal constraints exceed meshing vertex budget".into());
         }
-        let mut prev = arr_handles[e.u];
+        let mut prev = arr_handles[eu];
         for k in 1..count {
             let q = a.lerp(b, k as f64 / count as f64);
             let next = cdt
@@ -770,7 +804,7 @@ fn triangulate_arrangement(
             cdt.add_constraint(prev, next);
             prev = next;
         }
-        let last = arr_handles[e.v];
+        let last = arr_handles[ev];
         if prev == last || !cdt.can_add_constraint(prev, last) {
             return Err("Non-planar or degenerate material constraint after arrangement".into());
         }

@@ -4991,6 +4991,10 @@ fn ogc_refused_probe_rescue_coverage() {
                 unsnapped_18.push((format!("unsnapped_hole:{gap_um:.1}um-h{h}"), p));
             }
             // (2) Outer reflex corner near opposite `Outer` edge (immovable Outer + Outer).
+            //     Here `aux` sits 50 mm from the outline (`> EPS_SNAP_M`), so both (1) and (2)
+            //     (12/18 probes) take `LegacyDisjoint` while only (3) `unsnapped_bezier` (6/18)
+            //     takes `LegacyDisjointWithFallback`. The companion `unsnapped_reflex_fb` loop
+            //     below places `aux` 5 µm from `left` to explicitly exercise `LegacyDisjointWithFallback`.
             {
                 let mut p = PolygonPattern {
                     points: vec![
@@ -5013,7 +5017,6 @@ fn ogc_refused_probe_rescue_coverage() {
                     ],
                     ..rect_poly(0.4, 0.4, s.clone())
                 };
-                // Add an unrelated valid internal line so the panel enters `LegacyDisjointWithFallback`.
                 p.lines
                     .push(line("aux", &[(0.05, 0.10), (0.05, 0.30)], false));
                 unsnapped_18.push((format!("unsnapped_reflex:{gap_um:.1}um-h{h}"), p));
@@ -5070,4 +5073,76 @@ fn ogc_refused_probe_rescue_coverage() {
         "expected 0/18 unsnapped probes rescued (arrangement reproduces sliver -> keeps legacy)"
     );
     assert_eq!(rescued_snapped_37 + rescued_unsnapped_18, 36);
+
+    // Review low 1 (`review-v029-b5e.md`): companion 6 reflex probes with `aux` 5 µm from `left`
+    // (`<= EPS_SNAP_M`) so they genuinely enter `LegacyDisjointWithFallback` and attempt
+    // `PlanarArrangement::build` + `triangulate_arrangement`, then fall back to the exact legacy
+    // mesh because the immovable reflex sliver fails `has_degenerate_material_triangle`.
+    let mut unsnapped_reflex_fb_count = 0usize;
+    for &h in &[0.025_f64, 0.05] {
+        let s = MeshingSettings {
+            target_edge_m: h,
+            ..Default::default()
+        };
+        for &gap_um in &[0.2_f64, 0.4, 0.6] {
+            let g = gap_um * 1e-6;
+            let mut p = PolygonPattern {
+                points: vec![
+                    DVec2::new(0.0, 0.0),
+                    DVec2::new(0.40, 0.0),
+                    DVec2::new(0.40, 0.40),
+                    DVec2::new(0.25, 0.40),
+                    DVec2::new(0.20, g),
+                    DVec2::new(0.15, 0.40),
+                    DVec2::new(0.0, 0.40),
+                ],
+                edges: vec![
+                    "b".into(),
+                    "r".into(),
+                    "tr".into(),
+                    "v1".into(),
+                    "v2".into(),
+                    "tl".into(),
+                    "l".into(),
+                ],
+                ..rect_poly(0.4, 0.4, s.clone())
+            };
+            p.lines
+                .push(line("aux", &[(5e-6, 0.20), (0.05, 0.20)], false));
+            let label = format!("unsnapped_reflex_fb:{gap_um:.1}um-h{h}");
+            assert_eq!(
+                p.domain_validation_kind().as_deref(),
+                Ok("legacy_disjoint_with_fallback"),
+                "{label}: must enter LegacyDisjointWithFallback"
+            );
+            assert!(p.validate_geometry().is_ok(), "{label}: validate_geometry");
+            let leg = p
+                .build_legacy_direct(&mat)
+                .unwrap_or_else(|e| panic!("{label}: legacy direct failed: {e}"));
+            assert!(
+                has_ogc_refused(&leg.mesh),
+                "{label}: precondition failed — legacy mesh is not OGC-refused"
+            );
+            let built = p
+                .build(&mat)
+                .unwrap_or_else(|e| panic!("{label}: build failed: {e}"));
+            assert!(
+                has_ogc_refused(&built.mesh),
+                "{label}: immovable reflex sliver must keep legacy mesh (not rescued)"
+            );
+            assert_eq!(
+                built.mesh.uv, leg.mesh.uv,
+                "{label}: fallback must keep exact legacy mesh uv"
+            );
+            assert!(
+                built.junction_vertices.is_empty(),
+                "{label}: fallback legacy mesh must keep empty junction_vertices"
+            );
+            unsnapped_reflex_fb_count += 1;
+        }
+    }
+    assert_eq!(unsnapped_reflex_fb_count, 6);
 }
+
+#[path = "support/crossing_lines_step3.rs"]
+mod step3;

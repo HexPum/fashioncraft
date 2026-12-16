@@ -982,13 +982,20 @@ fn winds(vertices: &[usize; 3], a: usize, b: usize) -> bool {
 }
 
 /// `chain` carried on at both ends along mesh edges that continue it in a straight line
-/// (within about 2.5°), as far as such edges go.
-fn extend_straight(mesh: &crate::model::Mesh, chain: &[usize]) -> Vec<usize> {
-    if chain.len() < 2 {
+/// (within about 2.5°), stopping topologically at any vertex or edge belonging to another
+/// constrained boundary or internal line (`other_constrained_vertices`, `other_constrained_edges`).
+fn extend_straight(
+    mesh: &crate::model::Mesh,
+    panel_triangles: &[crate::model::Triangle],
+    chain: &[usize],
+    other_constrained_vertices: &BTreeSet<usize>,
+    other_constrained_edges: &BTreeSet<[usize; 2]>,
+) -> Vec<usize> {
+    if chain.len() < 2 || chain.first() == chain.last() {
         return chain.to_vec();
     }
     let mut neighbours: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for t in &mesh.triangles {
+    for t in panel_triangles {
         let [a, b, c] = t.vertices;
         for (p, q) in [(a, b), (b, c), (c, a)] {
             neighbours.entry(p).or_default().insert(q);
@@ -997,17 +1004,28 @@ fn extend_straight(mesh: &crate::model::Mesh, chain: &[usize]) -> Vec<usize> {
     }
     let carry = |mut prev: usize, mut end: usize, seen: &BTreeSet<usize>| {
         let mut more: Vec<usize> = vec![];
+        if other_constrained_vertices.contains(&end) {
+            return more;
+        }
         for _ in 0..64 {
-            let dir = (mesh.uv[end] - mesh.uv[prev]).normalize();
+            let Some(dir) = (mesh.uv[end] - mesh.uv[prev]).try_normalize() else {
+                break;
+            };
             let next = neighbours.get(&end).and_then(|ns| {
                 ns.iter().copied().find(|&w| {
                     !seen.contains(&w)
                         && !more.contains(&w)
-                        && (mesh.uv[w] - mesh.uv[end]).normalize().dot(dir) > 0.999
+                        && !other_constrained_edges.contains(&[end.min(w), end.max(w)])
+                        && (mesh.uv[w] - mesh.uv[end])
+                            .try_normalize()
+                            .is_some_and(|d| d.dot(dir) > 0.999)
                 })
             });
             let Some(w) = next else { break };
             more.push(w);
+            if other_constrained_vertices.contains(&w) {
+                break;
+            }
             prev = end;
             end = w;
         }
@@ -1093,7 +1111,9 @@ pub struct CompiledGarment {
     pub vertex_material: Vec<usize>,
     pub seams: Vec<CompiledSeam>,
     /// Arrangement junction vertices (interior crossings and T-junctions involving internal
-    /// lines) in global garment vertex indices; empty until planar arrangement populates it.
+    /// lines) in global garment vertex indices, populated from each arranged polygon panel's
+    /// `MeshedPolygon.junction_vertices` (empty on legacy Fast Path A/B panels and panels
+    /// reverted to legacy by garment-level retry; never contains ordinary outer corners).
     pub junction_vertices: BTreeSet<usize>,
     /// Additional local seam vertex-pair exclusions beyond direct `CompiledSeam::contact_exclusions()`
     /// (0D arrangement junctions and 1D multi-layer transitive stretches), sorted and deduplicated
@@ -1697,7 +1717,8 @@ impl GarmentTemplate {
                 return Err(format!("Duplicate pin in {}", panel.id));
             }
             let material = f.properties.bind(panel.grain_degrees);
-            let (mut mesh, mut boundaries) = if let Some(polygon) = &panel.polygon {
+            let (mut mesh, mut boundaries, panel_junctions) = if let Some(polygon) = &panel.polygon
+            {
                 if !panel.pins.is_empty() {
                     return Err("Polygon panels use pin_points, not rectangle corners".into());
                 }
@@ -1714,11 +1735,12 @@ impl GarmentTemplate {
                 if used_ogc_fallback {
                     *any_ogc_fallback = true;
                 }
-                (built.mesh, built.boundaries)
+                (built.mesh, built.boundaries, built.junction_vertices)
             } else {
                 (
                     panel.pattern.build(&material, Scene::Sphere)?.0,
                     BTreeMap::new(),
+                    BTreeSet::new(),
                 )
             };
             let vertex_start = out.mesh.uv.len();
@@ -1771,6 +1793,8 @@ impl GarmentTemplate {
                     *i += vertex_start;
                 }
             }
+            out.junction_vertices
+                .extend(panel_junctions.into_iter().map(|i| i + vertex_start));
             for t in &mut mesh.triangles {
                 t.vertices = t.vertices.map(|i| i + vertex_start);
                 t.material = material_id;
@@ -2174,6 +2198,7 @@ impl GarmentTemplate {
             out.mesh.pins[i] = Some(target);
             out.initial_state.x[i] = target;
         }
+        let mut folded_hinges: BTreeMap<[usize; 2], &str> = BTreeMap::new();
         for fold in &self.line_folds {
             let range = out
                 .panels
@@ -2183,9 +2208,27 @@ impl GarmentTemplate {
             let line = range.boundaries.get(&fold.line).ok_or_else(|| {
                 format!("Panel {} has no internal line {}", fold.panel, fold.line)
             })?;
-            // Internal lines stop just short of the outline; a fold that stopped there would
-            // have to stretch the cloth at its ends. Carry it on straight to the outline.
-            let chain = &extend_straight(&out.mesh, line);
+            let mut other_constrained_vertices: BTreeSet<usize> = BTreeSet::new();
+            let mut other_constrained_edges: BTreeSet<[usize; 2]> = BTreeSet::new();
+            for (id, verts) in &range.boundaries {
+                if id == &fold.line {
+                    continue;
+                }
+                other_constrained_vertices.extend(verts.iter().copied());
+                for w in verts.windows(2) {
+                    other_constrained_edges.insert([w[0].min(w[1]), w[0].max(w[1])]);
+                }
+            }
+            // Legacy internal lines can stop just short of the outline (up to 2 mm); a fold that
+            // stopped there would have to stretch the cloth at its ends. Carry it straight until
+            // reaching another constrained boundary or internal line, without stepping across it.
+            let chain = extend_straight(
+                &out.mesh,
+                &out.mesh.triangles[range.triangles.clone()],
+                line,
+                &other_constrained_vertices,
+                &other_constrained_edges,
+            );
             let crease: BTreeSet<[usize; 2]> = chain
                 .windows(2)
                 .map(|w| [w[0].min(w[1]), w[0].max(w[1])])
@@ -2194,7 +2237,15 @@ impl GarmentTemplate {
             let rest = (fold.angle - 180.).to_radians();
             for h in &mut out.mesh.hinges {
                 let [a, b, ..] = h.vertices;
-                if crease.contains(&[a.min(b), a.max(b)]) {
+                let edge = [a.min(b), a.max(b)];
+                if crease.contains(&edge) {
+                    if let Some(&prev_line) = folded_hinges.get(&edge) {
+                        return Err(format!(
+                            "Conflicting line folds on panel {}: {} and {} target the same mesh hinge",
+                            fold.panel, prev_line, fold.line
+                        ));
+                    }
+                    folded_hinges.insert(edge, fold.line.as_str());
                     // With consistently wound faces the signed dihedral angle does not depend
                     // on which way the hinge's edge runs, so one rest angle fits the crease.
                     h.rest_angle = rest;
