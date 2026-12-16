@@ -70,12 +70,86 @@ the opposite side of a correspondence. Exact floating-point coordinate
 equality is intentional; near-coincident endpoints can remain separate.
 High degree is informational, not automatically an error.
 
-Ownership checks use the compiler's named-boundary/legacy-side identity and
-normalized range tolerance (`1e-12`). Touching ranges are allowed; overlapping
-intervals, including sewing one interval to itself, are errors. A sorted sweep
-reports each affected seam/boundary once rather than enumerating every
-conflicting pair. Different named boundaries that geometrically overlap are
-not identified as the same boundary by this check.
+Ownership checks share `garment::seam::validate_ownership` with the compiler
+over the full `[0, 1]` authored span of every active seam and zipper seam whose
+boundary curves build cleanly (including open or partially closed
+`seam_zippers`, as on earlier builds). Seams switched off in `inactive_seams`
+and seams touching panels deactivated with `sewing: true` are left out of the
+fatal ownership rules (Rules 1–4) in both the compiler and `audit::report` so
+previously saved documents keep opening; `audit::report` validates each
+suppressed seam individually against the active set (emitting one non-fatal
+`inactive_overlapping_ownership` entry in `SewingAudit.warnings` per suppressed
+seam that would conflict if it became active, including seams that are both
+inactive and on a deactivated piece or span two deactivated pieces), plus one
+non-fatal `inactive_overlapping_ownership` warning per deactivated piece
+(`sewing: true`), naming the piece, when reactivating that piece alone (active
+seams plus the seams that piece's reactivation would activate) would fail
+(keeping `valid == compile().is_ok()`). Declared limit: reactivating several
+deactivated pieces simultaneously is not checked by single-piece audit trials,
+although multi-piece reactivation still fails transactionally in authoring.
+Multiple active seams may share an overlapping boundary interval when joining
+distinct partner boundaries, subject to four structural rules:
+
+1. No intra-seam self-overlap on the same boundary or canonical compiled mesh
+   edge.
+2. No two distinct seams joining the same corresponding boundary pair (Level 1
+   exact leaf-pair correspondence) or canonical compiled mesh-edge pair (Level 2
+   preserving the whole-boundary `1e-12` touching slack mapped onto each edge
+   without clamping below it on micro-edges and absorbing edge-local ULP
+   rounding) with overlapping intervals on either side; touching intervals
+   remain allowed. (Known limit: a closed ring whose ends overlap when both ends
+   are sewn to the same partner edge — overlap on one side, touching on the
+   other — is rejected by Rule 2, matching `tests/sewing_audit.rs:146-169`.)
+3. At most 8 distinct cloth layers (`MAX_LAYERS_PER_POINT = 8`) transitively
+   sewn together at any 1D seam point (with an $O(M \log M)$ per-boundary fast
+   pre-filter).
+4. No shifted self-cycles and bounded 1D co-refinement
+   (`MAX_CUTS_PER_EDGE = 4096`). Before propagation, links and starting cuts are
+   placed in a canonical order keyed by `(panel_id, boundary_key, position along
+   the boundary, seam_id)` with the two sides of every link oriented canonically
+   (never ordered by mesh vertex indices), and the same canonical order drives
+   `co_refine_1d`, `build_1d_components`, and `component_has_shifted_self_cycle`
+   (BFS root and adjacency order), guaranteeing identical outcomes regardless of
+   panel order, seam order, or A/B side orientation. Co-refinement propagates
+   exact breakpoints (deduplicated only by `eps_alpha(e)`, never moving cuts per
+   hop or snapping them onto mesh vertices) while tracking each trace's ancestry
+   and physical scale, stopping a trace when a simple cycle closes with total
+   physical round-trip displacement within 10 µm (`CO_REFINE_SNAP_M = 1e-5`,
+   matching `EPS_SNAP_M`) across every edge on the cycle. `build_1d_components`
+   matches sub-intervals symmetrically via mutual midpoint inclusion, and Rule 4
+   checks exact composed affine displacements (both between sub-intervals on the
+   same canonical mesh edge and around fundamental cycles in each component)
+   against 10 µm without altering `eps_alpha` in Rules 1–2 or overlap detection.
+   Any single cycle with a total shift strictly above 10 µm — even when built
+   from multiple hops below 10 µm, amplified by ease, or separated by
+   intermediate bystander cuts — is rejected deterministically either as a
+   shifted self-cycle or as unbounded refinement when exceeding
+   `MAX_CUTS_PER_EDGE`. Declared limit: when several cycles share edges and each
+   individual cycle is within 10 µm, their combined shift across composite
+   multi-cycle paths may be accepted, and ease can amplify that combined shift
+   (up to sub-millimetre scale, e.g. 0.90 mm under 100× ease); the accept/reject
+   outcome is still deterministic and independent of panel order, seam order,
+   and A/B orientation. Cut-budget overflow is classified as an
+   `overlapping_ownership` conflict (`valid = false`), never a fatal audit
+   error, preserving compiler/audit validity parity.
+
+Diagnostics are deduplicated to at most one `overlapping_ownership` entry per
+`(seam_index, boundary)` rather than enumerating conflicting pairs. Redundant
+unshifted seam cycles over distinct boundaries on non-sliver stretches (applying
+the same `> 10 µm` / full-edge non-sliver filter as Rule 3 so sub-10 µm
+transition-point overlaps do not emit false cycle advisories) are allowed and
+emit one deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings`
+(omitted from JSON when empty) without flipping `valid`. Step 2 computes Part (b)
+1D multi-layer contact exclusions, unified 0D+1D `PointKey` union-find exclusions
+(`CompiledGarment::extra_seam_exclusions`), per-seam sub-interval
+`CompiledSeam.weld_pairs` (skipping closed `>= 3`-layer stretches and isolated
+torn endpoints on multi-layer seams while keeping 2-layer seams at `None`), and
+active closed-cycle warnings on `CompiledGarment.warnings`. `src/weld.rs`
+consumes `CompiledSeam::weld_pairs()` so 2-layer stretches weld cleanly while
+`>= 3`-layer stretches stay 2-manifold unwelded (non-manifold $N$-way export
+welding is deferred), and `garment::spec_json_import` separates positive-area
+coplanar overlaps within multi-layer stacks in `Panel.placement.translation`
+(`ImportOptions.separate_coplanar_stacks_m`, default `0.004` m).
 
 ## Implementation and validation
 
