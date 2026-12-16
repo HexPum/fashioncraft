@@ -3384,11 +3384,10 @@ fn legacy_ogc_degenerate_face_routes_to_arrangement_and_arrangement_meshes_pass_
             .unwrap_or_else(|e| panic!("{label}: OgcWorld::new failed on flat mesh: {e}"));
     };
 
-    // Part A: `1.2 µm` panel whose legacy mesh compiles (> 1e-14 m²) yet fails OGC: because the
-    // arrangement snaps `l2` (`0.0499995 m -> 0.0500000 m`), it cannot preserve boundaries
-    // identically, so `build` returns the legacy mesh unchanged (keeping any `!allow_ease` seam
-    // compiling). By contrast, when legacy meshing itself fails (`50 nm @ 90°`), arrangement takes
-    // over and `VbdSolver::new` + `step` succeed.
+    // Part A: `1.2 µm` panel whose legacy mesh compiles (> 1e-14 m²) yet fails OGC: under the
+    // panel-level OGC fallback rule, `build` and unsewn `compile` rescue it via the arrangement
+    // (0 OGC-refused faces, `VbdSolver::new` + `step` succeed), just like `50 nm @ 90°` where
+    // legacy meshing itself fails (`<= 1e-14 m²`).
     let settings = MeshingSettings {
         target_edge_m: 0.025,
         ..Default::default()
@@ -3421,10 +3420,31 @@ fn legacy_ogc_degenerate_face_routes_to_arrangement_and_arrangement_meshes_pass_
         "reproducer precondition: legacy min triangle area must lie in (1e-14, 5e-13) m², got {legacy_min_area:.3e}"
     );
     let built_12 = poly.build(&mat).unwrap();
-    assert_eq!(
-        built_12.mesh.uv, legacy.mesh.uv,
-        "1.2 µm fallback must return legacy mesh when arrangement shifts boundary l2"
+    assert!(
+        !built_12.junction_vertices.is_empty(),
+        "1.2 µm OGC-refused panel must rescue via arrangement at panel level"
     );
+    let compiled_12 = single_panel_template(poly, 0.2)
+        .compile()
+        .expect("unsewn 1.2 µm panel must compile via arrangement rescue");
+    assert_ogc_valid_flat("mac2_1_2um_rescue", &compiled_12);
+    {
+        let mut state_12 = compiled_12.initial_state.clone();
+        let mut solver_12 = VbdSolver::new(std::sync::Arc::new(compiled_12), None, &state_12)
+            .expect("VbdSolver::new must accept rescued 1.2 µm panel");
+        solver_12
+            .step(
+                &mut state_12,
+                &VbdSettings {
+                    dt: 1.0 / 240.0,
+                    iterations: 2,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("short VBD step on rescued 1.2 µm panel must succeed");
+        assert!(state_12.x.iter().all(|p| p.is_finite()));
+    }
 
     let mut sliver_ortho = rect_poly(
         0.6,
@@ -3550,12 +3570,13 @@ fn legacy_ogc_degenerate_face_routes_to_arrangement_and_arrangement_meshes_pass_
     }
 }
 
-/// Owner decision (b5d-owner + b5d-cache): on `LegacyDisjointWithFallback`, if the legacy mesh
-/// compiles (`area > 1e-14`) and OGC refuses it, the arrangement is used only if it succeeds AND
-/// preserves every boundary curve and its length identically to legacy; otherwise the unmodified
-/// legacy mesh is returned (keeping `!allow_ease` seams and `0.4 µm @ 0.5°` compiling bit-
-/// identically to `71da698`). Only when legacy meshing itself fails (`Err` or `area <= 1e-14`)
-/// does the arrangement (or its error) take over unconditionally.
+/// Owner decision (b5e): on `LegacyDisjointWithFallback`, if the legacy mesh compiles
+/// (`area > 1e-14`) and OGC refuses it, panel-level build uses the arrangement if it succeeds and
+/// keeps the legacy mesh if the arrangement fails (keeping `0.4 µm @ 0.5°` bit-identical to
+/// `71da698`); at garment level, if a `!allow_ease` seam fails after an OGC-refused panel switched
+/// to arrangement, `GarmentTemplate::compile()` retries once with legacy meshes for all such
+/// panels. Only when legacy meshing itself fails (`Err` or `area <= 1e-14`) does the arrangement
+/// (or its error) take over unconditionally.
 #[test]
 fn legacy_ogc_refused_fallback_preserves_boundaries_and_non_ease_seams() {
     let mat = Material::default();
@@ -3604,9 +3625,9 @@ fn legacy_ogc_refused_fallback_preserves_boundaries_and_non_ease_seams() {
     assert!(built_04.junction_vertices.is_empty());
 
     // 2. Review Check 3 item 2: `1.2 µm` panel paired with a `!allow_ease` seam matched to
-    // pre-snap `l2` (`0.0499995 m`). Arrangement snaps `l2` to `0.0500000 m` (shifting its
-    // length > 1e-8), so the boundary-identity check must return the legacy mesh and let
-    // `GarmentTemplate::compile()` succeed.
+    // pre-snap `l2` (`0.0499995 m`). Standalone `p0.build(&mat)` rescues via arrangement, while
+    // `GarmentTemplate::compile()` retries once with legacy meshes for all OGC-refused panels so
+    // the `!allow_ease` garment compiles identically to `71da698`.
     let settings = MeshingSettings {
         target_edge_m: 0.025,
         ..Default::default()
@@ -3665,10 +3686,18 @@ fn legacy_ogc_refused_fallback_preserves_boundaries_and_non_ease_seams() {
         "seam length must match pre-snap l2 (0.0499995 m), got {}",
         compiled.seams[0].lengths[0]
     );
-    let built_p0 = p0.build(&mat).unwrap();
     let direct_p0 = p0.build_legacy_direct(&mat).unwrap();
-    assert_eq!(built_p0.mesh.uv, direct_p0.mesh.uv);
-    assert!(built_p0.junction_vertices.is_empty());
+    let p0_range = &compiled.panels[0];
+    assert_eq!(
+        &compiled.mesh.uv[p0_range.vertices.clone()],
+        direct_p0.mesh.uv.as_slice(),
+        "garment-level retry must restore legacy mesh for p0"
+    );
+    let built_p0 = p0.build(&mat).unwrap();
+    assert!(
+        !built_p0.junction_vertices.is_empty(),
+        "standalone panel build rescues 1.2 µm via arrangement"
+    );
 
     // 3. When legacy meshing itself fails (`area <= 1e-14`, e.g. `50 nm @ 90°`), the arrangement
     // takes over and passes `VbdSolver::new` + `step`; for `50 nm @ 0.5°`, the arrangement error
@@ -3711,9 +3740,11 @@ fn legacy_ogc_refused_fallback_preserves_boundaries_and_non_ease_seams() {
 }
 
 /// Review Medium 1: exact 320-row double-back sweep (`2A_line_sym` 160 rows, `2B_line_asym` 100
-/// rows, `2C_outer_v` 60 rows) asserting zero differences against `71da698`'s `PolygonPattern::build`
-/// rule computed directly from its mathematical definition, full parity across `validate_geometry`,
-/// `grading::apply::check`, `triangulate_domain`, and `build`, and preservation of the
+/// rows, `2C_outer_v` 60 rows) comparing `PolygonPattern::build` against `build_legacy_direct`
+/// (with `triangulate_domain == build` on all 320/320 rows and `validate_geometry ==
+/// grading::apply::check` against `71da698`'s pre-triangulation predicate; as on `71da698`,
+/// `validate_geometry` / `grading::apply::check` return `Ok` where `build` / `triangulate_domain`
+/// fail during triangulation on the same `2B_line_asym` rows), plus preservation of the
 /// `1.1 µm @ 48.45°` outer V-notch (both standalone and with crossing internal lines).
 #[test]
 fn double_back_320_row_sweep_matches_71da698_build_rule() {
@@ -4311,4 +4342,732 @@ fn json_stale_fitting_cache_dropped_at_load_matching_fcraft() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Owner decision (b5e): panel-level OGC fallback (`legacy if OGC accepts, else arrangement if it
+/// succeeds, else legacy`, with no boundary-identity condition) plus a single order-independent
+/// garment-level retry using legacy for all OGC-refused panels whenever the first compile fails.
+/// Covers:
+/// - Two panels with an OGC-refused near-miss panel (unsewn and `allow_ease: true`): rescues via
+///   arrangement, zero OGC-refused faces, `VbdSolver::new` + `step` succeed (fails on `4041f9b`).
+/// - Synthetic multi-near-miss panel (`>= 6` OGC-refused legacy faces from `< 10 µm` lines):
+///   rescues cleanly via arrangement and drapes (fails on `4041f9b`).
+/// - Same two-panel garment with `!allow_ease` seam on the moved boundary: garment-level retry
+///   compiles with the legacy mesh, identical to `71da698` (fails on `ad5a5e6`).
+/// - Both kinds in one garment: all OGC-refused panels fall back to legacy across every panel and
+///   seam permutation (6 × 2 = 12 orders).
+/// - Both-fail garment: returns the second (legacy/`71da698`) error, order-independently.
+/// - Save & reload (`.json` and `.fcraft`) when retry was used stores and matches the retry
+///   (legacy-mesh) signature; a legacy-signed state on a newly rescued garment is dropped at load.
+#[test]
+fn ogc_refused_panel_rule_and_garment_level_retry() {
+    let mat = Material::default();
+    let settings = MeshingSettings {
+        target_edge_m: 0.025,
+        ..Default::default()
+    };
+
+    let count_ogc_refused = |mesh: &fashioncraft::model::Mesh| -> usize {
+        mesh.triangles
+            .iter()
+            .filter(|t| {
+                let a = mesh.uv[t.vertices[0]].extend(0.0);
+                let b = mesh.uv[t.vertices[1]].extend(0.0);
+                let c = mesh.uv[t.vertices[2]].extend(0.0);
+                (b - a).cross(c - a).length_squared() < 1e-24
+            })
+            .count()
+    };
+
+    let make_near_miss_panel = |line_prefix: &str| {
+        let mut p = rect_poly(0.2, 0.2, settings.clone());
+        p.lines.push(line(
+            &format!("{line_prefix}1"),
+            &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+            false,
+        ));
+        p.lines.push(line(
+            &format!("{line_prefix}2"),
+            &[(0.10, 0.1000005), (0.10, 0.15)],
+            false,
+        ));
+        p
+    };
+
+    let p0_poly = make_near_miss_panel("l");
+    let p0_legacy = p0_poly
+        .build_legacy_direct(&mat)
+        .expect("1.2 µm near-miss panel must compile on legacy direct path");
+    assert!(
+        count_ogc_refused(&p0_legacy.mesh) > 0,
+        "precondition: legacy mesh must have OGC-refused triangles"
+    );
+
+    let mut p1_poly = rect_poly(0.2, 0.2, settings.clone());
+    p1_poly
+        .lines
+        .push(line("mate", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+
+    let make_two_panel = |with_seam: bool, allow_ease: bool, mate_end_y: f64| {
+        let mut mate_poly = rect_poly(0.2, 0.2, settings.clone());
+        mate_poly.lines.push(line(
+            "mate",
+            &[(0.10, 0.1000005), (0.10, mate_end_y)],
+            false,
+        ));
+        let mut tmpl = single_panel_template(p0_poly.clone(), 0.2);
+        let mut p1 = tmpl.panels[0].clone();
+        p1.id = "p1".into();
+        p1.name = "p1".into();
+        p1.polygon = Some(mate_poly);
+        p1.placement = Placement {
+            translation: DVec3::new(0.5, 0.0, 0.0),
+            rotation_degrees: DVec3::ZERO,
+        };
+        tmpl.panels.push(p1);
+        if with_seam {
+            tmpl.seams.push(SeamSpec {
+                id: "s0".into(),
+                a: BoundaryRef {
+                    panel: "p0".into(),
+                    side: Side::Bottom,
+                    edge: Some("l2".into()),
+                    range: [0.0, 1.0],
+                    reversed: false,
+                },
+                a_tail: vec![],
+                b: BoundaryRef {
+                    panel: "p1".into(),
+                    side: Side::Bottom,
+                    edge: Some("mate".into()),
+                    range: [0.0, 1.0],
+                    reversed: false,
+                },
+                b_tail: vec![],
+                reverse_b: false,
+                stiffness: 50_000.0,
+                allow_ease,
+                notches: vec![],
+            });
+        }
+        tmpl
+    };
+
+    // 1. Two panels, unsewn AND sewn with `allow_ease: true`: rescues via arrangement, zero
+    //    OGC-refused triangles, `VbdSolver::new` accepts, and one VBD step runs (fails on 4041f9b).
+    for (label, with_seam) in [("unsewn", false), ("allow_ease", true)] {
+        let tmpl = make_two_panel(with_seam, true, 0.15);
+        let compiled = tmpl
+            .compile()
+            .unwrap_or_else(|e| panic!("{label}: compile failed: {e}"));
+        assert_eq!(
+            count_ogc_refused(&compiled.mesh),
+            0,
+            "{label}: rescued arrangement mesh must have 0 OGC-refused triangles"
+        );
+        let mut state = compiled.initial_state.clone();
+        let mut solver = VbdSolver::new(std::sync::Arc::new(compiled), None, &state)
+            .unwrap_or_else(|e| panic!("{label}: VbdSolver::new failed: {e}"));
+        solver
+            .step(
+                &mut state,
+                &VbdSettings {
+                    dt: 1.0 / 240.0,
+                    iterations: 2,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label}: VBD step failed: {e}"));
+        assert!(state.x.iter().all(|p| p.is_finite()));
+    }
+
+    // 2. Synthetic multi-near-miss panel (several `< 10 µm` line pairs, legacy mesh has many
+    //    OGC-refused triangles in `1e-14..5e-13 m²`, arrangement rescues cleanly and drapes).
+    {
+        let mut multi = rect_poly(0.50, 0.50, settings.clone());
+        for idx in 0..6 {
+            let y = 0.08 + idx as f64 * 0.065;
+            let x = 0.12 + idx as f64 * 0.05;
+            multi.lines.push(line(
+                &format!("h_{idx}"),
+                &[(0.04, y), (x, y), (x + 1.2e-6, y), (0.46, y)],
+                false,
+            ));
+            multi.lines.push(line(
+                &format!("v_{idx}"),
+                &[(x, y + 5e-7), (x, y + 0.035)],
+                false,
+            ));
+        }
+        assert_eq!(
+            multi.domain_validation_kind().unwrap(),
+            "legacy_disjoint_with_fallback"
+        );
+        let legacy_multi = multi
+            .build_legacy_direct(&mat)
+            .expect("multi near-miss panel must compile on legacy direct path");
+        let refused_legacy = count_ogc_refused(&legacy_multi.mesh);
+        assert!(
+            refused_legacy >= 6,
+            "synthetic multi-near-miss panel precondition: expected >= 6 OGC-refused legacy triangles, got {refused_legacy}"
+        );
+        let compiled_multi = single_panel_template(multi, 0.2)
+            .compile()
+            .expect("synthetic multi-near-miss panel must compile via arrangement");
+        assert_eq!(
+            count_ogc_refused(&compiled_multi.mesh),
+            0,
+            "synthetic multi-near-miss panel must have 0 OGC-refused triangles after rescue"
+        );
+        let mut state = compiled_multi.initial_state.clone();
+        let mut solver = VbdSolver::new(std::sync::Arc::new(compiled_multi), None, &state)
+            .expect("VbdSolver::new must accept rescued multi-near-miss panel");
+        solver
+            .step(
+                &mut state,
+                &VbdSettings {
+                    dt: 1.0 / 240.0,
+                    iterations: 2,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("one VBD step must run on rescued multi-near-miss panel");
+        assert!(state.x.iter().all(|p| p.is_finite()));
+    }
+
+    // 3. Same two-panel garment with `!allow_ease` on the moved boundary `l2`:
+    //    garment-level retry compiles with legacy mesh identically to `71da698` (fails on ad5a5e6).
+    let strict_tmpl = make_two_panel(true, false, 0.15);
+    let strict_compiled = strict_tmpl
+        .compile()
+        .expect("!allow_ease seam on moved boundary must compile via garment-level legacy retry");
+    let p0_range = &strict_compiled.panels[0];
+    assert_eq!(
+        &strict_compiled.mesh.uv[p0_range.vertices.clone()],
+        p0_legacy.mesh.uv.as_slice(),
+        "retry garment must use exact legacy UV for p0"
+    );
+    assert_eq!(strict_compiled.seams.len(), 1);
+    assert!(
+        (strict_compiled.seams[0].lengths[0] - 0.049_999_5).abs() < 1e-12,
+        "retry garment seam length must match pre-snap legacy l2 (0.0499995 m), got {}",
+        strict_compiled.seams[0].lengths[0]
+    );
+
+    // 4. Both kinds in one garment: Panel A (OGC-refused, unsewn / allow_ease), Panel B
+    //    (OGC-refused, `!allow_ease` seam on moved boundary), Panel C (mate). Every panel & seam
+    //    permutation (6 × 2 = 12 orders) must compile with legacy for BOTH A and B identically.
+    let pa_poly = make_near_miss_panel("a");
+    let pb_poly = make_near_miss_panel("b");
+    let pa_legacy = pa_poly.build_legacy_direct(&mat).unwrap();
+    let pb_legacy = pb_poly.build_legacy_direct(&mat).unwrap();
+    let pc_legacy = p1_poly.build_legacy_direct(&mat).unwrap();
+    let base_panel = single_panel_template(pa_poly.clone(), 0.2).panels.remove(0);
+    let make_panel = |id: &str, poly: PolygonPattern, tx: f64| {
+        let mut p = base_panel.clone();
+        p.id = id.into();
+        p.name = id.into();
+        p.polygon = Some(poly);
+        p.placement = Placement {
+            translation: DVec3::new(tx, 0.0, 0.0),
+            rotation_degrees: DVec3::ZERO,
+        };
+        p
+    };
+    let panel_a = make_panel("pa", pa_poly, 0.0);
+    let panel_b = make_panel("pb", pb_poly, 0.4);
+    let panel_c = make_panel("pc", p1_poly.clone(), 0.8);
+
+    let seam_allow = SeamSpec {
+        id: "s_allow".into(),
+        a: BoundaryRef {
+            panel: "pa".into(),
+            side: Side::Bottom,
+            edge: Some("a2".into()),
+            range: [0.0, 1.0],
+            reversed: false,
+        },
+        a_tail: vec![],
+        b: BoundaryRef {
+            panel: "pc".into(),
+            side: Side::Bottom,
+            edge: Some("left".into()),
+            range: [0.0, 1.0],
+            reversed: false,
+        },
+        b_tail: vec![],
+        reverse_b: false,
+        stiffness: 50_000.0,
+        allow_ease: true,
+        notches: vec![],
+    };
+    let seam_strict = SeamSpec {
+        id: "s_strict".into(),
+        a: BoundaryRef {
+            panel: "pb".into(),
+            side: Side::Bottom,
+            edge: Some("b2".into()),
+            range: [0.0, 1.0],
+            reversed: false,
+        },
+        a_tail: vec![],
+        b: BoundaryRef {
+            panel: "pc".into(),
+            side: Side::Bottom,
+            edge: Some("mate".into()),
+            range: [0.0, 1.0],
+            reversed: false,
+        },
+        b_tail: vec![],
+        reverse_b: false,
+        stiffness: 50_000.0,
+        allow_ease: false,
+        notches: vec![],
+    };
+
+    let all_panels = [panel_a, panel_b, panel_c];
+    let panel_perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let seam_perms = [[false, true], [true, false]];
+    for perm in panel_perms {
+        for sp in seam_perms {
+            let mut tmpl = single_panel_template(p1_poly.clone(), 0.2);
+            tmpl.panels = perm.into_iter().map(|i| all_panels[i].clone()).collect();
+            tmpl.seams = if sp[0] {
+                vec![seam_strict.clone(), seam_allow.clone()]
+            } else {
+                vec![seam_allow.clone(), seam_strict.clone()]
+            };
+            let compiled = tmpl.compile().unwrap_or_else(|e| {
+                panic!(
+                    "mixed garment perm={perm:?} seam_strict_first={} failed: {e}",
+                    sp[0]
+                )
+            });
+            for (id, expected_legacy) in
+                [("pa", &pa_legacy), ("pb", &pb_legacy), ("pc", &pc_legacy)]
+            {
+                let pr = compiled.panels.iter().find(|r| r.id == id).unwrap();
+                assert_eq!(
+                    &compiled.mesh.uv[pr.vertices.clone()],
+                    expected_legacy.mesh.uv.as_slice(),
+                    "mixed garment perm={perm:?} seam_strict_first={}: panel {id} must use legacy mesh",
+                    sp[0]
+                );
+            }
+            let s_strict = compiled.seams.iter().find(|s| s.id == "s_strict").unwrap();
+            assert!((s_strict.lengths[0] - 0.049_999_5).abs() < 1e-12);
+            let s_allow = compiled.seams.iter().find(|s| s.id == "s_allow").unwrap();
+            assert!((s_allow.lengths[0] - 0.049_999_5).abs() < 1e-12);
+        }
+    }
+
+    // 5. Both-fail garment: when both Pass 1 and Pass 2 fail (e.g. `!allow_ease` mate differs by
+    //    5 mm), `compile()` returns the second (legacy / `71da698`) error, naming the legacy
+    //    length rather than the arrangement length.
+    let both_fail = make_two_panel(true, false, 0.155);
+    let err_both_fail = both_fail
+        .compile()
+        .expect_err("5 mm !allow_ease mismatch must fail both passes");
+    assert!(
+        err_both_fail.contains("0.049999") && !err_both_fail.contains("0.050000"),
+        "expected legacy-retry seam length error (0.049999 m, not arrangement 0.050000 m), got: {err_both_fail}"
+    );
+    // Also verify order independence when panel order is reversed in both-fail case.
+    let mut both_fail_rev = both_fail.clone();
+    both_fail_rev.panels.reverse();
+    let err_both_fail_rev = both_fail_rev.compile().unwrap_err();
+    assert_eq!(err_both_fail, err_both_fail_rev);
+
+    // 6. Save & reload test when the garment-level retry was used (`.json` and `.fcraft`),
+    //    verifying the stored `mesh_signature` equals the retry (legacy) mesh signature, and
+    //    verifying that a legacy-signed state on a newly rescued (`allow_ease: true`) garment is
+    //    dropped cleanly at read time.
+    let dir = std::env::temp_dir().join(format!(
+        "fashioncraft-b5e-retry-save-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let avatar_path = dir.join("box.obj");
+    std::fs::write(
+        &avatar_path,
+        "v -0.15 0.95 -0.1\nv 0.15 0.95 -0.1\nv 0.15 1.45 -0.1\nv -0.15 1.45 -0.1\n\
+         v -0.15 0.95 0.1\nv 0.15 0.95 0.1\nv 0.15 1.45 0.1\nv -0.15 1.45 0.1\n\
+         f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 4 8 7\nf 4 7 3\nf 1 5 8\nf 1 8 4\nf 2 3 7\nf 2 7 6\n",
+    )
+    .unwrap();
+
+    // 6a. Retry garment (`!allow_ease`): save & reload `.json` and `.fcraft`.
+    let mut retry_proj = FittingProject::basic(GarmentKind::Tshirt, 0, avatar_path.clone());
+    retry_proj.template = strict_tmpl.clone();
+    let mut retry_scene = retry_proj.compile().unwrap();
+    for (k, x) in retry_scene.state.x.iter_mut().enumerate() {
+        x.y += (k as f64 * 0.13).sin() * 1e-4;
+    }
+    retry_scene.state.time = 0.125;
+    let expected_retry_sig = mesh_signature(&retry_proj.template, &strict_compiled).unwrap();
+    retry_proj.state = Some(retry_scene.state.clone());
+    retry_proj.mesh_signature = Some(expected_retry_sig.clone());
+
+    let retry_json = dir.join("retry.json");
+    retry_proj.save(&retry_json).unwrap();
+    let (reloaded_json, w_json) = FittingProject::load_with_warnings(&retry_json).unwrap();
+    assert!(
+        w_json.is_empty(),
+        "retry .json reload must emit no warnings, got {w_json:?}"
+    );
+    assert_eq!(
+        reloaded_json.mesh_signature.as_deref(),
+        Some(expected_retry_sig.as_str()),
+        "retry .json must store the legacy-retry mesh_signature"
+    );
+    assert_eq!(reloaded_json.state.as_ref().unwrap().x, retry_scene.state.x);
+    reloaded_json.compile().unwrap();
+
+    let retry_fcraft = dir.join("retry.fcraft");
+    fcraft::save(&retry_proj, &retry_fcraft).unwrap();
+    let fcraft_extract = dir.join("extract");
+    let opened_fcraft = fcraft::open_in(&retry_fcraft, &fcraft_extract).unwrap();
+    assert!(
+        opened_fcraft.warnings.is_empty(),
+        "retry .fcraft reload must emit no warnings, got {:?}",
+        opened_fcraft.warnings
+    );
+    assert_eq!(
+        opened_fcraft.project.mesh_signature.as_deref(),
+        Some(expected_retry_sig.as_str()),
+        "retry .fcraft must store the legacy-retry mesh_signature"
+    );
+    assert_eq!(
+        opened_fcraft.project.state.as_ref().unwrap().x,
+        retry_scene.state.x
+    );
+    opened_fcraft.project.compile().unwrap();
+
+    // 6b. Newly rescued garment (`allow_ease: true`): save & reload succeeds with arrangement
+    //     signature, while a stale legacy-mesh state+signature (as saved on 71da698/4041f9b) is
+    //     dropped cleanly at read time.
+    let rescued_tmpl = make_two_panel(true, true, 0.15);
+    let rescued_compiled = rescued_tmpl.compile().unwrap();
+    let rescued_sig = mesh_signature(&rescued_tmpl, &rescued_compiled).unwrap();
+    assert_ne!(
+        rescued_sig, expected_retry_sig,
+        "rescued arrangement signature must differ from legacy-retry signature"
+    );
+    let mut rescued_proj = FittingProject::basic(GarmentKind::Tshirt, 0, avatar_path);
+    rescued_proj.template = rescued_tmpl;
+    rescued_proj.state = Some(rescued_compiled.initial_state.clone());
+    rescued_proj.mesh_signature = Some(rescued_sig.clone());
+    let rescued_json = dir.join("rescued.json");
+    rescued_proj.save(&rescued_json).unwrap();
+    let (loaded_rescued, w_rescued) = FittingProject::load_with_warnings(&rescued_json).unwrap();
+    assert!(w_rescued.is_empty(), "got {w_rescued:?}");
+    assert_eq!(
+        loaded_rescued.mesh_signature.as_deref(),
+        Some(rescued_sig.as_str())
+    );
+
+    // Inject the stale legacy state & signature onto the rescued template (simulating a file saved
+    // under 71da698/4041f9b opened under this build).
+    let mut stale_rescued = rescued_proj;
+    stale_rescued.state = Some(retry_scene.state);
+    stale_rescued.mesh_signature = Some(expected_retry_sig);
+    let stale_rescued_path = dir.join("stale-rescued.json");
+    std::fs::write(
+        &stale_rescued_path,
+        serde_json::to_string_pretty(&stale_rescued).unwrap(),
+    )
+    .unwrap();
+    let (loaded_stale, w_stale) = FittingProject::load_with_warnings(&stale_rescued_path).unwrap();
+    assert!(loaded_stale.state.is_none() && loaded_stale.mesh_signature.is_none());
+    assert_eq!(w_stale.len(), 1);
+    assert!(
+        w_stale[0].starts_with("The saved drape was dropped ("),
+        "expected dropped-drape warning, got {w_stale:?}"
+    );
+    loaded_stale.compile().unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Measures and verifies OGC-refused probe rescue coverage across the 22 worker probes and
+/// the full 55-probe snapped + unsnapped suite (37 snapped + 18 unsnapped) under the panel rule:
+/// every snapped probe whose arrangement succeeds (`>= 2.0°`) is rescued with 0 OGC-refused faces,
+/// while `< 2.0°` and unsnapped probes whose arrangement fails keep their unmodified legacy mesh.
+#[test]
+fn ogc_refused_probe_rescue_coverage() {
+    let mat = Material::default();
+    let has_ogc_refused = |mesh: &fashioncraft::model::Mesh| -> bool {
+        mesh.triangles.iter().any(|t| {
+            let a = mesh.uv[t.vertices[0]].extend(0.0);
+            let b = mesh.uv[t.vertices[1]].extend(0.0);
+            let c = mesh.uv[t.vertices[2]].extend(0.0);
+            (b - a).cross(c - a).length_squared() < 1e-24
+        })
+    };
+
+    // Build the 22 worker OGC-refused probes:
+    // - `near-miss:0.4um-0.5deg` (fails arrangement `< 2.0°` -> keeps legacy)
+    // - `mac2:1.2um` (rescued by arrangement)
+    // - 20 probes: gaps {0.2, 0.3, 0.4, 0.5, 0.6} µm × angles {2.5°, 5°, 15°, 90°}
+    let mut worker_22: Vec<(String, PolygonPattern)> = Vec::new();
+    {
+        let mut p = rect_poly(
+            0.5,
+            0.5,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        p.lines
+            .push(line("base_line", &[(0.10, 0.25), (0.40, 0.25)], false));
+        let rad = 0.5_f64.to_radians();
+        let s = DVec2::new(0.20, 0.25 + 4e-7);
+        let e = s + DVec2::new(rad.cos(), rad.sin()) * 0.15;
+        p.lines
+            .push(line("near_acute", &[(s.x, s.y), (e.x, e.y)], false));
+        worker_22.push(("near-miss:0.4um-0.5deg".into(), p));
+    }
+    {
+        let mut p = rect_poly(
+            0.2,
+            0.2,
+            MeshingSettings {
+                target_edge_m: 0.025,
+                ..Default::default()
+            },
+        );
+        p.lines.push(line(
+            "l1",
+            &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+            false,
+        ));
+        p.lines
+            .push(line("l2", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+        worker_22.push(("mac2:1.2um".into(), p));
+    }
+    for &gap_um in &[0.2_f64, 0.3, 0.4, 0.5, 0.6] {
+        for &ang_deg in &[2.5_f64, 5.0, 15.0, 90.0] {
+            let mut p = rect_poly(
+                0.5,
+                0.5,
+                MeshingSettings {
+                    target_edge_m: 0.05,
+                    ..Default::default()
+                },
+            );
+            p.lines
+                .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+            let rad = ang_deg.to_radians();
+            let s = DVec2::new(0.20, 0.25 + gap_um * 1e-6);
+            let e = s + DVec2::new(rad.cos(), rad.sin()) * 0.15;
+            p.lines.push(line("l2", &[(s.x, s.y), (e.x, e.y)], false));
+            worker_22.push((format!("probe:{gap_um:.1}um-{ang_deg:.1}deg"), p));
+        }
+    }
+    assert_eq!(worker_22.len(), 22);
+
+    let mut rescued_22 = 0usize;
+    for (label, poly) in &worker_22 {
+        let leg = poly
+            .build_legacy_direct(&mat)
+            .unwrap_or_else(|e| panic!("{label}: legacy direct failed: {e}"));
+        assert!(
+            has_ogc_refused(&leg.mesh),
+            "{label}: precondition failed — legacy mesh is not OGC-refused"
+        );
+        let built = poly
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("{label}: build failed: {e}"));
+        if !has_ogc_refused(&built.mesh) {
+            rescued_22 += 1;
+            let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+            let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+            OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+                .unwrap_or_else(|e| panic!("{label}: rescued mesh failed OgcWorld::new: {e}"));
+        } else {
+            assert_eq!(
+                built.mesh.uv, leg.mesh.uv,
+                "{label}: unrescued panel must fall back to exact legacy mesh"
+            );
+        }
+    }
+    // 21 / 22 rescued (every probe except `near-miss:0.4um-0.5deg` whose 0.5° angle fails < 2.0°).
+    assert_eq!(
+        rescued_22, 21,
+        "expected 21/22 worker OGC-refused probes rescued (only 0.4µm@0.5° keeps legacy)"
+    );
+
+    // Also measure the full 55-probe suite matching `review-v029-b5d.md`:
+    // - 37 snapped OGC-refused probes (`near-miss:0.4um-0.5deg`, `mac2:1.2um`, and
+    //   `{0.2, 0.3, 0.4, 0.5, 0.6} µm × {2.5°, 3°, 5°, 10°, 15°, 45°, 90°}`),
+    // - 18 unsnapped OGC-refused probes (`Hole` corner near `Outer`, `Outer` reflex corner near
+    //   opposite `Outer` edge, and two curved Bézier lines bowing within `{0.2, 0.4, 0.6} µm` at
+    //   `target_edge_m in {0.025, 0.05}`, where `PlanarArrangement` moves zero vertices and
+    //   produces the same sliver, so the panel rule keeps the unmodified legacy mesh).
+    let mut snapped_37: Vec<(String, PolygonPattern)> = Vec::new();
+    snapped_37.push(worker_22[0].clone()); // near-miss:0.4um-0.5deg
+    snapped_37.push(worker_22[1].clone()); // mac2:1.2um
+    for &gap_um in &[0.2_f64, 0.3, 0.4, 0.5, 0.6] {
+        for &ang_deg in &[2.5_f64, 3.0, 5.0, 10.0, 15.0, 45.0, 90.0] {
+            let mut p = rect_poly(
+                0.5,
+                0.5,
+                MeshingSettings {
+                    target_edge_m: 0.05,
+                    ..Default::default()
+                },
+            );
+            p.lines
+                .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+            let rad = ang_deg.to_radians();
+            let s = DVec2::new(0.20, 0.25 + gap_um * 1e-6);
+            let e = s + DVec2::new(rad.cos(), rad.sin()) * 0.15;
+            p.lines.push(line("l2", &[(s.x, s.y), (e.x, e.y)], false));
+            snapped_37.push((format!("snapped:{gap_um:.1}um-{ang_deg:.1}deg"), p));
+        }
+    }
+    assert_eq!(snapped_37.len(), 37);
+
+    let mut rescued_snapped_37 = 0usize;
+    for (label, poly) in &snapped_37 {
+        let leg = poly
+            .build_legacy_direct(&mat)
+            .unwrap_or_else(|e| panic!("{label}: legacy direct failed: {e}"));
+        assert!(
+            has_ogc_refused(&leg.mesh),
+            "{label}: precondition failed — legacy mesh is not OGC-refused"
+        );
+        let built = poly
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("{label}: build failed: {e}"));
+        if !has_ogc_refused(&built.mesh) {
+            rescued_snapped_37 += 1;
+            let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+            let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+            OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+                .unwrap_or_else(|e| panic!("{label}: rescued mesh failed OgcWorld::new: {e}"));
+        } else {
+            assert_eq!(built.mesh.uv, leg.mesh.uv);
+        }
+    }
+    assert_eq!(
+        rescued_snapped_37, 36,
+        "expected 36/37 snapped OGC-refused probes rescued (only 0.4µm@0.5° keeps legacy)"
+    );
+
+    let mut unsnapped_18: Vec<(String, PolygonPattern)> = Vec::new();
+    for &h in &[0.025_f64, 0.05] {
+        let s = MeshingSettings {
+            target_edge_m: h,
+            ..Default::default()
+        };
+        for &gap_um in &[0.2_f64, 0.4, 0.6] {
+            let g = gap_um * 1e-6;
+            // (1) Hole corner near `Outer` bottom edge (immovable Hole + Outer).
+            {
+                let mut p = rect_poly(0.4, 0.4, s.clone());
+                p.holes.push(Hole {
+                    points: vec![
+                        DVec2::new(0.20, g),
+                        DVec2::new(0.15, 0.10),
+                        DVec2::new(0.25, 0.10),
+                    ],
+                    edges: vec!["h0".into(), "h1".into(), "h2".into()],
+                });
+                unsnapped_18.push((format!("unsnapped_hole:{gap_um:.1}um-h{h}"), p));
+            }
+            // (2) Outer reflex corner near opposite `Outer` edge (immovable Outer + Outer).
+            {
+                let mut p = PolygonPattern {
+                    points: vec![
+                        DVec2::new(0.0, 0.0),
+                        DVec2::new(0.40, 0.0),
+                        DVec2::new(0.40, 0.40),
+                        DVec2::new(0.25, 0.40),
+                        DVec2::new(0.20, g),
+                        DVec2::new(0.15, 0.40),
+                        DVec2::new(0.0, 0.40),
+                    ],
+                    edges: vec![
+                        "b".into(),
+                        "r".into(),
+                        "tr".into(),
+                        "v1".into(),
+                        "v2".into(),
+                        "tl".into(),
+                        "l".into(),
+                    ],
+                    ..rect_poly(0.4, 0.4, s.clone())
+                };
+                // Add an unrelated valid internal line so the panel enters `LegacyDisjointWithFallback`.
+                p.lines
+                    .push(line("aux", &[(0.05, 0.10), (0.05, 0.30)], false));
+                unsnapped_18.push((format!("unsnapped_reflex:{gap_um:.1}um-h{h}"), p));
+            }
+            // (3) Two curved Bézier lines whose interior curve samples bow within `g` (immovable
+            //     interior curve samples do not snap Line-to-Line).
+            {
+                let mut p = rect_poly(0.4, 0.4, s.clone());
+                p.lines.push(InternalLine {
+                    id: "c1".into(),
+                    points: vec![DVec2::new(0.05, 0.10), DVec2::new(0.35, 0.10)],
+                    tangents: vec![DVec2::new(0.10, 0.12), DVec2::new(0.10, -0.12)],
+                    closed: false,
+                    group: None,
+                });
+                let peak_y = 0.10 + 0.75 * 0.12;
+                let y2_base = peak_y + g + 0.75 * 0.12;
+                p.lines.push(InternalLine {
+                    id: "c2".into(),
+                    points: vec![DVec2::new(0.05, y2_base), DVec2::new(0.35, y2_base)],
+                    tangents: vec![DVec2::new(0.10, -0.12), DVec2::new(0.10, 0.12)],
+                    closed: false,
+                    group: None,
+                });
+                unsnapped_18.push((format!("unsnapped_bezier:{gap_um:.1}um-h{h}"), p));
+            }
+        }
+    }
+    assert_eq!(unsnapped_18.len(), 18);
+
+    let mut rescued_unsnapped_18 = 0usize;
+    for (label, poly) in &unsnapped_18 {
+        let leg = poly
+            .build_legacy_direct(&mat)
+            .unwrap_or_else(|e| panic!("{label}: legacy direct failed: {e}"));
+        assert!(
+            has_ogc_refused(&leg.mesh),
+            "{label}: precondition failed — legacy mesh is not OGC-refused"
+        );
+        let built = poly
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("{label}: build failed: {e}"));
+        if !has_ogc_refused(&built.mesh) {
+            rescued_unsnapped_18 += 1;
+        } else {
+            assert_eq!(
+                built.mesh.uv, leg.mesh.uv,
+                "{label}: unsnapped probe whose arrangement fails must keep exact legacy mesh"
+            );
+        }
+    }
+    assert_eq!(
+        rescued_unsnapped_18, 0,
+        "expected 0/18 unsnapped probes rescued (arrangement reproduces sliver -> keeps legacy)"
+    );
+    assert_eq!(rescued_snapped_37 + rescued_unsnapped_18, 36);
 }

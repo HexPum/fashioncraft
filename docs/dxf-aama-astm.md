@@ -142,8 +142,10 @@ step.
   `0.25 mm` flattening shift, and imperial rounding) of the fitted outline or cutout rim (or
   within `0.15 mm` of the raw file outline) are clipped at the unique entry crossing nearest the
   outside end; segments that exit fabric and re-enter (e.g. across a concave bay or cutout) are
-  never truncated into fragments and remain rejected with a note (pure exterior `<= 10 µm` stubs
-  ending on the outline or a cutout rim are dropped in Stage 1 without an extra mesh build).
+  never truncated into fragments and remain rejected with a note (pure exterior `<= 10 µm` stubs,
+  both boundary-touching and detached non-collinear stubs outside the outline or inside a cutout,
+  are dropped in Stage 1 without an extra mesh build, while detached `< 2.0°` collinear lines
+  continue to project onto the boundary).
   Interior open-line ends within `0.15 mm` of the outline or a cutout rim are forward-extended
   within `0.30 mm` or orthogonally projected onto the rim only when the move advances forward
   (never pulling backwards past the next vertex), creates no self-intersection or double-back, and

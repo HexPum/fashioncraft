@@ -3369,3 +3369,137 @@ fn dxf_review_b5c_interior_snap_guards_stubs_and_offset_invariance() {
         }
     }
 }
+
+/// Review Low 1 (`review-v029-b5d.md`): detached (`!any_on_boundary`) non-collinear `<= 10 µm`
+/// exterior stubs (outside `outer` or inside a `hole`) must drop in Stage 1 (`builds == 1`) with
+/// `"The internal line must stay inside the fabric"`, while collinear `< 2.0°` `<= 10 µm` exterior
+/// lines continue to project cleanly onto `outer`/`hole` in `PlanarArrangement::build` Step 3
+/// (`kept == 1`, `builds == 1`, `prepare + compile` succeed).
+#[test]
+fn dxf_review_b5d_detached_exterior_stubs_drop_in_stage1_while_collinear_project() {
+    let base = sample();
+    let square = dxf_polyline(1, &[(0., 0.), (200., 0.), (200., 200.), (0., 200.)], true);
+    let hole = dxf_polyline(
+        11,
+        &[(60., 60.), (140., 60.), (140., 140.), (60., 140.)],
+        true,
+    );
+    let grain = "0\nLINE\n8\n7\n10\n170\n20\n20\n30\n0\n11\n170\n21\n180\n31\n0\n";
+
+    // Detached non-collinear `<= 10 µm` exterior stubs: must drop in Stage 1 (`builds == 1`).
+    for (name, with_hole, pts) in [
+        (
+            "EXT_DETACHED_PAR_5UM",
+            false,
+            vec![(-0.008, 100.0), (-0.002, 100.0)],
+        ),
+        (
+            "EXT_DETACHED_PAR_5UM_REV",
+            false,
+            vec![(-0.002, 100.0), (-0.008, 100.0)],
+        ),
+        (
+            "EXT_DETACHED_TILTED_10DEG_5UM",
+            false,
+            vec![(-0.008, 100.0), (-0.002, 100.034)],
+        ),
+        (
+            "EXT_DETACHED_CORNER_OUTSIDE_5UM",
+            false,
+            vec![(-0.005, -0.008), (-0.005, -0.002)],
+        ),
+        (
+            "EXT_DETACHED_HOLE_STUB_5UM",
+            true,
+            vec![(60.002, 100.0), (60.008, 100.0)],
+        ),
+    ] {
+        let mut entities = String::new();
+        entities.push_str(&square);
+        if with_hole {
+            entities.push_str(&hole);
+        }
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str(grain);
+        let text = handmade_metric_block(name, name, &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert!(
+            converted.polygon.lines.is_empty(),
+            "{name} must be dropped; kept={:?}",
+            converted.polygon.lines
+        );
+        assert!(
+            converted
+                .notes
+                .iter()
+                .any(|n| n.contains("The internal line must stay inside the fabric")),
+            "{name} must emit out-of-fabric note; notes={:?}",
+            converted.notes
+        );
+        assert_eq!(
+            template::last_convert_mesh_builds(),
+            1,
+            "{name} must drop in Stage 1 without an extra mesh build"
+        );
+    }
+
+    // Detached collinear `< 2.0°` `<= 10 µm` lines outside `outer` or inside `hole`: must keep
+    // projecting cleanly onto the boundary (`kept == 1`, `builds == 1`, `prepare + compile` Ok).
+    for (name, with_hole, pts) in [
+        (
+            "EXT_DETACHED_ORTHO_5UM",
+            false,
+            vec![(-0.005, 50.0), (-0.005, 150.0)],
+        ),
+        (
+            "EXT_DETACHED_3PT_5UM",
+            false,
+            vec![(-0.005, 50.0), (-0.005, 100.0), (-0.005, 150.0)],
+        ),
+        (
+            "EXT_DETACHED_3PT_8UM_2UM_8UM",
+            false,
+            vec![(-0.008, 50.0), (-0.002, 100.0), (-0.008, 150.0)],
+        ),
+        (
+            "EXT_DETACHED_IN_HOLE_5UM",
+            true,
+            vec![(60.005, 75.0), (60.005, 125.0)],
+        ),
+    ] {
+        let mut entities = String::new();
+        entities.push_str(&square);
+        if with_hole {
+            entities.push_str(&hole);
+        }
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str(grain);
+        let text = handmade_metric_block(name, name, &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            1,
+            "{name} collinear <= 10 µm line must project and stay kept; notes={:?}",
+            converted.notes
+        );
+        assert_eq!(
+            template::last_convert_mesh_builds(),
+            1,
+            "{name} must compile in a single mesh build"
+        );
+        let edit = template::prepare(
+            &base,
+            &file,
+            &[0],
+            &base.fabrics[0].id,
+            MeshingSettings::default(),
+            DVec3::new(3., 1.5, 0.),
+        )
+        .unwrap_or_else(|e| panic!("{name}: prepare failed: {e}"));
+        edit.template
+            .compile()
+            .unwrap_or_else(|e| panic!("{name}: compile failed: {e}"));
+    }
+}

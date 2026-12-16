@@ -2185,6 +2185,55 @@ fn clip_closed_shape(points: &mut Vec<DVec2>, outer: &[DVec2], outline: &[DVec2]
     *points = out;
 }
 
+/// Returns `true` when segment `(q0, q1)` is nearly collinear (`< MIN_JUNCTION_ANGLE_DEG`) with
+/// some `outer` or `hole` ring edge with positive overlap (`> 1e-9 m`) and perpendicular distance
+/// `<= EPS_SNAP_M` across the overlap — matching `PlanarArrangement::build` Step 3 Case A.
+fn segment_collinear_with_boundary(q0: DVec2, q1: DVec2, outer: &[DVec2], holes: &[Hole]) -> bool {
+    let s = q1 - q0;
+    let len_s = s.length();
+    if len_s <= 1e-15 {
+        return false;
+    }
+    let sin_limit = MIN_JUNCTION_ANGLE_DEG.to_radians().sin();
+    const MIN_COLLINEAR_OVERLAP_M: f64 = 1e-9;
+
+    let ring_matches = |ring: &[DVec2]| -> bool {
+        let n = ring.len();
+        for i in 0..n {
+            let p0 = ring[i];
+            let p1 = ring[(i + 1) % n];
+            let r = p1 - p0;
+            let len_r = r.length();
+            if len_r <= 1e-15 {
+                continue;
+            }
+            let sin_theta = r.perp_dot(s).abs() / (len_r * len_s);
+            if sin_theta >= sin_limit {
+                continue;
+            }
+            let dir_hi = r / len_r;
+            let u0 = (q0 - p0).dot(dir_hi);
+            let u1 = (q1 - p0).dot(dir_hi);
+            let s0 = u0.min(u1).max(0.0);
+            let s1 = u0.max(u1).min(len_r);
+            let du = u1 - u0;
+            if s1 - s0 <= MIN_COLLINEAR_OVERLAP_M || du.abs() <= MIN_COLLINEAR_OVERLAP_M {
+                continue;
+            }
+            let alpha0 = ((s0 - u0) / du).clamp(0.0, 1.0);
+            let alpha1 = ((s1 - u0) / du).clamp(0.0, 1.0);
+            let dist0 = q0.lerp(q1, alpha0).distance(p0 + dir_hi * s0);
+            let dist1 = q0.lerp(q1, alpha1).distance(p0 + dir_hi * s1);
+            if dist0.max(dist1) <= EPS_SNAP_M {
+                return true;
+            }
+        }
+        false
+    };
+
+    ring_matches(outer) || holes.iter().any(|h| ring_matches(&h.points))
+}
+
 fn sample_strictly_outside_material(
     samples: &[DVec2],
     outer: &[DVec2],
@@ -2212,9 +2261,12 @@ fn sample_strictly_outside_material(
             return true;
         }
     }
-    // Reject pure exterior `<= 10 µm` stubs ending on the outline or a hole rim before Stage 3:
-    // no vertex or segment midpoint sits strictly inside fabric while at least one point is
-    // strictly outside and another touches the boundary.
+    // Reject pure exterior `<= 10 µm` stubs before Stage 3:
+    // - when no vertex or segment midpoint sits strictly inside fabric while at least one vertex is
+    //   strictly outside and another touches the boundary (`any_on_boundary`), drop immediately;
+    // - when detached (`!any_on_boundary`), drop unless every segment is nearly collinear
+    //   (`< MIN_JUNCTION_ANGLE_DEG`) with an `outer`/`hole` edge within `EPS_SNAP_M` (which
+    //   `PlanarArrangement::build` Step 3 intentionally projects onto the boundary).
     let mut any_strictly_inside = false;
     let mut any_on_boundary = false;
     let mut any_outside = false;
@@ -2225,7 +2277,7 @@ fn sample_strictly_outside_material(
             MaterialPoint::OutsideOuter | MaterialPoint::InsideHole(_) => any_outside = true,
         }
     }
-    if !any_strictly_inside && any_on_boundary && any_outside {
+    if !any_strictly_inside && any_outside {
         let any_mid_inside = samples.windows(2).any(|w| {
             matches!(
                 classify_material_point(w[0].lerp(w[1], 0.5), outer, holes),
@@ -2233,7 +2285,15 @@ fn sample_strictly_outside_material(
             )
         });
         if !any_mid_inside {
-            return true;
+            if any_on_boundary {
+                return true;
+            }
+            if !samples
+                .windows(2)
+                .all(|w| segment_collinear_with_boundary(w[0], w[1], outer, holes))
+            {
+                return true;
+            }
         }
     }
     false

@@ -305,6 +305,20 @@ impl PolygonPattern {
         self.assemble_meshed_polygon(m, &segments, &owners, contour)
     }
     pub fn build(&self, m: &Material) -> Result<MeshedPolygon, String> {
+        self.build_with_ogc_fallback(m, true)
+            .map(|(built, _)| built)
+    }
+    /// Internal compilation helper returning `(built, used_ogc_arrangement_rescue)`.
+    ///
+    /// When `allow_ogc_arrangement_rescue` is `true`, a `LegacyDisjointWithFallback` panel whose
+    /// legacy mesh compiles (`area > 1e-14`) yet fails OGC tries the arrangement and uses it if
+    /// it succeeds (`used_ogc_arrangement_rescue = true`), falling back to legacy if the
+    /// arrangement fails. When `false` (garment-level retry), such panels keep the legacy mesh.
+    pub(crate) fn build_with_ogc_fallback(
+        &self,
+        m: &Material,
+        allow_ogc_arrangement_rescue: bool,
+    ) -> Result<(MeshedPolygon, bool), String> {
         m.validate()?;
         let ValidatedOutline {
             points,
@@ -313,19 +327,21 @@ impl PolygonPattern {
             domain,
         } = self.validate_for_build()?;
         let settings = self.meshing_settings();
-        let contour = if self.holes.is_empty() && self.lines.is_empty() {
-            meshing::triangulate(&points, &segments, &settings)?
+        let (contour, used_ogc_fallback) = if self.holes.is_empty() && self.lines.is_empty() {
+            (meshing::triangulate(&points, &segments, &settings)?, false)
         } else {
-            meshing::triangulate_validated(
+            meshing::triangulate_validated_with_ogc_fallback(
                 &points,
                 &segments,
                 &self.holes,
                 &self.lines,
                 &settings,
                 domain,
+                allow_ogc_arrangement_rescue,
             )?
         };
-        self.assemble_meshed_polygon(m, &segments, &owners, contour)
+        let built = self.assemble_meshed_polygon(m, &segments, &owners, contour)?;
+        Ok((built, used_ogc_fallback))
     }
     fn assemble_meshed_polygon(
         &self,

@@ -1326,6 +1326,31 @@ impl GarmentTemplate {
                 return sized.compile_with_mesh_budget(max_vertices, max_triangles);
             }
         }
+        let mut any_ogc_fallback = false;
+        match self.compile_with_mesh_budget_pass(
+            max_vertices,
+            max_triangles,
+            true,
+            &mut any_ogc_fallback,
+        ) {
+            Ok(compiled) => Ok(compiled),
+            Err(_) if any_ogc_fallback => {
+                // One order-independent garment-level retry using the legacy mesh for all panels
+                // that switched to arrangement solely because OGC refused their legacy mesh.
+                // If both passes fail, return the second (legacy) error.
+                let mut ignored = false;
+                self.compile_with_mesh_budget_pass(max_vertices, max_triangles, false, &mut ignored)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    fn compile_with_mesh_budget_pass(
+        &self,
+        max_vertices: usize,
+        max_triangles: usize,
+        allow_ogc_arrangement_rescue: bool,
+        any_ogc_fallback: &mut bool,
+    ) -> Result<CompiledGarment, String> {
         if let Some(id) = self
             .locked_panels
             .iter()
@@ -1675,7 +1700,11 @@ impl GarmentTemplate {
                 }) {
                     return Err("Polygon outside declared pattern bounds".into());
                 }
-                let built = polygon.build(&material)?;
+                let (built, used_ogc_fallback) =
+                    polygon.build_with_ogc_fallback(&material, allow_ogc_arrangement_rescue)?;
+                if used_ogc_fallback {
+                    *any_ogc_fallback = true;
+                }
                 (built.mesh, built.boundaries)
             } else {
                 (
