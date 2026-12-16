@@ -162,19 +162,34 @@ fn seams_survive_remeshing_and_panel_deletion_removes_references() {
     )
     .unwrap();
     assert!(!edit.garment.seams.is_empty());
-    assert!(
-        authoring::apply(
-            &edit.template,
-            Command::Sew {
-                a: edge(&a, "edge_1"),
-                b: edge(&b, "edge_2"),
-                reverse: true,
-                ease: true
-            }
-        )
-        .is_err()
+    let dup_err = authoring::apply(
+        &edit.template,
+        Command::Sew {
+            a: edge(&a, "edge_1"),
+            b: edge(&b, "edge_1"),
+            reverse: true,
+            ease: false,
+        },
+    )
+    .err()
+    .expect("sewing the same boundary pair twice must fail Rule 2 ownership");
+    assert_eq!(
+        dup_err,
+        format!("Overlapping seam ownership on {a} / edge:edge_1")
     );
-    let after = authoring::apply(&edit.template, Command::RemovePanel { panel: a }).unwrap();
+    let stacked = authoring::apply(
+        &edit.template,
+        Command::Sew {
+            a: edge(&a, "edge_1"),
+            b: edge(&b, "edge_2"),
+            reverse: true,
+            ease: true,
+        },
+    )
+    .expect("sewing one host edge to a second distinct partner edge must compile");
+    assert_eq!(stacked.template.seams.len(), 2);
+    assert_eq!(stacked.garment.seams.len(), 2);
+    let after = authoring::apply(&stacked.template, Command::RemovePanel { panel: a }).unwrap();
     assert!(after.template.seams.is_empty());
     assert_eq!(after.template.panels.len(), 1);
 }

@@ -97,7 +97,8 @@ impl Atelier {
             self.authoring.hover.set(Some(edge.clone()));
             if response.clicked() {
                 let t = self.boundary_parameter(&edge, rect, pointer, true);
-                self.pick_sewing_boundary(edge, t, pointer);
+                let shift_held = response.ctx.input(|i| i.modifiers.shift);
+                self.pick_sewing_boundary(edge, t, pointer, shift_held);
             }
             return;
         }

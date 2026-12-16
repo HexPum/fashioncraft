@@ -181,7 +181,7 @@ pub fn weld(garment: &CompiledGarment, triangles: &[[usize; 3]], pieces: &[bool]
     };
     let mut links = vec![];
     for seam in &garment.seams {
-        for [a, b] in &seam.pairs {
+        for [a, b] in seam.weld_pairs() {
             if weldable(*a) && weldable(*b) {
                 links.push((locate(*a), locate(*b)));
             }

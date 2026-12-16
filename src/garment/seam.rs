@@ -1,9 +1,14 @@
 //! Rest-arclength line-penalty coupling for nonmatching boundary meshes.
 //! Two-point Gauss integration on the common partition is exact for linear edges.
 pub mod audit;
+pub(crate) mod exclusions;
+pub(crate) mod ownership;
 pub mod rewrite;
 use crate::{energy::Element, model::Mesh};
 use glam::DVec3;
+pub(crate) use ownership::{
+    BoundaryKey, OwnershipSeam, boundary_key, format_redundant_cycle_warning, validate_ownership,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -62,6 +67,12 @@ pub struct SeamSpec {
 /// four times stiffer leaves under 1 mm but settles more than a second later.
 pub const DEFAULT_SEAM_STIFFNESS: f64 = 50_000.;
 
+/// Maximum distinct cloth layers that may be transitively sewn together at any 1D seam point.
+pub const MAX_LAYERS_PER_POINT: usize = 8;
+
+/// Maximum 1D co-refinement breakpoints permitted on a single canonical mesh edge.
+pub const MAX_CUTS_PER_EDGE: usize = 4096;
+
 impl SeamSpec {
     pub fn side(&self, b: bool) -> impl Iterator<Item = &BoundaryRef> {
         let (first, tail) = if b {
@@ -80,6 +91,17 @@ impl SeamSpec {
             .chain(std::iter::once(&mut self.b))
             .chain(&mut self.b_tail)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CurveLeaf<'a> {
+    pub leaf_idx: usize,
+    pub vertices: &'a [usize],
+    pub knots: &'a [f64],
+    pub range: [f64; 2],
+    pub reverse: bool,
+    pub length: f64,
+    pub offset: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -157,7 +179,7 @@ impl BoundaryCurve {
     pub fn point(&self, t: f64) -> [(usize, f64); 2] {
         self.point_limit(t, false)
     }
-    fn point_limit(&self, t: f64, left: bool) -> [(usize, f64); 2] {
+    pub(crate) fn point_limit(&self, t: f64, left: bool) -> [(usize, f64); 2] {
         if !self.chain.is_empty() {
             let distance = t.clamp(0., 1.) * self.length;
             let mut offset = 0.;
@@ -173,7 +195,15 @@ impl BoundaryCurve {
             }
         }
         let t = if self.reverse { 1.0 - t } else { t };
-        let s = self.range[0] + t.clamp(0.0, 1.0) * (self.range[1] - self.range[0]);
+        let t = t.clamp(0.0, 1.0);
+        let s = if t <= 0.0 {
+            self.range[0]
+        } else if t >= 1.0 {
+            self.range[1]
+        } else {
+            (self.range[0] + t * (self.range[1] - self.range[0]))
+                .clamp(self.range[0], self.range[1])
+        };
         let i = self
             .knots
             .partition_point(|k| *k <= s)
@@ -209,7 +239,7 @@ impl BoundaryCurve {
             length,
         })
     }
-    fn joints(&self) -> Vec<f64> {
+    pub(crate) fn joints(&self) -> Vec<f64> {
         let mut sum = 0.;
         self.chain
             .iter()
@@ -219,6 +249,29 @@ impl BoundaryCurve {
                 sum / self.length
             })
             .collect()
+    }
+    /// Iterates leaf segments in traversal order with cumulative arclength offset.
+    /// Handles both single-leaf curves (`self.chain.is_empty()`) and multi-leaf chains.
+    pub(crate) fn leaves(&self) -> impl Iterator<Item = CurveLeaf<'_>> {
+        let slice: &[BoundaryCurve] = if self.chain.is_empty() {
+            std::slice::from_ref(self)
+        } else {
+            &self.chain
+        };
+        let mut offset = 0.0;
+        slice.iter().enumerate().map(move |(leaf_idx, c)| {
+            let leaf = CurveLeaf {
+                leaf_idx,
+                vertices: &c.vertices,
+                knots: &c.knots,
+                range: c.range,
+                reverse: c.reverse,
+                length: c.length,
+                offset,
+            };
+            offset += c.length;
+            leaf
+        })
     }
 }
 
@@ -295,6 +348,11 @@ pub struct CompiledSeam {
     /// Every point of the common partition on A with the point of B sewn to it (both
     /// one-sided limits at a chain's joints): what welding the seam vertex to vertex joins.
     pub pairs: Vec<StitchGuide>,
+    /// Partition endpoint pairs eligible for export welding without introducing non-manifold
+    /// edges along `>= 3`-layer stretches; `None` means all of `pairs` is eligible (matching
+    /// pre-existing `weld::weld` behavior, including its two-sided internal-line and short
+    /// multi-piece corner-edge exceptions).
+    pub weld_pairs: Option<Vec<StitchGuide>>,
     pub stiffness: f64,
     pub lengths: [f64; 2],
     pub notches: Vec<[f64; 2]>,
@@ -305,7 +363,7 @@ pub struct CompiledSeam {
 }
 pub type StitchGuide = [[(usize, f64); 2]; 2];
 
-fn interpolate(knots: &[[f64; 2]], u: f64, from: usize) -> f64 {
+pub(crate) fn interpolate(knots: &[[f64; 2]], u: f64, from: usize) -> f64 {
     let i = knots
         .partition_point(|k| k[from] <= u)
         .saturating_sub(1)
@@ -349,6 +407,16 @@ impl CompiledSeam {
         spec: &SeamSpec,
         a: BoundaryCurve,
         b: BoundaryCurve,
+        until: f64,
+        torn: &[[f64; 2]],
+    ) -> Result<Self, String> {
+        Self::compile_until_ref(spec, &a, &b, until, torn)
+    }
+
+    pub(crate) fn compile_until_ref(
+        spec: &SeamSpec,
+        a: &BoundaryCurve,
+        b: &BoundaryCurve,
         until: f64,
         torn: &[[f64; 2]],
     ) -> Result<Self, String> {
@@ -411,7 +479,7 @@ impl CompiledSeam {
             if open((lo + hi) * 0.5) {
                 torn.extend(
                     [lo, (lo + hi) * 0.5, hi]
-                        .map(|s| StitchPoint::new(&a, &b, s, interpolate(&knots, s, 0))),
+                        .map(|s| StitchPoint::new(a, b, s, interpolate(&knots, s, 0))),
                 );
                 continue;
             }
@@ -420,7 +488,7 @@ impl CompiledSeam {
             for q in [-1.0 / 3.0_f64.sqrt(), 1.0 / 3.0_f64.sqrt()] {
                 let s = (lo + hi) * 0.5 + q * (hi - lo) * 0.5;
                 samples.push(StitchSample {
-                    point: StitchPoint::new(&a, &b, s, interpolate(&knots, s, 0)),
+                    point: StitchPoint::new(a, b, s, interpolate(&knots, s, 0)),
                     weight_m,
                     span: [lo, hi],
                 });
@@ -431,7 +499,7 @@ impl CompiledSeam {
         let mut probes: Vec<_> = partition
             .iter()
             .filter(|s| !open(**s))
-            .map(|s| StitchPoint::new(&a, &b, *s, interpolate(&knots, *s, 0)))
+            .map(|s| StitchPoint::new(a, b, *s, interpolate(&knots, *s, 0)))
             .collect();
         let joints: Vec<f64> = a
             .joints()
@@ -442,7 +510,7 @@ impl CompiledSeam {
         probes.extend(
             joints
                 .iter()
-                .map(|s| StitchPoint::limit(&a, &b, *s, interpolate(&knots, *s, 0), true)),
+                .map(|s| StitchPoint::limit(a, b, *s, interpolate(&knots, *s, 0), true)),
         );
         let pairs = partition
             .iter()
@@ -467,11 +535,19 @@ impl CompiledSeam {
             probes,
             guides,
             pairs,
+            weld_pairs: None,
             stiffness: spec.stiffness,
             lengths: [a.length, b.length],
             notches: spec.notches.clone(),
             torn,
         })
+    }
+    /// Partition endpoint pairs eligible for export welding without introducing non-manifold
+    /// edges along `>= 3`-layer stretches. Equals `&self.pairs` when no sub-interval has >= 3
+    /// closed layers (preserving pre-existing two-sided internal-line and short corner-edge
+    /// welding behavior).
+    pub fn weld_pairs(&self) -> &[StitchGuide] {
+        self.weld_pairs.as_deref().unwrap_or(&self.pairs)
     }
     /// Pairs of vertices, one from each side, that sewn or torn stitches join: kept out of
     /// each other's contacts.

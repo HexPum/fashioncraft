@@ -33,18 +33,7 @@ fn main() -> Result<(), String> {
         .enumerate()
         .filter_map(|(i, r)| (*r < 1e-5).then_some(i))
         .collect();
-    let mut excluded = BTreeSet::new();
-    for seam in &s.garment.seams {
-        for sample in &seam.samples {
-            for &(a, wa) in &sample.point.terms {
-                for &(b, wb) in &sample.point.terms {
-                    if wa * wb < 0. {
-                        excluded.insert([a.min(b), a.max(b)]);
-                    }
-                }
-            }
-        }
-    }
+    let excluded: BTreeSet<[usize; 2]> = s.garment.contact_exclusions().collect();
     let adjacent = |a: usize, b: usize| a == b || excluded.contains(&[a.min(b), a.max(b)]);
     let vertex = |i: usize| {
         if i >= s.state.x.len() {

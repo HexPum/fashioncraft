@@ -6302,6 +6302,7 @@ fn ux_spanish(text: &str) -> Option<&'static str> {
         "Select one seam in the seam list to delete it" => {
             "Selecciona una costura en la lista de costuras para borrarla"
         }
+        "+ Add layer" => "+ Añadir capa",
         "Switch to Edit to delete the selected point" => {
             "Cambia a Editar para borrar el punto seleccionado"
         }
@@ -7595,6 +7596,34 @@ mod tests {
                 tr(Language::Chinese, text),
                 text,
                 "missing Chinese translation for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_a4_21_step4_strings_translated_in_en_es_zh() {
+        for key in [
+            "Select one seam in the seam list to delete it",
+            "+ Add layer",
+            "SELECTED SEAM",
+            "2 · CLICK THE SECOND EDGE",
+            "3 · CONFIRM SEAM",
+            "Seams of this piece",
+            "Delete this seam only",
+            "Seam removed · drape preserved · Ctrl+Z to undo",
+        ] {
+            assert!(!key.is_empty());
+            assert_eq!(tr(Language::English, key), key);
+            let es = tr(Language::Spanish, key);
+            assert!(!es.is_empty() && es != key, "untranslated ES: {key:?}");
+            let zh = tr(Language::Chinese, key);
+            assert!(
+                !zh.is_empty() && zh != key && zh != es,
+                "untranslated ZH: {key:?} -> {zh:?}"
+            );
+            assert!(
+                zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "ZH lacks CJK chars for {key:?}: {zh:?}"
             );
         }
     }
