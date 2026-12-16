@@ -778,7 +778,7 @@ fn triangulate_arrangement(
             .then_with(|| cmp_dvec2(arrangement.vertices[v0].pos, arrangement.vertices[v1].pos))
     });
 
-    for (eu, ev) in edge_order {
+    for &(eu, ev) in &edge_order {
         let a = arr_metric[eu];
         let b = arr_metric[ev];
         let count = a.distance(b).ceil().max(1.0) as usize;
@@ -846,10 +846,9 @@ fn triangulate_arrangement(
         .collect();
 
     if settings.quads {
-        let metric_segments: Vec<(DVec2, DVec2)> = arrangement
-            .edges
+        let metric_segments: Vec<(DVec2, DVec2)> = edge_order
             .iter()
-            .map(|e| (arr_metric[e.u], arr_metric[e.v]))
+            .map(|&(eu, ev)| (arr_metric[eu], arr_metric[ev]))
             .collect();
         seed_grid_arrangement(
             &mut cdt,

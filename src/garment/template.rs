@@ -1345,13 +1345,46 @@ impl GarmentTemplate {
         max_vertices: usize,
         max_triangles: usize,
     ) -> Result<CompiledGarment, String> {
+        self.compile_with_mesh_budget_and_ogc_flag(max_vertices, max_triangles, true)
+            .map(|(compiled, _)| compiled)
+    }
+    /// Compile the template and report whether the returned mesh still uses the panel-level
+    /// OGC arrangement rescue (`true` only when Pass 1 succeeded with at least one panel rescued
+    /// and Pass 2 legacy retry was not taken). Passing `allow_ogc_arrangement_rescue = false`
+    /// forces the legacy mesh for all OGC-refused `LegacyDisjointWithFallback` panels.
+    pub(crate) fn compile_with_ogc_rescue_flag(
+        &self,
+        allow_ogc_arrangement_rescue: bool,
+    ) -> Result<(CompiledGarment, bool), String> {
+        self.compile_with_mesh_budget_and_ogc_flag(
+            MAX_TOTAL_VERTICES,
+            MAX_TOTAL_TRIANGLES,
+            allow_ogc_arrangement_rescue,
+        )
+    }
+    fn compile_with_mesh_budget_and_ogc_flag(
+        &self,
+        max_vertices: usize,
+        max_triangles: usize,
+        allow_ogc_arrangement_rescue: bool,
+    ) -> Result<(CompiledGarment, bool), String> {
         // A graded garment compiles in the sizes on show; the derived template carries no
         // grading, so this does not recurse.
         if let Some(grading) = &self.grading {
             grading.validate()?;
             if let Some(sized) = super::grading::apply::view(self)? {
-                return sized.compile_with_mesh_budget(max_vertices, max_triangles);
+                return sized.compile_with_mesh_budget_and_ogc_flag(
+                    max_vertices,
+                    max_triangles,
+                    allow_ogc_arrangement_rescue,
+                );
             }
+        }
+        if !allow_ogc_arrangement_rescue {
+            let mut ignored = false;
+            return self
+                .compile_with_mesh_budget_pass(max_vertices, max_triangles, false, &mut ignored)
+                .map(|compiled| (compiled, false));
         }
         let mut any_ogc_fallback = false;
         match self.compile_with_mesh_budget_pass(
@@ -1360,13 +1393,14 @@ impl GarmentTemplate {
             true,
             &mut any_ogc_fallback,
         ) {
-            Ok(compiled) => Ok(compiled),
+            Ok(compiled) => Ok((compiled, any_ogc_fallback)),
             Err(_) if any_ogc_fallback => {
                 // One order-independent garment-level retry using the legacy mesh for all panels
                 // that switched to arrangement solely because OGC refused their legacy mesh.
                 // If both passes fail, return the second (legacy) error.
                 let mut ignored = false;
                 self.compile_with_mesh_budget_pass(max_vertices, max_triangles, false, &mut ignored)
+                    .map(|compiled| (compiled, false))
             }
             Err(err) => Err(err),
         }
@@ -2198,7 +2232,21 @@ impl GarmentTemplate {
             out.mesh.pins[i] = Some(target);
             out.initial_state.x[i] = target;
         }
-        let mut folded_hinges: BTreeMap<[usize; 2], &str> = BTreeMap::new();
+        let hinge_edges: BTreeSet<[usize; 2]> = out
+            .mesh
+            .hinges
+            .iter()
+            .map(|h| {
+                let [a, b, ..] = h.vertices;
+                [a.min(b), a.max(b)]
+            })
+            .collect();
+        // Own-line claims on interior mesh hinges: equal (angle, strength) merges and applies once;
+        // differing angle or strength on a shared own mesh hinge is rejected.
+        let mut own_folds: BTreeMap<[usize; 2], (&str, f64, f64)> = BTreeMap::new();
+        // Extension-only claims keyed by line ID (unique per panel) so arithmetic means sum in a
+        // fixed order independent of `self.line_folds` ordering.
+        let mut ext_folds: BTreeMap<[usize; 2], BTreeMap<&str, (f64, f64)>> = BTreeMap::new();
         for fold in &self.line_folds {
             let range = out
                 .panels
@@ -2219,6 +2267,10 @@ impl GarmentTemplate {
                     other_constrained_edges.insert([w[0].min(w[1]), w[0].max(w[1])]);
                 }
             }
+            let own_edges: BTreeSet<[usize; 2]> = line
+                .windows(2)
+                .map(|w| [w[0].min(w[1]), w[0].max(w[1])])
+                .collect();
             // Legacy internal lines can stop just short of the outline (up to 2 mm); a fold that
             // stopped there would have to stretch the cloth at its ends. Carry it straight until
             // reaching another constrained boundary or internal line, without stepping across it.
@@ -2229,28 +2281,89 @@ impl GarmentTemplate {
                 &other_constrained_vertices,
                 &other_constrained_edges,
             );
-            let crease: BTreeSet<[usize; 2]> = chain
+            let full_edges: BTreeSet<[usize; 2]> = chain
                 .windows(2)
                 .map(|w| [w[0].min(w[1]), w[0].max(w[1])])
                 .collect();
-            // Below 180° the halves turn toward the side the faces' winding normal points to.
-            let rest = (fold.angle - 180.).to_radians();
-            for h in &mut out.mesh.hinges {
-                let [a, b, ..] = h.vertices;
-                let edge = [a.min(b), a.max(b)];
-                if crease.contains(&edge) {
-                    if let Some(&prev_line) = folded_hinges.get(&edge) {
+            for edge in &own_edges {
+                if !hinge_edges.contains(edge) {
+                    continue;
+                }
+                if let Some(&(prev_line, prev_angle, prev_strength)) = own_folds.get(edge) {
+                    if prev_angle != fold.angle || prev_strength != fold.strength {
+                        let (first, second) = if prev_line <= fold.line.as_str() {
+                            (prev_line, fold.line.as_str())
+                        } else {
+                            (fold.line.as_str(), prev_line)
+                        };
                         return Err(format!(
                             "Conflicting line folds on panel {}: {} and {} target the same mesh hinge",
-                            fold.panel, prev_line, fold.line
+                            fold.panel, first, second
                         ));
                     }
-                    folded_hinges.insert(edge, fold.line.as_str());
-                    // With consistently wound faces the signed dihedral angle does not depend
-                    // on which way the hinge's edge runs, so one rest angle fits the crease.
-                    h.rest_angle = rest;
-                    h.weight *= fold.strength;
+                } else {
+                    own_folds.insert(*edge, (fold.line.as_str(), fold.angle, fold.strength));
                 }
+            }
+            for edge in full_edges {
+                if own_edges.contains(&edge) || !hinge_edges.contains(&edge) {
+                    continue;
+                }
+                ext_folds
+                    .entry(edge)
+                    .or_default()
+                    .insert(fold.line.as_str(), (fold.angle, fold.strength));
+            }
+        }
+        // Apply each folded hinge once: own-line folds first, otherwise extension-only folds
+        // (equal folds give that fold once; differing folds average angle on 0..360 and strength
+        // in sorted line-ID order).
+        for h in &mut out.mesh.hinges {
+            let [a, b, ..] = h.vertices;
+            let edge = [a.min(b), a.max(b)];
+            let resolved = if let Some(&(_, angle, strength)) = own_folds.get(&edge) {
+                Some((angle, strength))
+            } else if let Some(entries) = ext_folds.get(&edge) {
+                let mut iter = entries.values();
+                if let Some(&(first_angle, first_strength)) = iter.next() {
+                    let mut same_angle = true;
+                    let mut same_strength = true;
+                    let mut sum_angle = first_angle;
+                    let mut sum_strength = first_strength;
+                    for &(ang, strg) in iter {
+                        if ang != first_angle {
+                            same_angle = false;
+                        }
+                        if strg != first_strength {
+                            same_strength = false;
+                        }
+                        sum_angle += ang;
+                        sum_strength += strg;
+                    }
+                    let count = entries.len() as f64;
+                    let angle = if same_angle {
+                        first_angle
+                    } else {
+                        sum_angle / count
+                    };
+                    let strength = if same_strength {
+                        first_strength
+                    } else {
+                        sum_strength / count
+                    };
+                    Some((angle, strength))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((angle, strength)) = resolved {
+                // Below 180° the halves turn toward the side the faces' winding normal points to.
+                // With consistently wound faces the signed dihedral angle does not depend on which
+                // way the hinge's edge runs, so one rest angle fits the crease.
+                h.rest_angle = (angle - 180.).to_radians();
+                h.weight *= strength;
             }
         }
         for spring in &self.line_springs {

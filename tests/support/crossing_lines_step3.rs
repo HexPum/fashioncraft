@@ -5501,11 +5501,10 @@ fn hostile_b3_21_conflicting_line_folds_rejection_vs_non_conflicting_acceptance(
         ..Default::default()
     };
 
-    // 21a & 21b: Overlapping collinear open lines (different angle, same 90°, flat-stiffening 180°).
+    // 21a: Overlapping collinear open OWN lines with differing angle or differing strength -> Err!
     for (label, a1, s1, a2, s2) in [
         ("21a-diff-angle", 90.0, 10.0, 270.0, 6.0),
-        ("21b-same-90", 90.0, 10.0, 90.0, 10.0),
-        ("21b-flat-180", 180.0, 10.0, 180.0, 10.0),
+        ("21a-diff-strength", 90.0, 10.0, 90.0, 6.0),
     ] {
         let mut t = base_v2_template();
         let fabric = t.fabrics[0].id.clone();
@@ -5540,14 +5539,73 @@ fn hostile_b3_21_conflicting_line_folds_rejection_vs_non_conflicting_acceptance(
         ];
         assert!(
             t.compile().is_err(),
-            "{label}: overlapping line folds must return Err"
+            "{label}: overlapping own-line folds with differing angle/strength must return Err"
         );
     }
 
-    // 21c: Two edge-sharing closed shapes both carrying LineFolds.
+    // 21b: Overlapping collinear open OWN lines with equal angle AND strength -> Ok, applied once!
+    for (label, angle, strength) in [("21b-same-90", 90.0, 10.0), ("21b-flat-180", 180.0, 10.0)] {
+        let mut base = base_v2_template();
+        let fabric = base.fabrics[0].id.clone();
+        let mut p = rect_poly_std(0.40, 0.30, ms.clone());
+        p.lines
+            .push(iline("L1", &[(0.04, 0.15), (0.28, 0.15)], false));
+        p.lines
+            .push(iline("L2", &[(0.12, 0.15), (0.36, 0.15)], false));
+        base.panels.push(poly_panel(
+            "p0",
+            &fabric,
+            0.40,
+            0.30,
+            p,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            vec![],
+        ));
+        let plain = base.compile().unwrap();
+        let mut t = base;
+        t.line_folds = vec![
+            LineFold {
+                panel: "p0".into(),
+                line: "L1".into(),
+                angle,
+                strength,
+            },
+            LineFold {
+                panel: "p0".into(),
+                line: "L2".into(),
+                angle,
+                strength,
+            },
+        ];
+        let c = t
+            .compile()
+            .unwrap_or_else(|e| panic!("{label}: equal own-line folds must compile Ok: {e}"));
+        let exp_rest = (angle - 180.0).to_radians();
+        let mut shared_count = 0usize;
+        for (hp, hf) in plain.mesh.hinges.iter().zip(&c.mesh.hinges) {
+            let a = c.mesh.uv[hf.vertices[0]];
+            let b = c.mesh.uv[hf.vertices[1]];
+            if (a.y - 0.15).abs() < 1e-6 && (b.y - 0.15).abs() < 1e-6 {
+                let mid_x = 0.5 * (a.x + b.x);
+                if mid_x > 0.12 && mid_x < 0.28 {
+                    shared_count += 1;
+                    assert!((hf.rest_angle - exp_rest).abs() < 1e-12);
+                    assert!(
+                        (hf.weight - strength * hp.weight).abs() <= 1e-12 * hp.weight.max(1.0),
+                        "{label}: shared own hinge must apply strength once, never squared"
+                    );
+                }
+            }
+        }
+        assert!(shared_count >= 1, "{label}: expected shared own hinges");
+    }
+
+    // 21c: Two edge-sharing closed shapes: equal angle & strength -> Ok (applied once);
+    // differing angle or strength -> Err.
     {
-        let mut t = base_v2_template();
-        let fabric = t.fabrics[0].id.clone();
+        let mut base = base_v2_template();
+        let fabric = base.fabrics[0].id.clone();
         let mut p = rect_poly_std(0.40, 0.30, ms.clone());
         p.lines.push(iline(
             "sq_left",
@@ -5559,7 +5617,7 @@ fn hostile_b3_21_conflicting_line_folds_rejection_vs_non_conflicting_acceptance(
             &[(0.15, 0.05), (0.25, 0.05), (0.25, 0.15), (0.15, 0.15)],
             true,
         ));
-        t.panels.push(poly_panel(
+        base.panels.push(poly_panel(
             "p0",
             &fabric,
             0.40,
@@ -5569,7 +5627,9 @@ fn hostile_b3_21_conflicting_line_folds_rejection_vs_non_conflicting_acceptance(
             DVec3::ZERO,
             vec![],
         ));
-        t.line_folds = vec![
+        let plain = base.compile().unwrap();
+        let mut t_eq = base.clone();
+        t_eq.line_folds = vec![
             LineFold {
                 panel: "p0".into(),
                 line: "sq_left".into(),
@@ -5583,22 +5643,62 @@ fn hostile_b3_21_conflicting_line_folds_rejection_vs_non_conflicting_acceptance(
                 strength: 10.0,
             },
         ];
-        assert!(
-            t.compile().is_err(),
-            "21c: shared interior edge of closed shapes must fail"
-        );
+        let c_eq = t_eq
+            .compile()
+            .expect("21c: equal folds on edge-sharing closed shapes must compile Ok");
+        let mut shared_vertical = 0usize;
+        for (hp, hf) in plain.mesh.hinges.iter().zip(&c_eq.mesh.hinges) {
+            let a = c_eq.mesh.uv[hf.vertices[0]];
+            let b = c_eq.mesh.uv[hf.vertices[1]];
+            if (a.x - 0.15).abs() < 1e-6 && (b.x - 0.15).abs() < 1e-6 {
+                let mid_y = 0.5 * (a.y + b.y);
+                if mid_y > 0.05 && mid_y < 0.15 {
+                    shared_vertical += 1;
+                    assert!((hf.rest_angle - (-90.0_f64.to_radians())).abs() < 1e-12);
+                    assert!(
+                        (hf.weight - 10.0 * hp.weight).abs() <= 1e-12 * hp.weight.max(1.0),
+                        "21c: shared edge weight must apply 10x once"
+                    );
+                }
+            }
+        }
+        assert!(shared_vertical >= 1);
+
+        for (label, a2, s2) in [("diff-angle", 270.0, 10.0), ("diff-strength", 90.0, 5.0)] {
+            let mut t_diff = base.clone();
+            t_diff.line_folds = vec![
+                LineFold {
+                    panel: "p0".into(),
+                    line: "sq_left".into(),
+                    angle: 90.0,
+                    strength: 10.0,
+                },
+                LineFold {
+                    panel: "p0".into(),
+                    line: "sq_right".into(),
+                    angle: a2,
+                    strength: s2,
+                },
+            ];
+            assert!(
+                t_diff.compile().is_err(),
+                "21c ({label}): differing folds on shared interior edge of closed shapes must fail"
+            );
+        }
     }
 
-    // 21d: Two disjoint collinear lines separated by a 2.0 mm unconstrained gap bridging onto the SAME hinge!
-    for rev in [false, true] {
-        let mut t = base_v2_template();
-        let fabric = t.fabrics[0].id.clone();
+    // 21d: Two disjoint collinear lines separated by a 2.0 mm unconstrained gap bridging onto the
+    // same extension-only hinge: compiles Ok in both orders, averages 90/270 -> 180° (flat) with
+    // weight applied once, bit-identical under fold reversal.
+    {
+        let mut base = base_v2_template();
+        let fabric = base.fabrics[0].id.clone();
         let mut p = rect_poly_std(0.40, 0.30, ms.clone());
         p.lines
             .push(iline("L_left", &[(0.002, 0.15), (0.199, 0.15)], false));
         p.lines
             .push(iline("L_right", &[(0.201, 0.15), (0.398, 0.15)], false));
-        t.panels.push(poly_panel(
+        base.panels.push(poly_panel(
             "p0",
             &fabric,
             0.40,
@@ -5608,6 +5708,7 @@ fn hostile_b3_21_conflicting_line_folds_rejection_vs_non_conflicting_acceptance(
             DVec3::ZERO,
             vec![],
         ));
+        let plain = base.compile().unwrap();
         let f1 = LineFold {
             panel: "p0".into(),
             line: "L_left".into(),
@@ -5620,11 +5721,37 @@ fn hostile_b3_21_conflicting_line_folds_rejection_vs_non_conflicting_acceptance(
             angle: 270.0,
             strength: 10.0,
         };
-        t.line_folds = if rev { vec![f2, f1] } else { vec![f1, f2] };
-        assert!(
-            t.compile().is_err(),
-            "21d rev={rev}: shared extended gap hinge must return Err"
-        );
+        let mut t_fwd = base.clone();
+        t_fwd.line_folds = vec![f1.clone(), f2.clone()];
+        let c_fwd = t_fwd
+            .compile()
+            .expect("21d fwd: extension-only gap must compile Ok");
+        let mut t_rev = base;
+        t_rev.line_folds = vec![f2, f1];
+        let c_rev = t_rev
+            .compile()
+            .expect("21d rev: extension-only gap must compile Ok");
+        assert_hinges_bit_identical("21d", &c_fwd, &c_rev);
+        let mut gap_checked = 0usize;
+        for (hp, hf) in plain.mesh.hinges.iter().zip(&c_fwd.mesh.hinges) {
+            let a = c_fwd.mesh.uv[hf.vertices[0]];
+            let b = c_fwd.mesh.uv[hf.vertices[1]];
+            if (a.y - 0.15).abs() < 1e-6 && (b.y - 0.15).abs() < 1e-6 {
+                let mid_x = 0.5 * (a.x + b.x);
+                if mid_x > 0.199 + 1e-9 && mid_x < 0.201 - 1e-9 {
+                    gap_checked += 1;
+                    assert!(
+                        hf.rest_angle.abs() < 1e-12,
+                        "21d: 90/270 extension gap must average to 180° (0 rad)"
+                    );
+                    assert!(
+                        (hf.weight - 10.0 * hp.weight).abs() <= 1e-12 * hp.weight.max(1.0),
+                        "21d: extension gap weight must apply 10x once"
+                    );
+                }
+            }
+        }
+        assert!(gap_checked >= 1, "21d: expected >= 1 gap hinge");
     }
 
     // 21e: Crossing lines L_h x L_v BOTH carrying LineFolds -> Ok!
@@ -6539,4 +6666,773 @@ fn shared_contact_exclusions_close_opposite_side_x_crossing_t_junction_and_mn_ch
         "spec §7.2: 30-step X-crossing closure expected < 5 mm, got {}",
         c.max_seam_gap(&state.x)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Step 3 correction (b3c): extension-hinge averaging, authoring commands,
+// audit::report OGC retry parity, and canonical quad-grid edge orientation
+// ---------------------------------------------------------------------------
+
+fn assert_hinges_bit_identical(label: &str, a: &CompiledGarment, b: &CompiledGarment) {
+    assert_eq!(
+        a.mesh.hinges.len(),
+        b.mesh.hinges.len(),
+        "{label}: hinge count mismatch"
+    );
+    for (idx, (ha, hb)) in a.mesh.hinges.iter().zip(&b.mesh.hinges).enumerate() {
+        assert_eq!(ha.vertices, hb.vertices, "{label}: hinge {idx} vertices");
+        assert_eq!(
+            ha.rest_angle.to_bits(),
+            hb.rest_angle.to_bits(),
+            "{label}: hinge {idx} rest_angle bits differ ({} vs {})",
+            ha.rest_angle,
+            hb.rest_angle
+        );
+        assert_eq!(
+            ha.weight.to_bits(),
+            hb.weight.to_bits(),
+            "{label}: hinge {idx} weight bits differ ({} vs {})",
+            ha.weight,
+            hb.weight
+        );
+    }
+}
+
+#[test]
+fn b3c_owner_24_case_gap_table_and_averaging_order_independent() {
+    // Owner's 24-case gap matrix: 0.40 x 0.30 m panel, default meshing, no seams;
+    // L1: (0.05, 0.15) -> (0.20 - g/2, 0.15), L2: (0.20 + g/2, 0.15) -> (0.35, 0.15).
+    let gaps_mm = [0.5_f64, 1.0, 1.5, 2.0, 5.0, 12.0, 18.0, 30.0];
+    let angle_pairs = [(90.0_f64, 90.0_f64), (90.0, 180.0), (90.0, 270.0)];
+
+    for g_mm in gaps_mm {
+        let g = g_mm * 1e-3;
+        let mut base = base_v2_template();
+        let fabric = base.fabrics[0].id.clone();
+        let mut poly = rect_poly_std(0.40, 0.30, MeshingSettings::default());
+        poly.lines
+            .push(iline("L1", &[(0.05, 0.15), (0.20 - 0.5 * g, 0.15)], false));
+        poly.lines
+            .push(iline("L2", &[(0.20 + 0.5 * g, 0.15), (0.35, 0.15)], false));
+        base.panels.push(poly_panel(
+            "panel_1",
+            &fabric,
+            0.40,
+            0.30,
+            poly,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            vec![],
+        ));
+        let plain = base.compile().expect("unfolded base compiles");
+
+        for (a1, a2) in angle_pairs {
+            let f1 = LineFold {
+                panel: "panel_1".into(),
+                line: "L1".into(),
+                angle: a1,
+                strength: 10.0,
+            };
+            let f2 = LineFold {
+                panel: "panel_1".into(),
+                line: "L2".into(),
+                angle: a2,
+                strength: 10.0,
+            };
+            let mut t_fwd = base.clone();
+            t_fwd.line_folds = vec![f1.clone(), f2.clone()];
+            let c_fwd = t_fwd
+                .compile()
+                .unwrap_or_else(|e| panic!("g={g_mm}mm {a1}/{a2} fwd failed: {e}"));
+
+            let mut t_rev = base.clone();
+            t_rev.line_folds = vec![f2, f1];
+            let c_rev = t_rev
+                .compile()
+                .unwrap_or_else(|e| panic!("g={g_mm}mm {a1}/{a2} rev failed: {e}"));
+
+            assert_hinges_bit_identical(&format!("24-case g={g_mm}mm {a1}/{a2}"), &c_fwd, &c_rev);
+
+            // Check gap hinges in (0.20 - g/2, 0.20 + g/2) when g <= 18 mm (bridged by both).
+            let expected_avg_rest = (0.5 * (a1 + a2) - 180.0).to_radians();
+            let mut gap_hinges = 0usize;
+            for (hp, hf) in plain.mesh.hinges.iter().zip(&c_fwd.mesh.hinges) {
+                let pa = c_fwd.mesh.uv[hf.vertices[0]];
+                let pb = c_fwd.mesh.uv[hf.vertices[1]];
+                if (pa.y - 0.15).abs() < 1e-6 && (pb.y - 0.15).abs() < 1e-6 {
+                    let mid_x = 0.5 * (pa.x + pb.x);
+                    if mid_x > 0.20 - 0.5 * g + 1e-9 && mid_x < 0.20 + 0.5 * g - 1e-9 {
+                        gap_hinges += 1;
+                        assert!(
+                            (hf.rest_angle - expected_avg_rest).abs() < 1e-12,
+                            "g={g_mm}mm {a1}/{a2}: gap hinge rest_angle={} expected={expected_avg_rest}",
+                            hf.rest_angle
+                        );
+                        assert!(
+                            (hf.weight - 10.0 * hp.weight).abs() <= 1e-12 * hp.weight.max(1.0),
+                            "g={g_mm}mm {a1}/{a2}: gap hinge weight must apply 10x once, got {} vs {}",
+                            hf.weight,
+                            hp.weight
+                        );
+                    }
+                }
+            }
+            if g_mm <= 18.0 {
+                assert!(
+                    gap_hinges >= 1,
+                    "g={g_mm}mm {a1}/{a2}: expected at least 1 bridged gap hinge"
+                );
+            }
+        }
+    }
+
+    // Explicit owner averaging checks: 90/95 -> 92.5, 90/270 -> 180 (flat),
+    // equal angles with different strengths (90/90, 4/10 -> 90, 7),
+    // and differing angles + strengths (90/95, 4/10 -> 92.5, 7) — both fold orders bit-identical.
+    let mut base = base_v2_template();
+    let fabric = base.fabrics[0].id.clone();
+    let mut poly = rect_poly_std(0.40, 0.30, MeshingSettings::default());
+    poly.lines
+        .push(iline("L1", &[(0.05, 0.15), (0.199, 0.15)], false));
+    poly.lines
+        .push(iline("L2", &[(0.201, 0.15), (0.35, 0.15)], false));
+    base.panels.push(poly_panel(
+        "panel_1",
+        &fabric,
+        0.40,
+        0.30,
+        poly,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        vec![],
+    ));
+    let plain = base.compile().unwrap();
+
+    for (label, a1, s1, a2, s2, exp_angle, exp_strength) in [
+        (
+            "90_95_same_s",
+            90.0_f64,
+            10.0_f64,
+            95.0_f64,
+            10.0_f64,
+            92.5_f64,
+            10.0_f64,
+        ),
+        ("90_270_same_s", 90.0, 10.0, 270.0, 10.0, 180.0, 10.0),
+        ("90_90_diff_s", 90.0, 4.0, 90.0, 10.0, 90.0, 7.0),
+        ("90_95_diff_s", 90.0, 4.0, 95.0, 10.0, 92.5, 7.0),
+    ] {
+        let f1 = LineFold {
+            panel: "panel_1".into(),
+            line: "L1".into(),
+            angle: a1,
+            strength: s1,
+        };
+        let f2 = LineFold {
+            panel: "panel_1".into(),
+            line: "L2".into(),
+            angle: a2,
+            strength: s2,
+        };
+        let mut t_fwd = base.clone();
+        t_fwd.line_folds = vec![f1.clone(), f2.clone()];
+        let c_fwd = t_fwd
+            .compile()
+            .unwrap_or_else(|e| panic!("{label} fwd failed: {e}"));
+        let mut t_rev = base.clone();
+        t_rev.line_folds = vec![f2, f1];
+        let c_rev = t_rev
+            .compile()
+            .unwrap_or_else(|e| panic!("{label} rev failed: {e}"));
+        assert_hinges_bit_identical(label, &c_fwd, &c_rev);
+
+        let exp_rest = (exp_angle - 180.0).to_radians();
+        let mut checked_gap = 0usize;
+        for (hp, hf) in plain.mesh.hinges.iter().zip(&c_fwd.mesh.hinges) {
+            let pa = c_fwd.mesh.uv[hf.vertices[0]];
+            let pb = c_fwd.mesh.uv[hf.vertices[1]];
+            if (pa.y - 0.15).abs() < 1e-6 && (pb.y - 0.15).abs() < 1e-6 {
+                let mid_x = 0.5 * (pa.x + pb.x);
+                if mid_x > 0.199 + 1e-9 && mid_x < 0.201 - 1e-9 {
+                    checked_gap += 1;
+                    assert!(
+                        (hf.rest_angle - exp_rest).abs() < 1e-12,
+                        "{label}: expected rest_angle={exp_rest}, got {}",
+                        hf.rest_angle
+                    );
+                    assert!(
+                        (hf.weight - exp_strength * hp.weight).abs() <= 1e-12 * hp.weight.max(1.0),
+                        "{label}: expected weight={}, got {}",
+                        exp_strength * hp.weight,
+                        hf.weight
+                    );
+                }
+            }
+        }
+        assert!(checked_gap >= 1, "{label}: expected >= 1 bridged gap hinge");
+    }
+}
+
+#[test]
+fn b3c_reproducer_b_quads_compile_order_independent() {
+    // Review Reproducer B: quads: true across 30 mm, 100 mm, 200 mm gaps.
+    for g_mm in [30.0_f64, 100.0, 200.0] {
+        let g = g_mm * 1e-3;
+        let mut base = base_v2_template();
+        let fabric = base.fabrics[0].id.clone();
+        let ms = MeshingSettings {
+            quads: true,
+            ..Default::default()
+        };
+        let mut poly = rect_poly_std(0.40, 0.30, ms);
+        poly.lines
+            .push(iline("L1", &[(0.02, 0.15), (0.20 - 0.5 * g, 0.15)], false));
+        poly.lines
+            .push(iline("L2", &[(0.20 + 0.5 * g, 0.15), (0.38, 0.15)], false));
+        base.panels.push(poly_panel(
+            "panel_1",
+            &fabric,
+            0.40,
+            0.30,
+            poly,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            vec![],
+        ));
+        for (a1, a2) in [(90.0, 90.0), (90.0, 270.0)] {
+            let f1 = LineFold {
+                panel: "panel_1".into(),
+                line: "L1".into(),
+                angle: a1,
+                strength: 10.0,
+            };
+            let f2 = LineFold {
+                panel: "panel_1".into(),
+                line: "L2".into(),
+                angle: a2,
+                strength: 10.0,
+            };
+            let mut t_fwd = base.clone();
+            t_fwd.line_folds = vec![f1.clone(), f2.clone()];
+            let c_fwd = t_fwd
+                .compile()
+                .unwrap_or_else(|e| panic!("Reproducer B g={g_mm}mm {a1}/{a2} fwd failed: {e}"));
+            let mut t_rev = base.clone();
+            t_rev.line_folds = vec![f2, f1];
+            let c_rev = t_rev
+                .compile()
+                .unwrap_or_else(|e| panic!("Reproducer B g={g_mm}mm {a1}/{a2} rev failed: {e}"));
+            assert_hinges_bit_identical(
+                &format!("Reproducer B g={g_mm}mm {a1}/{a2}"),
+                &c_fwd,
+                &c_rev,
+            );
+        }
+    }
+}
+
+#[test]
+fn b3c_family_a_offset_angled_facing_lines_order_independent() {
+    // Review Family A: offset/angled facing lines across 20 mm gap.
+    let mut base = base_v2_template();
+    let fabric = base.fabrics[0].id.clone();
+    let mut poly = rect_poly_std(0.40, 0.30, MeshingSettings::default());
+    poly.lines
+        .push(iline("L1", &[(0.05, 0.1503), (0.190, 0.1501)], false));
+    poly.lines
+        .push(iline("L2", &[(0.210, 0.1499), (0.35, 0.1497)], false));
+    base.panels.push(poly_panel(
+        "panel_1",
+        &fabric,
+        0.40,
+        0.30,
+        poly,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        vec![],
+    ));
+    let f1 = LineFold {
+        panel: "panel_1".into(),
+        line: "L1".into(),
+        angle: 90.0,
+        strength: 10.0,
+    };
+    let f2 = LineFold {
+        panel: "panel_1".into(),
+        line: "L2".into(),
+        angle: 270.0,
+        strength: 6.0,
+    };
+    let mut t_fwd = base.clone();
+    t_fwd.line_folds = vec![f1.clone(), f2.clone()];
+    let c_fwd = t_fwd.compile().expect("Family A fwd compiles");
+    let mut t_rev = base;
+    t_rev.line_folds = vec![f2, f1];
+    let c_rev = t_rev.compile().expect("Family A rev compiles");
+    assert_hinges_bit_identical("Family A", &c_fwd, &c_rev);
+}
+
+#[test]
+fn b3c_family_b_anisotropic_y_merge_order_independent() {
+    // Review Family B: anisotropic 4x Y-merge onto shared unconstrained trunk.
+    let mut base = base_v2_template();
+    let fabric = base.fabrics[0].id.clone();
+    let ms = MeshingSettings {
+        target_edge_m: 0.025,
+        anisotropy: 4.0,
+        axis_degrees: 0.0,
+        min_angle_degrees: 15.0,
+        quads: true,
+        ..Default::default()
+    };
+    let mut poly = rect_poly_std(0.40, 0.30, ms);
+    poly.lines
+        .push(iline("V1", &[(0.068, 0.1523), (0.188, 0.1505)], false));
+    poly.lines
+        .push(iline("V2", &[(0.068, 0.1477), (0.188, 0.1495)], false));
+    base.panels.push(poly_panel(
+        "panel_1",
+        &fabric,
+        0.40,
+        0.30,
+        poly,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        vec![],
+    ));
+    let f1 = LineFold {
+        panel: "panel_1".into(),
+        line: "V1".into(),
+        angle: 90.0,
+        strength: 10.0,
+    };
+    let f2 = LineFold {
+        panel: "panel_1".into(),
+        line: "V2".into(),
+        angle: 95.0,
+        strength: 4.0,
+    };
+    let mut t_fwd = base.clone();
+    t_fwd.line_folds = vec![f1.clone(), f2.clone()];
+    let c_fwd = t_fwd.compile().expect("Family B fwd compiles");
+    let mut t_rev = base;
+    t_rev.line_folds = vec![f2, f1];
+    let c_rev = t_rev.compile().expect("Family B rev compiles");
+    assert_hinges_bit_identical("Family B", &c_fwd, &c_rev);
+}
+
+fn check_live_and_saved_authoring(label: &str, before: &GarmentTemplate, cmd: authoring::Command) {
+    let edit = authoring::apply(before, cmd)
+        .unwrap_or_else(|e| panic!("Reproducer C {label} live apply failed: {e}"));
+    let json = serde_json::to_string(&edit.template).expect("serialize template");
+    let reloaded: GarmentTemplate = serde_json::from_str(&json).expect("deserialize template");
+    reloaded
+        .compile()
+        .unwrap_or_else(|e| panic!("Reproducer C {label} saved JSON compile failed: {e}"));
+}
+
+#[test]
+fn b3c_reproducer_c_split_line_live_and_saved_json() {
+    let mut t = base_v2_template();
+    let fabric = t.fabrics[0].id.clone();
+    let mut p = rect_poly_std(0.40, 0.30, MeshingSettings::default());
+    p.lines.push(iline(
+        "crease",
+        &[(0.002, 0.15), (0.20, 0.15), (0.398, 0.15)],
+        false,
+    ));
+    t.panels.push(poly_panel(
+        "p1",
+        &fabric,
+        0.40,
+        0.30,
+        p,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        vec![],
+    ));
+    t.line_folds.push(LineFold::new("p1", "crease"));
+    check_live_and_saved_authoring(
+        "SplitLine",
+        &t,
+        authoring::Command::SplitLine {
+            panel: "p1".into(),
+            line: "crease".into(),
+            point: 1,
+        },
+    );
+}
+
+#[test]
+fn b3c_reproducer_c_trim_line_live_and_saved_json() {
+    let mut t = base_v2_template();
+    let fabric = t.fabrics[0].id.clone();
+    let mut p = rect_poly_std(0.40, 0.30, MeshingSettings::default());
+    p.lines.push(iline(
+        "crease",
+        &[(0.002, 0.15), (0.199, 0.15), (0.201, 0.15), (0.398, 0.15)],
+        false,
+    ));
+    t.panels.push(poly_panel(
+        "p1",
+        &fabric,
+        0.40,
+        0.30,
+        p,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        vec![],
+    ));
+    t.line_folds.push(LineFold::new("p1", "crease"));
+    check_live_and_saved_authoring(
+        "TrimLine",
+        &t,
+        authoring::Command::TrimLine {
+            panel: "p1".into(),
+            line: "crease".into(),
+            segment: 1,
+        },
+    );
+}
+
+#[test]
+fn b3c_reproducer_c_unfold_live_and_saved_json() {
+    let mut t = base_v2_template();
+    let fabric = t.fabrics[0].id.clone();
+    let mut p = rect_poly_std(0.20, 0.30, MeshingSettings::default());
+    p.edges = vec!["bottom".into(), "right".into(), "top".into(), "left".into()];
+    p.lines
+        .push(iline("roll", &[(0.0005, 0.15), (0.1995, 0.15)], false));
+    t.panels.push(poly_panel(
+        "half",
+        &fabric,
+        0.20,
+        0.30,
+        p,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        vec![],
+    ));
+    t.line_folds.push(LineFold::new("half", "roll"));
+    check_live_and_saved_authoring(
+        "Unfold",
+        &t,
+        authoring::Command::Unfold {
+            panel: "half".into(),
+            edge: "left".into(),
+        },
+    );
+}
+
+#[test]
+fn b3c_reproducer_c_merge_along_seam_live_and_saved_json() {
+    let mut t = base_v2_template();
+    let fabric = t.fabrics[0].id.clone();
+    let mut pa = rect_poly_std(0.20, 0.30, MeshingSettings::default());
+    pa.edges = vec!["bottom".into(), "right".into(), "top".into(), "left".into()];
+    pa.lines
+        .push(iline("fold_a", &[(0.0005, 0.15), (0.1995, 0.15)], false));
+    let mut pb = rect_poly_std(0.20, 0.30, MeshingSettings::default());
+    pb.edges = vec!["bottom".into(), "right".into(), "top".into(), "left".into()];
+    pb.lines
+        .push(iline("fold_b", &[(0.0005, 0.15), (0.1995, 0.15)], false));
+    t.panels.push(poly_panel(
+        "pa",
+        &fabric,
+        0.20,
+        0.30,
+        pa,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        vec![],
+    ));
+    t.panels.push(poly_panel(
+        "pb",
+        &fabric,
+        0.20,
+        0.30,
+        pb,
+        DVec3::new(0.22, 0.0, 0.0),
+        DVec3::ZERO,
+        vec![],
+    ));
+    t.seams.push(SeamSpec {
+        id: "join".into(),
+        a: edge_ref("pa", "right", [0.0, 1.0], false),
+        b: edge_ref("pb", "left", [0.0, 1.0], false),
+        a_tail: vec![],
+        b_tail: vec![],
+        reverse_b: true,
+        stiffness: 10_000.0,
+        allow_ease: false,
+        notches: vec![],
+    });
+    t.line_folds.push(LineFold::new("pa", "fold_a"));
+    t.line_folds.push(LineFold::new("pb", "fold_b"));
+    check_live_and_saved_authoring(
+        "MergeAlongSeam",
+        &t,
+        authoring::Command::MergeAlongSeam {
+            seam: "join".into(),
+        },
+    );
+}
+
+#[test]
+fn b3c_audit_report_parity_reproducer_1a_non_ease_retry() {
+    let ms = MeshingSettings {
+        target_edge_m: 0.025,
+        ..Default::default()
+    };
+
+    // Reproducer 1A: !allow_ease near-miss Pass-2 legacy retry.
+    let mut t = base_v2_template();
+    let fabric = t.fabrics[0].id.clone();
+    let mut p_rescue = rect_poly_std(0.20, 0.20, ms.clone());
+    p_rescue.lines.push(iline(
+        "l1",
+        &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+        false,
+    ));
+    p_rescue
+        .lines
+        .push(iline("l2", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+    let mut p_mate2 = rect_poly_std(0.20, 0.20, ms);
+    p_mate2
+        .lines
+        .push(iline("mate2", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+    t.panels.push(poly_panel(
+        "p_rescue",
+        &fabric,
+        0.20,
+        0.20,
+        p_rescue,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        vec![],
+    ));
+    t.panels.push(poly_panel(
+        "p_mate2",
+        &fabric,
+        0.20,
+        0.20,
+        p_mate2,
+        DVec3::new(0.25, 0.0, 0.0),
+        DVec3::ZERO,
+        vec![],
+    ));
+    t.seams.push(SeamSpec {
+        id: "s_l2".into(),
+        a: edge_ref("p_rescue", "l2", [0.0, 1.0], false),
+        b: edge_ref("p_mate2", "mate2", [0.0, 1.0], false),
+        a_tail: vec![],
+        b_tail: vec![],
+        reverse_b: false,
+        stiffness: 10_000.0,
+        allow_ease: false,
+        notches: vec![],
+    });
+    let compiled = t
+        .compile()
+        .expect("Reproducer 1A compile() succeeds via Pass 2");
+    assert!(
+        compiled.junction_vertices.is_empty(),
+        "Reproducer 1A must revert p_rescue to legacy"
+    );
+    let report = audit::report(&t).expect("Reproducer 1A audit::report Ok");
+    assert!(
+        report.valid,
+        "Reproducer 1A audit.valid must match compile().is_ok(): {:?}",
+        report.seams
+    );
+}
+
+#[test]
+fn b3c_audit_report_parity_reproducer_1b_allow_ease_collinear_retry() {
+    let ms = MeshingSettings {
+        target_edge_m: 0.025,
+        ..Default::default()
+    };
+
+    // Reproducer 1B: allow_ease: true collinear near-miss Pass-2 legacy retry (multi-edge and coarse Q).
+    for (label, q_target_edge) in [("multi-edge-Q", 0.05_f64), ("coarse-Q", 0.25_f64)] {
+        let mut t = base_v2_template();
+        let fabric = t.fabrics[0].id.clone();
+        let mut p_rescue = rect_poly_std(0.20, 0.20, ms.clone());
+        p_rescue.lines.push(iline(
+            "l1",
+            &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+            false,
+        ));
+        p_rescue.lines.push(iline(
+            "l2",
+            &[(0.10, 0.1000005), (0.1000012, 0.1000005), (0.1000012, 0.15)],
+            false,
+        ));
+        let mut q_poly = rect_poly_std(
+            0.20,
+            0.20,
+            MeshingSettings {
+                target_edge_m: q_target_edge,
+                ..Default::default()
+            },
+        );
+        q_poly.edges = vec!["bottom".into(), "right".into(), "top".into(), "left".into()];
+        t.panels.push(poly_panel(
+            "p_rescue",
+            &fabric,
+            0.20,
+            0.20,
+            p_rescue,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.panels.push(poly_panel(
+            "Q",
+            &fabric,
+            0.20,
+            0.20,
+            q_poly,
+            DVec3::new(0.25, 0.0, 0.0),
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.seams.push(SeamSpec {
+            id: "s1".into(),
+            a: edge_ref("p_rescue", "l1", [0.0, 1.0], false),
+            b: edge_ref("Q", "top", [0.0, 0.5], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            stiffness: 10_000.0,
+            allow_ease: true,
+            notches: vec![],
+        });
+        t.seams.push(SeamSpec {
+            id: "s2".into(),
+            a: edge_ref("p_rescue", "l2", [0.0, 1.0], false),
+            b: edge_ref("Q", "top", [0.5, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            stiffness: 10_000.0,
+            allow_ease: true,
+            notches: vec![],
+        });
+        let compiled = t
+            .compile()
+            .unwrap_or_else(|e| panic!("Reproducer 1B ({label}) compile() failed: {e}"));
+        assert!(
+            compiled.junction_vertices.is_empty(),
+            "Reproducer 1B ({label}) must revert p_rescue to legacy"
+        );
+        let report = audit::report(&t).expect("Reproducer 1B audit::report Ok");
+        assert!(
+            report.valid,
+            "Reproducer 1B ({label}) audit.valid must match compile().is_ok(): {:?}",
+            report.seams
+        );
+    }
+
+    // Negative control: both Pass 1 and Pass 2 fail -> compile() Err and audit.valid == false.
+    {
+        let mut t = base_v2_template();
+        let fabric = t.fabrics[0].id.clone();
+        let mut p_rescue = rect_poly_std(0.20, 0.20, ms.clone());
+        p_rescue.lines.push(iline(
+            "l1",
+            &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+            false,
+        ));
+        p_rescue
+            .lines
+            .push(iline("l2", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+        let mut q_poly = rect_poly_std(0.20, 0.20, ms);
+        q_poly.edges = vec!["bottom".into(), "right".into(), "top".into(), "left".into()];
+        t.panels.push(poly_panel(
+            "p_rescue",
+            &fabric,
+            0.20,
+            0.20,
+            p_rescue,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.panels.push(poly_panel(
+            "Q",
+            &fabric,
+            0.20,
+            0.20,
+            q_poly,
+            DVec3::new(0.25, 0.0, 0.0),
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.seams.push(SeamSpec {
+            id: "s_bad".into(),
+            a: edge_ref("p_rescue", "l2", [0.0, 1.0], false),
+            b: edge_ref("Q", "top", [0.0, 1.0], false), // 0.05 m vs 0.20 m, !allow_ease
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            stiffness: 10_000.0,
+            allow_ease: false,
+            notches: vec![],
+        });
+        assert!(t.compile().is_err());
+        let report = audit::report(&t).expect("audit::report Ok on both-fail seam");
+        assert!(!report.valid);
+    }
+}
+
+#[test]
+fn b3c_quad_arrangement_canonical_under_line_order_and_reversal() {
+    let ms = MeshingSettings {
+        target_edge_m: 0.025,
+        quads: true,
+        ..Default::default()
+    };
+    let build = |rev_a: bool, rev_b: bool, swap: bool| {
+        let mut poly = rect_poly_std(0.40, 0.30, ms.clone());
+        let mut la_pts = vec![(0.0, 0.15), (0.40, 0.15)];
+        let mut lb_pts = vec![(0.20, 0.0), (0.20, 0.30)];
+        if rev_a {
+            la_pts.reverse();
+        }
+        if rev_b {
+            lb_pts.reverse();
+        }
+        let la = iline("la", &la_pts, false);
+        let lb = iline("lb", &lb_pts, false);
+        if swap {
+            poly.lines.push(lb);
+            poly.lines.push(la);
+        } else {
+            poly.lines.push(la);
+            poly.lines.push(lb);
+        }
+        poly.build(&Material::default()).unwrap()
+    };
+    let baseline = build(false, false, false);
+    for (rev_a, rev_b, swap) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let other = build(rev_a, rev_b, swap);
+        assert_eq!(baseline.mesh.uv.len(), other.mesh.uv.len());
+        for (u0, u1) in baseline.mesh.uv.iter().zip(&other.mesh.uv) {
+            assert_eq!(u0.x.to_bits(), u1.x.to_bits());
+            assert_eq!(u0.y.to_bits(), u1.y.to_bits());
+        }
+        assert_eq!(baseline.mesh.triangles.len(), other.mesh.triangles.len());
+        for (t0, t1) in baseline.mesh.triangles.iter().zip(&other.mesh.triangles) {
+            assert_eq!(t0.vertices, t1.vertices);
+        }
+        assert_eq!(baseline.junction_vertices, other.junction_vertices);
+    }
 }
