@@ -4653,6 +4653,7 @@ fn spanish(text: &str) -> Option<&'static str> {
         "Inverted box" => "Encontrado invertido",
         "Close each pleat at the segment" => "Cerrar cada pliegue en el segmento",
         "Lay pleats" => "Crear pliegues",
+        "Lay the pleats and close the window" => "Crear los pliegues y cerrar la ventana",
         "pleats laid · simulate to fold them" => "pliegues creados · simula para plegarlos",
         "Free sewing: sew parts of segments" => "Costura libre: coser partes de segmentos",
         "M:N segment sewing: several segments per side" => {
