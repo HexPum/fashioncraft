@@ -324,6 +324,15 @@ pub enum Command {
         line: String,
         at_start: bool,
     },
+    /// Carry one end of an open internal line on straight to an outer boundary and split that
+    /// boundary at the meeting point in a single transaction.
+    CutAndExtend {
+        panel: String,
+        line: String,
+        at_start: bool,
+        edge: String,
+        at_m: f64,
+    },
     /// Split an open internal line in two at one of its inner points.
     SplitLine {
         panel: String,
@@ -907,6 +916,7 @@ impl Command {
             Self::CutAndSew { .. } => "Cut and sew",
             Self::DiamondDart { .. } => "Diamond dart",
             Self::ExtendLine { .. } => "Extend line",
+            Self::CutAndExtend { .. } => "Cut and extend",
             Self::SplitLine { .. } => "Split along line",
             Self::Unfold { .. } => "Unfold",
             Self::MergeAlongSeam { .. } => "Merge along seam",
@@ -3615,8 +3625,92 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 return Err(not_pleats());
             }
             // In the order Pleats laid them: along the segment from its start.
-            let gap = (crate::garment::lines2d::OUTLINE_GAP_M, TACK_INSET_M);
-            let inside = |(p, inward, _): (DVec2, DVec2, f64)| p + inward * (gap.1 - gap.0);
+            let outline = polygon.outer_points()?;
+            let outline_edges: Vec<[DVec2; 2]> = (0..outline.len())
+                .map(|k| [outline[k], outline[(k + 1) % outline.len()]])
+                .collect();
+            let (lo, hi) = outline.iter().fold(
+                (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+                |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+            );
+            let reach = (hi - lo).length() * 2. + 1.;
+            let dist_to_outline = |p: DVec2| {
+                outline_edges
+                    .iter()
+                    .map(|[a, b]| {
+                        let ab = *b - *a;
+                        let len2 = ab.length_squared();
+                        if len2 < 1e-24 {
+                            p.distance(*a)
+                        } else {
+                            let t = ((p - *a).dot(ab) / len2).clamp(0.0, 1.0);
+                            p.distance(*a + ab * t)
+                        }
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let on_material = |p: DVec2| {
+                crate::garment::domain::inside(p, &outline)
+                    && !polygon
+                        .holes
+                        .iter()
+                        .any(|h| crate::garment::domain::inside(p, &h.points))
+            };
+            let eps_snap = crate::garment::planar_arrangement::EPS_SNAP_M;
+            let inside = |(p, inward, _): (DVec2, DVec2, f64)| -> DVec2 {
+                let d_euclid = dist_to_outline(p);
+                let d_outline = if d_euclid <= eps_snap {
+                    0.0
+                } else {
+                    let dir = -inward;
+                    let far = p + dir * reach;
+                    let mut best: Option<f64> = None;
+                    for [c, d] in &outline_edges {
+                        let r = far - p;
+                        let s = *d - *c;
+                        let scale = r.length() * s.length();
+                        let denom = r.perp_dot(s);
+                        if scale < 1e-24 || denom.abs() <= 1e-12 * scale {
+                            continue;
+                        }
+                        let t = (*c - p).perp_dot(s) / denom;
+                        let u = (*c - p).perp_dot(r) / denom;
+                        if (-1e-12..=1.0 + 1e-12).contains(&t)
+                            && (-1e-12..=1.0 + 1e-12).contains(&u)
+                        {
+                            let dist = t.clamp(0.0, 1.0) * reach;
+                            if on_material(p + dir * (dist * 0.5)) {
+                                best = Some(best.map_or(dist, |m| m.min(dist)));
+                            }
+                        }
+                    }
+                    best.unwrap_or(d_euclid).clamp(0.0, TACK_INSET_M)
+                };
+                p + inward * (TACK_INSET_M - d_outline)
+            };
+            let edge_paths: Vec<crate::garment::lines2d::Path> = polygon
+                .edges
+                .iter()
+                .filter_map(|e| crate::garment::lines2d::path(polygon, e).ok())
+                .collect();
+            let project_on_path = |pts: &[DVec2], q: DVec2| -> (f64, f64, f64) {
+                let mut along = 0.0;
+                let mut best = (f64::INFINITY, 0.0);
+                for w in pts.windows(2) {
+                    let d = w[1] - w[0];
+                    let len = d.length();
+                    if len < 1e-15 {
+                        continue;
+                    }
+                    let t = ((q - w[0]).dot(d) / (len * len)).clamp(0.0, 1.0);
+                    let dist = (w[0] + d * t).distance(q);
+                    if dist < best.0 {
+                        best = (dist, along + t * len);
+                    }
+                    along += len;
+                }
+                (best.0, best.1, along)
+            };
             let mut pairs: Vec<[DVec2; 2]> = vec![];
             let mut i = 0;
             while i < creases.len() {
@@ -3630,8 +3724,32 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     i += 4;
                 } else if a(i + 1).is_some_and(|b| Some(b) != a(i)) {
                     let (start, next) = (creases[i].0, creases[i + 1].0);
-                    let landing = start + (next - start) * 2.;
-                    pairs.push([inside(creases[i]), inside((landing, creases[i].1, 0.))]);
+                    let landing_uv = edge_paths
+                        .iter()
+                        .filter_map(|ep| {
+                            let (d0, s0, total) = project_on_path(&ep.points, start);
+                            let (d1, s1, _) = project_on_path(&ep.points, next);
+                            if d0 <= eps_snap && d1 <= eps_snap {
+                                let s_land = s1 + (s1 - s0);
+                                if (0.0..=total).contains(&s_land) {
+                                    let (p_land, tangent) =
+                                        crate::garment::lines2d::point_at(&ep.points, s_land);
+                                    let uv = p_land
+                                        + tangent.normalize_or_zero().perp()
+                                            * ep.inward
+                                            * TACK_INSET_M;
+                                    return Some((d0.max(d1), uv));
+                                }
+                            }
+                            None
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, uv)| uv)
+                        .unwrap_or_else(|| {
+                            let landing = start + (next - start) * 2.;
+                            inside((landing, creases[i].1, 0.))
+                        });
+                    pairs.push([inside(creases[i]), landing_uv]);
                     i += 2;
                 } else {
                     return Err("Cannot read these lines as knife or box pleats".into());
@@ -4733,168 +4851,49 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             selected = Some(panel);
         }
         Command::SplitBoundary { panel, edge, at_m } => {
+            let index = apply_split_boundary(source, &mut template, &panel, &edge, at_m, None)?;
+            selected = Some(panel);
+            new_point = Some(index);
+        }
+        Command::CutAndExtend {
+            panel,
+            line,
+            at_start,
+            edge,
+            at_m,
+        } => {
             if !at_m.is_finite() || at_m <= 0. {
                 return Err("Insert position must be a positive finite length".into());
             }
-            let sewn = seam_uses(&template, &panel, &edge);
-            // The split re-anchors the outline: fix every board origin first, so a piece laid
-            // out automatically does not jump to the board's origin.
-            freeze_layouts(&mut template);
-            let p = template
-                .panels
-                .iter_mut()
-                .find(|p| p.id == panel)
-                .ok_or("Panel not found")?;
-            let before = p
-                .polygon
-                .clone()
-                .ok_or("This panel has no editable contour")?;
-            let (index, name, current, left_len, right_len, parameter, curved, moved_notches) = {
-                let polygon = p.polygon.as_mut().expect("cloned above");
-                let index = polygon
-                    .edges
+            topology::line_unsewn(&template, &panel, &line)?;
+            let pre_split_extended_end = {
+                let p = template
+                    .panels
                     .iter()
-                    .position(|name| name == &edge)
-                    .ok_or("Boundary not found")?;
-                let current = edge_length(polygon, &edge)?;
-                if at_m >= current {
-                    return Err("Insert position is beyond the boundary".into());
+                    .find(|p| p.id == panel)
+                    .ok_or("Panel not found")?;
+                let polygon = p
+                    .polygon
+                    .as_ref()
+                    .ok_or("This panel has no editable contour")?;
+                let l = polygon
+                    .lines
+                    .iter()
+                    .find(|l| l.id == line)
+                    .ok_or("Internal line not found")?;
+                if l.closed {
+                    return Err("A closed shape has no ends to extend".into());
                 }
-                if polygon.notches.get(&edge).is_some_and(|notches| {
-                    notches.iter().any(|notch| {
-                        (notch.at * current - at_m).abs() < markings::end_clearance(notch)
-                    })
-                }) {
-                    return Err(
-                        "Split would place a notch within 1 mm of a boundary end or inside its V span; move or remove it first"
-                            .into(),
-                    );
-                }
-                let count = polygon.points.len();
-                let a = polygon.points[index];
-                let b = polygon.points[(index + 1) % count];
-                let controls = polygon.curves.get(&edge).copied();
-                let (point, first, second, parameter) = match controls {
-                    // Any cubic parameter splits the outline exactly; the point
-                    // is placed at the requested material arclength.
-                    Some([c1, c2]) => {
-                        let cubic = [a, c1, c2, b];
-                        let parameter = parameter_at_arclength(cubic, at_m)?;
-                        let (mut left, mut right) = split_cubic(cubic, parameter);
-                        // The halves are flattened separately, which moves their sampled
-                        // length by up to some hundredths of a millimetre. On a sewn curve,
-                        // nudge one half's outer handle (the joint keeps its tangent) until
-                        // both add up to the sewn length again.
-                        if sewn {
-                            (left, right) = sewn_edit::match_split_length(left, right, current)
-                                .ok_or(
-                                    "This curve cannot be split there without changing its sewn length; split it a little further along",
-                                )?;
-                        }
-                        (left[3], [left[1], left[2]], [right[1], right[2]], parameter)
-                    }
-                    None => {
-                        let t = at_m / current;
-                        (a.lerp(b, t), [DVec2::ZERO; 2], [DVec2::ZERO; 2], t)
-                    }
-                };
-                polygon.points.insert(index + 1, point);
-                let name = split_edge_name(&polygon.edges, &edge);
-                polygon.edges.insert(index + 1, name.clone());
-                if controls.is_some() {
-                    polygon.curves.insert(edge.clone(), first);
-                    polygon.curves.insert(name.clone(), second);
-                }
-                // Carry draft markings across the split. The two halves are the
-                // same physical boundary, so the allowance applies to both, and
-                // each notch keeps its material arclength position.
-                if let Some(width) = polygon.seam_allowances.get(&edge).copied() {
-                    polygon.seam_allowances.insert(name.clone(), width);
-                }
-                // The halves' actual sampled lengths, not the requested split length, so a
-                // curved-edge notch keeps its material arclength position.
-                let left_len = edge_length(polygon, &edge)?;
-                let right_len = edge_length(polygon, &name)?;
-                let mut moved_notches = vec![];
-                if let Some(notches) = polygon.notches.remove(&edge) {
-                    let (mut left, mut right) = (Vec::new(), Vec::new());
-                    for mut notch in notches {
-                        let old = notch.at;
-                        let along = notch.at * current;
-                        if along < left_len {
-                            notch.at = along / left_len;
-                            moved_notches.push((old, edge.clone(), notch.at));
-                            left.push(notch);
-                        } else {
-                            notch.at = (along - left_len) / right_len;
-                            moved_notches.push((old, name.clone(), notch.at));
-                            right.push(notch);
-                        }
-                    }
-                    for (target, list) in [(edge.clone(), left), (name.clone(), right)] {
-                        if !list.is_empty() {
-                            polygon.notches.insert(target, list);
-                        }
-                    }
-                }
-                // A required length of the whole boundary is shared between the halves in
-                // proportion to their lengths: their sum is the same specification.
-                if let Some(target) = polygon.target_lengths.remove(&edge) {
-                    let whole = left_len + right_len;
-                    polygon
-                        .target_lengths
-                        .insert(edge.clone(), target * left_len / whole);
-                    polygon
-                        .target_lengths
-                        .insert(name.clone(), target * right_len / whole);
-                }
-                (
-                    index + 1,
-                    name,
-                    current,
-                    left_len,
-                    right_len,
-                    parameter,
-                    controls.is_some(),
-                    moved_notches,
-                )
+                crate::garment::lines2d::extended_end(polygon, &line, at_start)?
             };
-            normalize(p);
-            if sewn {
-                // Each seam on the boundary sews the same material, now on two boundaries.
-                let f = left_len / current;
-                let pieces = [
-                    Piece::to([0., f], &edge, [0., 1.]),
-                    Piece::to([f, 1.], &name, [0., 1.]),
-                ];
-                let done = rewrite::remap_boundary(
-                    &mut template.seams,
-                    &panel,
-                    &edge,
-                    &pieces,
-                    &|r| sewn_edit::ref_length(source, r),
-                    &sewn_edit::part_id,
-                )?;
-                sewn_edit::carry_seam_data(&mut template, &done)?;
-            }
-            if let Some(grading) = template.grading.as_mut() {
-                apply_grading::rules_after_split(
-                    grading, &panel, &before, &edge, &name, parameter, curved,
-                )?;
-                apply_grading::remap_notch_rules(grading, &panel, |e, at| {
-                    moved_notch(&moved_notches, &edge, e, at).or_else(|| {
-                        (e == edge).then(|| {
-                            let along = at * current;
-                            if along < left_len {
-                                (edge.clone(), along / left_len)
-                            } else {
-                                (name.clone(), (along - left_len) / right_len)
-                            }
-                        })
-                    })
-                });
-            }
-            sewn_edit::split_measurements(&mut template, &panel, &edge, &name);
+            let index = apply_split_boundary(
+                source,
+                &mut template,
+                &panel,
+                &edge,
+                at_m,
+                Some((&line, at_start, pre_split_extended_end)),
+            )?;
             selected = Some(panel);
             new_point = Some(index);
         }
@@ -6313,6 +6312,200 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
         selected,
         new_point,
     })
+}
+
+/// Shared boundary-splitting implementation for [`Command::SplitBoundary`] and atomic
+/// [`Command::CutAndExtend`]. When `extend_line` is `Some((line, at_start, pre_split_extended_end))`,
+/// enforces the `<= 2 * FLATNESS_M` proximity bound before `normalize`, reads `polygon.points[new_index]`
+/// *after* `normalize`, and snaps the extended internal-line endpoint bit-for-bit to it.
+fn apply_split_boundary(
+    source: &GarmentTemplate,
+    template: &mut GarmentTemplate,
+    panel: &str,
+    edge: &str,
+    at_m: f64,
+    extend_line: Option<(&str, bool, DVec2)>,
+) -> Result<usize, String> {
+    if !at_m.is_finite() || at_m <= 0. {
+        return Err("Insert position must be a positive finite length".into());
+    }
+    let sewn = seam_uses(template, panel, edge);
+    // The split re-anchors the outline: fix every board origin first, so a piece laid
+    // out automatically does not jump to the board's origin.
+    freeze_layouts(template);
+    let p = template
+        .panels
+        .iter_mut()
+        .find(|p| p.id == panel)
+        .ok_or("Panel not found")?;
+    let before = p
+        .polygon
+        .clone()
+        .ok_or("This panel has no editable contour")?;
+    let (new_index, name, current, left_len, right_len, parameter, curved, moved_notches) = {
+        let polygon = p.polygon.as_mut().expect("cloned above");
+        let index = polygon
+            .edges
+            .iter()
+            .position(|name| name == edge)
+            .ok_or("Boundary not found")?;
+        let current = edge_length(polygon, edge)?;
+        if at_m >= current {
+            return Err("Insert position is beyond the boundary".into());
+        }
+        if polygon.notches.get(edge).is_some_and(|notches| {
+            notches
+                .iter()
+                .any(|notch| (notch.at * current - at_m).abs() < markings::end_clearance(notch))
+        }) {
+            return Err(
+                "Split would place a notch within 1 mm of a boundary end or inside its V span; move or remove it first"
+                    .into(),
+            );
+        }
+        let count = polygon.points.len();
+        let a = polygon.points[index];
+        let b = polygon.points[(index + 1) % count];
+        let controls = polygon.curves.get(edge).copied();
+        let (point, first, second, parameter) = match controls {
+            // Any cubic parameter splits the outline exactly; the point
+            // is placed at the requested material arclength.
+            Some([c1, c2]) => {
+                let cubic = [a, c1, c2, b];
+                let parameter = parameter_at_arclength(cubic, at_m)?;
+                let (mut left, mut right) = split_cubic(cubic, parameter);
+                // The halves are flattened separately, which moves their sampled
+                // length by up to some hundredths of a millimetre. On a sewn curve,
+                // nudge one half's outer handle (the joint keeps its tangent) until
+                // both add up to the sewn length again.
+                if sewn {
+                    (left, right) = sewn_edit::match_split_length(left, right, current)
+                        .ok_or(
+                            "This curve cannot be split there without changing its sewn length; split it a little further along",
+                        )?;
+                }
+                (left[3], [left[1], left[2]], [right[1], right[2]], parameter)
+            }
+            None => {
+                let t = at_m / current;
+                (a.lerp(b, t), [DVec2::ZERO; 2], [DVec2::ZERO; 2], t)
+            }
+        };
+        let new_index = index + 1;
+        polygon.points.insert(new_index, point);
+        if let Some((_, _, pre_split_extended_end)) = extend_line
+            && polygon.points[new_index].distance(pre_split_extended_end)
+                > 2.0 * crate::garment::curves::FLATNESS_M
+        {
+            return Err("The split point does not match where the line reaches the outline".into());
+        }
+        let name = split_edge_name(&polygon.edges, edge);
+        polygon.edges.insert(new_index, name.clone());
+        if controls.is_some() {
+            polygon.curves.insert(edge.to_string(), first);
+            polygon.curves.insert(name.clone(), second);
+        }
+        // Carry draft markings across the split. The two halves are the
+        // same physical boundary, so the allowance applies to both, and
+        // each notch keeps its material arclength position.
+        if let Some(width) = polygon.seam_allowances.get(edge).copied() {
+            polygon.seam_allowances.insert(name.clone(), width);
+        }
+        // The halves' actual sampled lengths, not the requested split length, so a
+        // curved-edge notch keeps its material arclength position.
+        let left_len = edge_length(polygon, edge)?;
+        let right_len = edge_length(polygon, &name)?;
+        let mut moved_notches = vec![];
+        if let Some(notches) = polygon.notches.remove(edge) {
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            for mut notch in notches {
+                let old = notch.at;
+                let along = notch.at * current;
+                if along < left_len {
+                    notch.at = along / left_len;
+                    moved_notches.push((old, edge.to_string(), notch.at));
+                    left.push(notch);
+                } else {
+                    notch.at = (along - left_len) / right_len;
+                    moved_notches.push((old, name.clone(), notch.at));
+                    right.push(notch);
+                }
+            }
+            for (target, list) in [(edge.to_string(), left), (name.clone(), right)] {
+                if !list.is_empty() {
+                    polygon.notches.insert(target, list);
+                }
+            }
+        }
+        // A required length of the whole boundary is shared between the halves in
+        // proportion to their lengths: their sum is the same specification.
+        if let Some(target) = polygon.target_lengths.remove(edge) {
+            let whole = left_len + right_len;
+            polygon
+                .target_lengths
+                .insert(edge.to_string(), target * left_len / whole);
+            polygon
+                .target_lengths
+                .insert(name.clone(), target * right_len / whole);
+        }
+        (
+            new_index,
+            name,
+            current,
+            left_len,
+            right_len,
+            parameter,
+            controls.is_some(),
+            moved_notches,
+        )
+    };
+    normalize(p);
+    if let Some((line, at_start, _)) = extend_line {
+        let polygon = p.polygon.as_mut().expect("cloned above");
+        let p_split = polygon.points[new_index];
+        let l = polygon
+            .lines
+            .iter_mut()
+            .find(|l| l.id == line)
+            .ok_or("Internal line not found")?;
+        let k = if at_start { 0 } else { l.points.len() - 1 };
+        l.points[k] = p_split;
+        l.samples()?;
+    }
+    if sewn {
+        // Each seam on the boundary sews the same material, now on two boundaries.
+        let f = left_len / current;
+        let pieces = [
+            Piece::to([0., f], edge, [0., 1.]),
+            Piece::to([f, 1.], &name, [0., 1.]),
+        ];
+        let done = rewrite::remap_boundary(
+            &mut template.seams,
+            panel,
+            edge,
+            &pieces,
+            &|r| sewn_edit::ref_length(source, r),
+            &sewn_edit::part_id,
+        )?;
+        sewn_edit::carry_seam_data(template, &done)?;
+    }
+    if let Some(grading) = template.grading.as_mut() {
+        apply_grading::rules_after_split(grading, panel, &before, edge, &name, parameter, curved)?;
+        apply_grading::remap_notch_rules(grading, panel, |e, at| {
+            moved_notch(&moved_notches, edge, e, at).or_else(|| {
+                (e == edge).then(|| {
+                    let along = at * current;
+                    if along < left_len {
+                        (edge.to_string(), along / left_len)
+                    } else {
+                        (name.clone(), (along - left_len) / right_len)
+                    }
+                })
+            })
+        });
+    }
+    sewn_edit::split_measurements(template, panel, edge, &name);
+    Ok(new_index)
 }
 
 /// Rigid rotation around a material-space pivot. Rest UV and area never change.

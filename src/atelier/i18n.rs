@@ -1073,6 +1073,10 @@ const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "{} of {} seams differ by more than 1 mm: {}",
         "{} de {} costuras difieren en más de 1 mm: {}",
     ),
+    (
+        "Line prolonged to {}, with a new point there",
+        "Línea prolongada hasta {}, con un punto nuevo allí",
+    ),
 ];
 
 /// The values `text` puts where `template` has `{}`, when it fits the template.
@@ -1117,8 +1121,11 @@ fn status_direct(language: Language, text: &str) -> Option<String> {
         return None;
     }
     for (template, translation) in STATUS_TEMPLATES {
+        let spanish_boundary = |v: &str| boundary_display_name(Language::Spanish, v);
         let value_fn: &dyn Fn(&str) -> String = if *template == "AI agent ({}): {}" {
             &spanish_agent_value
+        } else if *template == "Line prolonged to {}, with a new point there" {
+            &spanish_boundary
         } else {
             &counted_nouns
         };
@@ -7626,5 +7633,134 @@ mod tests {
                 "ZH lacks CJK chars for {key:?}: {zh:?}"
             );
         }
+    }
+
+    #[test]
+    fn hostile_b4_20_step4_commands_and_ui_strings_translated_in_en_es_zh() {
+        use fashioncraft::authoring::{Command, SpreadSide};
+        use fashioncraft::garment::pleats::PleatKind;
+        let commands = [
+            Command::CutAndExtend {
+                panel: "p".into(),
+                line: "l".into(),
+                at_start: true,
+                edge: "e".into(),
+                at_m: 0.1,
+            },
+            Command::OffsetAsLines {
+                panel: "p".into(),
+                path: Some("e".into()),
+                count: 1,
+                distance_m: 0.02,
+                reverse: false,
+                extend: false,
+            },
+            Command::PerpendicularLine {
+                panel: "p".into(),
+                path: "e".into(),
+                at_m: 0.1,
+                angle_degrees: 90.0,
+                length_m: None,
+                reverse: false,
+            },
+            Command::ExtendLine {
+                panel: "p".into(),
+                line: "l".into(),
+                at_start: true,
+            },
+            Command::SplitLine {
+                panel: "p".into(),
+                line: "l".into(),
+                point: 1,
+            },
+            Command::TrimLine {
+                panel: "p".into(),
+                line: "l".into(),
+                segment: 0,
+            },
+            Command::AddPleats {
+                panel: "p".into(),
+                edge: "e".into(),
+                count: 2,
+                depth_m: 0.02,
+                kind: PleatKind::Knife,
+                tack: false,
+            },
+            Command::TackPleats {
+                panel: "p".into(),
+                group: "pleats_1".into(),
+            },
+            Command::CutAndSew {
+                panel: "p".into(),
+                line: "l".into(),
+            },
+            Command::SlashSpread {
+                panel: "p".into(),
+                line: "l".into(),
+                degrees: 15.0,
+                side: SpreadSide::Both,
+            },
+            Command::MergeAlongSeam { seam: "s".into() },
+            Command::Unfold {
+                panel: "p".into(),
+                edge: "e".into(),
+            },
+            Command::ReplaceOutline {
+                panel: "p".into(),
+                line: "l".into(),
+            },
+        ];
+        for cmd in &commands {
+            let name = cmd.name();
+            assert!(!name.is_empty());
+            assert_eq!(tr(Language::English, name), name);
+            let es = tr(Language::Spanish, name);
+            assert!(
+                !es.is_empty() && es != name,
+                "untranslated ES cmd: {name:?}"
+            );
+            let zh = tr(Language::Chinese, name);
+            assert!(
+                !zh.is_empty() && zh != name && zh != es,
+                "untranslated ZH cmd: {name:?} -> {zh:?}"
+            );
+            assert!(
+                zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "ZH lacks CJK chars for cmd {name:?}: {zh:?}"
+            );
+        }
+        for key in [
+            "Cut and extend",
+            "Extend line to outline",
+            "Cut and extend: prolong the selected line to the outline and add a point there",
+        ] {
+            let es = tr(Language::Spanish, key);
+            assert!(!es.is_empty() && es != key, "untranslated ES UI: {key:?}");
+            let zh = tr(Language::Chinese, key);
+            assert!(
+                !zh.is_empty() && zh != key && zh != es,
+                "untranslated ZH UI: {key:?} -> {zh:?}"
+            );
+            assert!(
+                zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "ZH lacks CJK chars for UI {key:?}: {zh:?}"
+            );
+        }
+        let sample_status = "Line prolonged to shoulder-right, with a new point there";
+        let es_status = status(Language::Spanish, sample_status);
+        let zh_status = status(Language::Chinese, sample_status);
+        assert_ne!(es_status, sample_status);
+        assert_ne!(zh_status, sample_status);
+        assert!(
+            !es_status.contains("shoulder-right"),
+            "ES status did not localize edge name: {es_status}"
+        );
+        assert!(
+            !zh_status.contains("shoulder-right")
+                && zh_status
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "ZH status did not localize edge name: {zh_status}"
+        );
     }
 }

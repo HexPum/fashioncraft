@@ -2122,18 +2122,26 @@ pub fn add_trim(template: &GarmentTemplate, args: &Value) -> Result<Build, Strin
             let mut paths = Vec::new();
             for k in 0..count {
                 let d = offset + k as f64 * spacing;
-                let path = lines2d::offset_lines(polygon, edge, 1, d, false, false)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut lines| lines.pop().ok_or_else(|| "no line".to_owned()))
-                    .map_err(|e| {
-                        format!(
-                            "{} cm inside {}.{edge} there is no room for the {} ({e}): use a \
+                let path = lines2d::offset_lines_with_inset(
+                    polygon,
+                    edge,
+                    1,
+                    d,
+                    false,
+                    false,
+                    lines2d::OUTLINE_GAP_M,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|mut lines| lines.pop().ok_or_else(|| "no line".to_owned()))
+                .map_err(|e| {
+                    format!(
+                        "{} cm inside {}.{edge} there is no room for the {} ({e}): use a \
                              smaller offset_cm or spacing_cm",
-                            cm(d),
-                            panel.id,
-                            name
-                        )
-                    })?;
+                        cm(d),
+                        panel.id,
+                        name
+                    )
+                })?;
                 paths.push(path);
             }
             let plural = if count == 1 { "" } else { "s" };

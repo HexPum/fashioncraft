@@ -7,6 +7,7 @@ pub(super) fn check_command(t: &GarmentTemplate, c: &Command) -> Result<(), Stri
     let blocked = match c {
         Command::LinkedMirror { panel, .. }
         | Command::SplitBoundary { panel, .. }
+        | Command::CutAndExtend { panel, .. }
         | Command::RemovePoint { panel, .. }
         | Command::Mirror {
             panel,

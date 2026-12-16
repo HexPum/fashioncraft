@@ -4239,9 +4239,6 @@ pub(super) fn chinese(text: &str) -> Option<&'static str> {
         "Ruffle created with ease · adjust its 3D placement before simulation" => {
             "已创建带余量的荷叶边 · 模拟前请调整其 3D 摆放"
         }
-        "Line prolonged to {edge}, with a new point there" => {
-            "线已延长到 {}，并在该处添加了一个新点"
-        }
         "{count} pieces saved in {}, grade rules in {}" => {
             "已将 {} 个裁片保存到 {}，放码规则保存到 {}"
         }
@@ -5260,6 +5257,10 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "已添加 {} · 各点保持原位",
     ),
     (
+        "Line prolonged to {}, with a new point there",
+        "线已延长到 {}，并在该处添加了一个新点",
+    ),
+    (
         "Exported {} rigged, with the take as an animation",
         "已导出 {}（绑定骨架，含录制的动画）",
     ),
@@ -5482,10 +5483,6 @@ pub(super) const TEMPLATES: &[(&str, &str)] = &[
     (
         "{n} of {total} seams differ by more than 1 mm: {}",
         "有 {} 条缝线（共 {} 条）相差超过 1 mm：{}",
-    ),
-    (
-        "Line prolonged to {edge}, with a new point there",
-        "线已延长到 {}，并在该处添加了一个新点",
     ),
     (
         "{what} deactivated · other cloth passes through",

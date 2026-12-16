@@ -3,8 +3,7 @@
 use fashioncraft::{
     authoring::{self, Command},
     garment::{
-        GarmentTemplate, domain,
-        lines2d::{self, OUTLINE_GAP_M},
+        GarmentTemplate, domain, lines2d,
         meshing::MeshingSettings,
         polygon::PolygonPattern,
         presets::{self, GarmentKind},
@@ -64,9 +63,9 @@ fn boundary_offsets_run_parallel_into_the_piece() {
             line.iter().all(|p| (p.y - v).abs() < 1e-12),
             "{v} into the piece"
         );
-        // Same extent as the boundary, stopping just short of the sides.
-        assert!((line[0].x - OUTLINE_GAP_M).abs() < 1e-9);
-        assert!((line[1].x - (0.4 - OUTLINE_GAP_M)).abs() < 1e-9);
+        // Same extent as the boundary, reaching the sides at zero gap.
+        assert!(line[0].x.abs() < 1e-9);
+        assert!((line[1].x - 0.4).abs() < 1e-9);
     }
     // The other side is outside the piece.
     assert!(lines2d::offset_lines(polygon(&t), &top, 1, 0.05, true, false).is_err());
@@ -109,7 +108,7 @@ fn slanted_offsets_are_cut_or_extended_at_the_outline() {
     let line = &extended[0];
     for end in [line[0], *line.last().unwrap()] {
         let d = distance_to_outline(end);
-        assert!((d - OUTLINE_GAP_M).abs() < 2e-4, "ends at the outline: {d}");
+        assert!(d < 1e-9, "ends at the outline: {d}");
     }
     // Every point is 40 mm from the slanted side.
     let (a, b) = (DVec2::new(0., 0.26), DVec2::new(0.03, 0.));
@@ -164,23 +163,20 @@ fn perpendicular_lines_leave_the_boundary_at_the_angle() {
     let t = rectangle();
     let top = edge(&t, [0., 0.], [0.4, 0.]);
     let p = polygon(&t);
-    // From the middle, straight across to the bottom.
+    // From the middle, straight across to the bottom at zero gap.
     let [a, b] = lines2d::perpendicular_line(p, &top, 0.2, 90., None, false).unwrap();
-    assert!((a - DVec2::new(0.2, OUTLINE_GAP_M)).length() < 1e-9);
-    assert!((b - DVec2::new(0.2, 0.3 - OUTLINE_GAP_M)).length() < 1e-9);
+    assert!((a - DVec2::new(0.2, 0.0)).length() < 1e-9);
+    assert!((b - DVec2::new(0.2, 0.3)).length() < 1e-9);
     // A fixed length.
     let [_, b] = lines2d::perpendicular_line(p, &top, 0.1, 90., Some(0.1), false).unwrap();
-    assert!((b.y - (OUTLINE_GAP_M + 0.1)).abs() < 1e-9);
+    assert!((b.y - 0.1).abs() < 1e-9);
     // 45° leans towards the boundary's end and stops at the first side it meets.
     let [a, b] = lines2d::perpendicular_line(p, &top, 0.3, 45., None, false).unwrap();
     let d = (b - a).normalize();
     assert!((d - DVec2::new(1., 1.).normalize()).length() < 1e-9);
-    // The gap is measured along the line, so across the side it is gap·cos 45°.
+    // Zero gap: meets the right side directly at x = 0.4.
     let across = 0.4 - b.x;
-    assert!(
-        (across - OUTLINE_GAP_M * 0.5_f64.sqrt()).abs() < 1e-9,
-        "{b}"
-    );
+    assert!(across.abs() < 1e-9, "{b}");
     // Too long, outside the boundary or a flat angle are refused.
     assert!(lines2d::perpendicular_line(p, &top, 0.2, 90., Some(0.5), false).is_err());
     assert!(lines2d::perpendicular_line(p, &top, 0.5, 90., None, false).is_err());
@@ -199,7 +195,7 @@ fn perpendicular_lines_leave_the_boundary_at_the_angle() {
     .unwrap();
     assert_eq!(polygon(&edit.template).lines.len(), 1);
 
-    // An internal line in the way stops it, just short, since lines may not cross.
+    // An internal line in the way is crossed straight through to the bottom outline.
     let bottom = edge(&t, [0.4, 0.3], [0., 0.3]);
     let with_line = authoring::apply(
         &t,
@@ -217,7 +213,7 @@ fn perpendicular_lines_leave_the_boundary_at_the_angle() {
     let top = edge(&with_line, [0., 0.], [0.4, 0.]);
     let [_, b] =
         lines2d::perpendicular_line(polygon(&with_line), &top, 0.2, 90., None, false).unwrap();
-    assert!((b.y - (0.2 - OUTLINE_GAP_M)).abs() < 1e-9, "{b}");
+    assert!((b.y - 0.3).abs() < 1e-9, "{b}");
     let edit = authoring::apply(
         &with_line,
         Command::PerpendicularLine {

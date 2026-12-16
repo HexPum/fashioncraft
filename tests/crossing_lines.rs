@@ -5503,3 +5503,6 @@ fn degenerate_triangle_error_names_incident_lines() {
 
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;
+
+#[path = "support/crossing_lines_step4.rs"]
+mod step4;

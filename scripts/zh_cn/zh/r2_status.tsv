@@ -34,7 +34,7 @@ extra	Recovery opened · Save As to keep it	恢复快照已打开 · “另存�
 extra	Project opened	项目已打开
 extra	Internal line created · Sew to a boundary or add a ruffle in the inspector	内部线已创建 · 可在属性面板中把它缝合到边界，或添加荷叶边
 extra	Ruffle created with ease · adjust its 3D placement before simulation	已创建带余量的荷叶边 · 模拟前请调整其 3D 摆放
-extra	Line prolonged to {edge}, with a new point there	线已延长到 {}，并在该处添加了一个新点
+status	Line prolonged to {}, with a new point there	线已延长到 {}，并在该处添加了一个新点
 extra	{count} pieces saved in {}, grade rules in {}	已将 {} 个裁片保存到 {}，放码规则保存到 {}
 extra	{count} pieces saved in {}	已将 {} 个裁片保存到 {}
 extra	Eyedropper: click a piece in the 3D view	吸管：在 3D 视图中单击一个裁片

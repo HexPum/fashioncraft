@@ -5,7 +5,6 @@ use fashioncraft::{
     garment::{
         GarmentTemplate,
         domain::InternalLine,
-        lines2d::OUTLINE_GAP_M,
         meshing::MeshingSettings,
         presets::{self, GarmentKind},
         shapes::Primitive,
@@ -92,12 +91,8 @@ fn both_ends_reach_the_outline_just_short_of_it() {
     }
     let l = line(&t2, "waist");
     let width = 0.3;
-    assert!(
-        (l.points[0].x - (lo.x + OUTLINE_GAP_M)).abs() < 1e-9,
-        "{:?}",
-        l.points
-    );
-    assert!((l.points[1].x - (lo.x + width - OUTLINE_GAP_M)).abs() < 1e-9);
+    assert!((l.points[0].x - lo.x).abs() < 1e-9, "{:?}", l.points);
+    assert!((l.points[1].x - (lo.x + width)).abs() < 1e-9);
     assert!(
         (l.points[0].y - l.points[1].y).abs() < 1e-12,
         "still straight"
@@ -133,10 +128,9 @@ fn a_line_is_split_at_an_inner_point() {
     .template;
     let first = line(&t2, "zigzag");
     let second = line(&t2, "zigzag_2");
-    let half_gap = OUTLINE_GAP_M / 2.;
     assert_eq!(first.points[0], before.points[0]);
-    assert!((first.points[1].distance(before.points[1]) - half_gap).abs() < 1e-12);
-    assert!((second.points[0].distance(before.points[1]) - half_gap).abs() < 1e-12);
+    assert!(first.points[1].distance(before.points[1]) < 1e-12);
+    assert!(second.points[0].distance(before.points[1]) < 1e-12);
     assert_eq!(second.points[1], before.points[2]);
     assert_eq!(
         first.points.len() + second.points.len(),

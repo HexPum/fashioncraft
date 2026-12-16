@@ -760,9 +760,8 @@ impl Atelier {
 
     /// 2D Pattern › Edit › Cut and extend: the selected open internal line prolonged from the
     /// end nearer the outline until it reaches it, and a point added to the outline there, so
-    /// the piece can later be cut or sewn at that point.
+    /// the piece can later be cut or sewn at that point — in a single atomic transaction.
     pub(super) fn cut_and_extend_selected(&mut self) -> Result<(), String> {
-        use fashioncraft::garment::lines2d;
         let (panel, line) = self
             .selected_internal_line()
             .ok_or("Select an open internal line on the board first")?;
@@ -774,67 +773,249 @@ impl Atelier {
             .find(|p| p.id == panel)
             .and_then(|p| p.polygon.clone())
             .ok_or("The piece has no outline")?;
-        // The end that reaches the outline soonest.
-        let current = |at_start: bool| {
-            let l = polygon.lines.iter().find(|l| l.id == line)?;
-            if at_start {
-                l.points.first().copied()
-            } else {
-                l.points.last().copied()
-            }
-        };
-        let reach = |at_start: bool| {
-            let to = lines2d::extended_end(&polygon, &line, at_start).ok()?;
-            Some((to.distance(current(at_start)?), to, at_start))
-        };
-        let (_, end, at_start) = [reach(true), reach(false)]
-            .into_iter()
-            .flatten()
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .ok_or("Neither end of this line can be prolonged")?;
-        // The outline segment the prolonged end meets, and how far along it.
-        let mut nearest: Option<(f64, String, f64)> = None;
-        for edge in &polygon.edges {
-            let Ok(path) = lines2d::path(&polygon, edge) else {
-                continue;
-            };
-            let mut along = 0.;
-            for w in path.points.windows(2) {
-                let d = w[1] - w[0];
-                let length = d.length();
-                if length < 1e-12 {
-                    continue;
-                }
-                let t = ((end - w[0]).dot(d) / (length * length)).clamp(0., 1.);
-                let distance = (w[0] + d * t).distance(end);
-                if nearest.as_ref().is_none_or(|n| distance < n.0) {
-                    nearest = Some((distance, edge.clone(), along + t * length));
-                }
-                along += length;
-            }
-        }
-        let (distance, edge, at_m) = nearest.ok_or("The piece has no outline")?;
-        if distance > 0.002 {
-            return Err("This line reaches another internal line, not the outline; use Extend line to outline".into());
-        }
-        if !self.edit(Command::ExtendLine {
-            panel: panel.clone(),
-            line: line.clone(),
-            at_start,
-        }) {
-            return Err(self.status.clone());
-        }
-        if !self.edit(Command::SplitBoundary {
+        let (at_start, edge, at_m) = resolve_cut_and_extend_target(&polygon, &line)?;
+        if !self.edit(Command::CutAndExtend {
             panel,
+            line,
+            at_start,
             edge: edge.clone(),
             at_m,
         }) {
-            return Err(format!(
-                "The line reaches the outline, but no point could be added on {edge}: {}",
-                self.status
-            ));
+            return Err(self.status.clone());
         }
         self.status = format!("Line prolonged to {edge}, with a new point there");
         Ok(())
+    }
+}
+
+/// Choose the end of internal line `line` that reaches an obstacle soonest and resolve the outer
+/// outline segment `(at_start, edge, at_m)` it meets, refusing ends that stop on another internal
+/// line or hole rim (`> 2 mm` from `polygon.edges`).
+pub(super) fn resolve_cut_and_extend_target(
+    polygon: &fashioncraft::garment::polygon::PolygonPattern,
+    line: &str,
+) -> Result<(bool, String, f64), String> {
+    use fashioncraft::garment::lines2d;
+    let current = |at_start: bool| {
+        let l = polygon.lines.iter().find(|l| l.id == line)?;
+        if at_start {
+            l.points.first().copied()
+        } else {
+            l.points.last().copied()
+        }
+    };
+    let reach = |at_start: bool| {
+        let to = lines2d::extended_end(polygon, line, at_start).ok()?;
+        Some((to.distance(current(at_start)?), to, at_start))
+    };
+    let (_, end, at_start) = [reach(true), reach(false)]
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .ok_or("Neither end of this line can be prolonged")?;
+    // The outline segment the prolonged end meets, and how far along it.
+    let mut nearest: Option<(f64, String, f64)> = None;
+    for edge in &polygon.edges {
+        let Ok(path) = lines2d::path(polygon, edge) else {
+            continue;
+        };
+        let mut along = 0.;
+        for w in path.points.windows(2) {
+            let d = w[1] - w[0];
+            let length = d.length();
+            if length < 1e-12 {
+                continue;
+            }
+            let t = ((end - w[0]).dot(d) / (length * length)).clamp(0., 1.);
+            let distance = (w[0] + d * t).distance(end);
+            if nearest.as_ref().is_none_or(|n| distance < n.0) {
+                nearest = Some((distance, edge.clone(), along + t * length));
+            }
+            along += length;
+        }
+    }
+    let (distance, edge, at_m) = nearest.ok_or("The piece has no outline")?;
+    if distance > 0.002 {
+        return Err(
+            "This line reaches another internal line, not the outline; use Extend line to outline"
+                .into(),
+        );
+    }
+    Ok((at_start, edge, at_m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fashioncraft::{
+        authoring::History,
+        garment::{
+            domain::{Hole, InternalLine},
+            presets::{self, GarmentKind},
+        },
+    };
+
+    fn concave_top_panel() -> fashioncraft::garment::GarmentTemplate {
+        let mut t = authoring::apply(
+            &presets::basic(GarmentKind::Tshirt, 0),
+            Command::Polygon {
+                points: vec![
+                    DVec2::new(0.0, 0.0),
+                    DVec2::new(0.40, 0.0),
+                    DVec2::new(0.40, 0.30),
+                    DVec2::new(0.0, 0.30),
+                ],
+                tangents: vec![DVec2::ZERO; 4],
+                meshing: MeshingSettings {
+                    target_edge_m: 0.025,
+                    ..Default::default()
+                },
+                fabric: "woven-reference".into(),
+                replace: true,
+            },
+        )
+        .unwrap()
+        .template;
+        let poly = t.panels[0].polygon.as_mut().unwrap();
+        poly.edges = vec!["e_y0".into(), "e_xw".into(), "e_yh".into(), "e_x0".into()];
+        poly.curves.insert(
+            "e_y0".into(),
+            [DVec2::new(0.13, 0.00024), DVec2::new(0.27, 0.00024)],
+        );
+        t
+    }
+
+    #[test]
+    fn drafting_cut_and_extend_target_chooses_nearer_concave_end_and_single_history_entry() {
+        let mut t = concave_top_panel();
+        let panel_id = t.panels[0].id.clone();
+        t.panels[0]
+            .polygon
+            .as_mut()
+            .unwrap()
+            .lines
+            .push(InternalLine {
+                id: "L_asym".into(),
+                points: vec![DVec2::new(0.20, 0.03), DVec2::new(0.20, 0.22)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+        let before_bytes = serde_json::to_vec(&t).unwrap();
+        let poly = t.panels[0].polygon.as_ref().unwrap();
+        let expected_at_m = authoring::edge_length(poly, "e_y0").unwrap() * 0.5;
+        let (at_start, edge, at_m) = resolve_cut_and_extend_target(poly, "L_asym").unwrap();
+        assert!(at_start);
+        assert_eq!(edge, "e_y0");
+        assert!((at_m - expected_at_m).abs() < 1e-12);
+
+        let mut history = History::default();
+        let cmd = Command::CutAndExtend {
+            panel: panel_id,
+            line: "L_asym".into(),
+            at_start,
+            edge,
+            at_m,
+        };
+        history.record_named(t.clone(), cmd.name());
+        let edit = authoring::apply(&t, cmd).unwrap();
+        assert_eq!(history.done().collect::<Vec<_>>(), vec!["Cut and extend"]);
+        let undone = history.restore(&edit.template, false).unwrap();
+        assert_eq!(serde_json::to_vec(&undone.template).unwrap(), before_bytes);
+    }
+
+    #[test]
+    fn drafting_cut_and_extend_target_refuses_internal_line_and_hole_rim_obstacles() {
+        // (i) Boxed between two horizontal internal lines > 2 mm from the outline.
+        let mut t_box = concave_top_panel();
+        let panel_id = t_box.panels[0].id.clone();
+        {
+            let poly = t_box.panels[0].polygon.as_mut().unwrap();
+            poly.curves.clear();
+            poly.lines.push(InternalLine {
+                id: "bar_top".into(),
+                points: vec![DVec2::new(0.05, 0.04), DVec2::new(0.35, 0.04)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            poly.lines.push(InternalLine {
+                id: "bar_bot".into(),
+                points: vec![DVec2::new(0.05, 0.26), DVec2::new(0.35, 0.26)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            poly.lines.push(InternalLine {
+                id: "L_boxed".into(),
+                points: vec![DVec2::new(0.20, 0.08), DVec2::new(0.20, 0.22)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+        }
+        let err =
+            resolve_cut_and_extend_target(t_box.panels[0].polygon.as_ref().unwrap(), "L_boxed")
+                .unwrap_err();
+        assert_eq!(
+            err,
+            "This line reaches another internal line, not the outline; use Extend line to outline"
+        );
+        assert!(
+            authoring::apply(
+                &t_box,
+                Command::CutAndExtend {
+                    panel: panel_id.clone(),
+                    line: "L_boxed".into(),
+                    at_start: true,
+                    edge: "e_y0".into(),
+                    at_m: 0.20,
+                }
+            )
+            .is_err()
+        );
+
+        // (ii) Nearer end stops on a clockwise Hole rim > 2 mm from outer edges.
+        let mut t_hole = concave_top_panel();
+        {
+            let poly = t_hole.panels[0].polygon.as_mut().unwrap();
+            poly.curves.clear();
+            poly.holes.push(Hole {
+                points: vec![
+                    DVec2::new(0.14, 0.05),
+                    DVec2::new(0.14, 0.12),
+                    DVec2::new(0.26, 0.12),
+                    DVec2::new(0.26, 0.05),
+                ],
+                edges: vec!["h_l".into(), "h_b".into(), "h_r".into(), "h_t".into()],
+            });
+            poly.lines.push(InternalLine {
+                id: "L_hole_hit".into(),
+                points: vec![DVec2::new(0.20, 0.14), DVec2::new(0.20, 0.24)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+        }
+        let err =
+            resolve_cut_and_extend_target(t_hole.panels[0].polygon.as_ref().unwrap(), "L_hole_hit")
+                .unwrap_err();
+        assert_eq!(
+            err,
+            "This line reaches another internal line, not the outline; use Extend line to outline"
+        );
+        assert!(
+            authoring::apply(
+                &t_hole,
+                Command::CutAndExtend {
+                    panel: panel_id,
+                    line: "L_hole_hit".into(),
+                    at_start: true,
+                    edge: "e_y0".into(),
+                    at_m: 0.20,
+                }
+            )
+            .is_err()
+        );
     }
 }
