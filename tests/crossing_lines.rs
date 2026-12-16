@@ -5144,5 +5144,281 @@ fn ogc_refused_probe_rescue_coverage() {
     assert_eq!(unsnapped_reflex_fb_count, 6);
 }
 
+#[test]
+fn arrangement_slit_and_narrow_slot_hole_do_not_refine_empty_space() {
+    let mat = Material::default();
+    let ms = MeshingSettings::default();
+
+    let min_edge_m = |mesh: &fashioncraft::model::Mesh| -> f64 {
+        mesh.triangles
+            .iter()
+            .flat_map(|t| {
+                let [a, b, c] = t.vertices;
+                [(a, b), (b, c), (c, a)]
+            })
+            .map(|(u, v)| mesh.uv[u].distance(mesh.uv[v]))
+            .fold(f64::INFINITY, f64::min)
+    };
+
+    // Baseline: 0.40 x 0.30 m panel without slit, with an outline-touching internal line
+    // (taking the arrangement path).
+    let mut base_poly = rect_poly(0.40, 0.30, ms.clone());
+    base_poly.lines.push(InternalLine {
+        id: "guide".into(),
+        points: vec![DVec2::new(0.0, 0.17), DVec2::new(0.40, 0.17)],
+        tangents: vec![DVec2::ZERO; 2],
+        closed: false,
+        group: None,
+    });
+    assert_eq!(base_poly.domain_validation_kind().unwrap(), "arranged");
+    let base_built = base_poly.build(&mat).expect("baseline arranged builds");
+    let base_verts = base_built.mesh.uv.len();
+    eprintln!(
+        "SLIT_TABLE baseline_no_slit_arranged: verts={} tris={} min_edge_mm={:.4}",
+        base_verts,
+        base_built.mesh.triangles.len(),
+        min_edge_m(&base_built.mesh) * 1e3
+    );
+
+    let mut overrefined: Vec<String> = Vec::new();
+    let max_allowed_verts = (base_verts as f64 * 1.5).ceil() as usize;
+
+    // 1. V slit 120 mm deep cut in from top edge (y = 0.30 -> 0.18), widths {0.2, 1.0, 3.0, 10.0} mm,
+    //    with an outline-touching horizontal internal line 10 mm below the tip (y = 0.17) AND
+    //    also tested with a crossing pair below the tip so both arrangement cases are verified.
+    for width_mm in [0.2_f64, 1.0, 3.0, 10.0] {
+        let half_w = 0.5 * width_mm * 1e-3;
+        let slit_poly = |lines: Vec<InternalLine>| PolygonPattern {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.40, 0.0),
+                DVec2::new(0.40, 0.30),
+                DVec2::new(0.20 + half_w, 0.30),
+                DVec2::new(0.20, 0.18),
+                DVec2::new(0.20 - half_w, 0.30),
+                DVec2::new(0.0, 0.30),
+            ],
+            edges: vec![
+                "bottom".into(),
+                "right".into(),
+                "top_r".into(),
+                "slit_r".into(),
+                "slit_l".into(),
+                "top_l".into(),
+                "left".into(),
+            ],
+            subdivisions: 0,
+            meshing: Some(ms.clone()),
+            curves: BTreeMap::new(),
+            holes: vec![],
+            lines,
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+
+        // 1a. Outline-touching internal line (arrangement path)
+        let p_touch = slit_poly(vec![InternalLine {
+            id: "guide".into(),
+            points: vec![DVec2::new(0.0, 0.17), DVec2::new(0.40, 0.17)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        }]);
+        assert_eq!(p_touch.domain_validation_kind().unwrap(), "arranged");
+        let built = p_touch
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("V-slit {width_mm} mm arranged failed: {e}"));
+        let verts = built.mesh.uv.len();
+        let min_e = min_edge_m(&built.mesh);
+        eprintln!(
+            "SLIT_TABLE v_slit_touch width_mm={width_mm}: verts={verts} tris={} min_edge_mm={:.4}",
+            built.mesh.triangles.len(),
+            min_e * 1e3
+        );
+        if verts > max_allowed_verts {
+            overrefined.push(format!(
+                "v_slit_touch {width_mm} mm: verts={verts} > {max_allowed_verts}"
+            ));
+        }
+        // Zero OGC-refused triangles, exact area preservation, quality bounds inside cloth.
+        let total_area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+        let expected_area = 0.40 * 0.30 - 0.5 * (width_mm * 1e-3) * 0.12;
+        assert!(
+            (total_area - expected_area).abs() < 1e-9,
+            "V-slit {width_mm} mm area mismatch: {total_area} vs {expected_area}"
+        );
+        let q = meshing::quality(&built.mesh.triangles, &ms);
+        assert!(
+            q.max_metric_triangle_area <= 3.0_f64.sqrt() / 4.0 * (1.0 + 1e-6),
+            "V-slit {width_mm} mm exceeded max metric area: {}",
+            q.max_metric_triangle_area
+        );
+        assert!(
+            q.min_metric_angle_degrees >= 24.9,
+            "V-slit {width_mm} mm material min metric angle dropped below 25°: {:.2}°",
+            q.min_metric_angle_degrees
+        );
+        for name in [
+            "bottom", "right", "top_r", "slit_r", "slit_l", "top_l", "left", "guide",
+        ] {
+            assert!(
+                built.boundaries.get(name).is_some_and(|c| c.len() >= 2),
+                "V-slit {width_mm} mm missing boundary {name}"
+            );
+        }
+        // Verify OGC accepts the mesh with zero degenerate faces.
+        let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+        let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+        OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+            .unwrap_or_else(|e| panic!("V-slit {width_mm} mm OgcWorld::new failed: {e}"));
+
+        // 1b. Two crossing internal lines below the tip (arrangement path) + order/reversal check
+        let p_cross = slit_poly(vec![
+            InternalLine {
+                id: "h_line".into(),
+                points: vec![DVec2::new(0.05, 0.10), DVec2::new(0.35, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            },
+            InternalLine {
+                id: "v_line".into(),
+                points: vec![DVec2::new(0.20, 0.04), DVec2::new(0.20, 0.16)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            },
+        ]);
+        assert_eq!(p_cross.domain_validation_kind().unwrap(), "arranged");
+        let built_cross = p_cross
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("V-slit {width_mm} mm crossing failed: {e}"));
+        let cross_verts = built_cross.mesh.uv.len();
+        eprintln!(
+            "SLIT_TABLE v_slit_cross width_mm={width_mm}: verts={cross_verts} tris={} min_edge_mm={:.4}",
+            built_cross.mesh.triangles.len(),
+            min_edge_m(&built_cross.mesh) * 1e3
+        );
+        if cross_verts > max_allowed_verts {
+            overrefined.push(format!(
+                "v_slit_cross {width_mm} mm: verts={cross_verts} > {max_allowed_verts}"
+            ));
+        }
+        // Order & reversal invariance on the arranged slit mesh.
+        let p_cross_rev = slit_poly(vec![
+            InternalLine {
+                id: "v_line".into(),
+                points: vec![DVec2::new(0.20, 0.16), DVec2::new(0.20, 0.04)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            },
+            InternalLine {
+                id: "h_line".into(),
+                points: vec![DVec2::new(0.35, 0.10), DVec2::new(0.05, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            },
+        ]);
+        let built_cross_rev = p_cross_rev.build(&mat).unwrap();
+        assert_eq!(built_cross.mesh.uv.len(), built_cross_rev.mesh.uv.len());
+        for (a, b) in built_cross.mesh.uv.iter().zip(&built_cross_rev.mesh.uv) {
+            assert_eq!(a.x.to_bits(), b.x.to_bits());
+            assert_eq!(a.y.to_bits(), b.y.to_bits());
+        }
+        assert_eq!(
+            built_cross.mesh.triangles.len(),
+            built_cross_rev.mesh.triangles.len()
+        );
+        for (a, b) in built_cross
+            .mesh
+            .triangles
+            .iter()
+            .zip(&built_cross_rev.mesh.triangles)
+        {
+            assert_eq!(a.vertices, b.vertices);
+        }
+    }
+
+    // 2. Narrow slot-shaped clockwise Hole (120 mm tall x width {0.2, 1.0, 3.0, 10.0} mm)
+    //    with an outline-touching horizontal line below it (arrangement path).
+    for width_mm in [0.2_f64, 1.0, 3.0, 10.0] {
+        let half_w = 0.5 * width_mm * 1e-3;
+        let mut p_hole = rect_poly(0.40, 0.30, ms.clone());
+        p_hole.holes.push(Hole {
+            points: vec![
+                DVec2::new(0.20 - half_w, 0.16),
+                DVec2::new(0.20 - half_w, 0.28),
+                DVec2::new(0.20 + half_w, 0.28),
+                DVec2::new(0.20 + half_w, 0.16),
+            ],
+            edges: vec![
+                "slot_l".into(),
+                "slot_t".into(),
+                "slot_r".into(),
+                "slot_b".into(),
+            ],
+        });
+        p_hole.lines.push(InternalLine {
+            id: "guide".into(),
+            points: vec![DVec2::new(0.0, 0.10), DVec2::new(0.40, 0.10)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        assert_eq!(p_hole.domain_validation_kind().unwrap(), "arranged");
+        let built = p_hole
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("slot hole {width_mm} mm arranged failed: {e}"));
+        let verts = built.mesh.uv.len();
+        eprintln!(
+            "SLIT_TABLE slot_hole width_mm={width_mm}: verts={verts} tris={} min_edge_mm={:.4}",
+            built.mesh.triangles.len(),
+            min_edge_m(&built.mesh) * 1e3
+        );
+        if verts > max_allowed_verts {
+            overrefined.push(format!(
+                "slot_hole {width_mm} mm: verts={verts} > {max_allowed_verts}"
+            ));
+        }
+        let total_area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+        let expected_area = 0.40 * 0.30 - (width_mm * 1e-3) * 0.12;
+        assert!(
+            (total_area - expected_area).abs() < 1e-9,
+            "slot hole {width_mm} mm area mismatch: {total_area} vs {expected_area}"
+        );
+        let q = meshing::quality(&built.mesh.triangles, &ms);
+        assert!(
+            q.max_metric_triangle_area <= 3.0_f64.sqrt() / 4.0 * (1.0 + 1e-6),
+            "slot hole {width_mm} mm exceeded max metric area: {}",
+            q.max_metric_triangle_area
+        );
+        assert!(
+            q.min_metric_angle_degrees >= 24.9,
+            "slot hole {width_mm} mm material min metric angle dropped below 25°: {:.2}°",
+            q.min_metric_angle_degrees
+        );
+        for name in ["slot_l", "slot_t", "slot_r", "slot_b", "guide"] {
+            assert!(
+                built.boundaries.get(name).is_some_and(|c| c.len() >= 2),
+                "slot hole {width_mm} mm missing boundary {name}"
+            );
+        }
+        let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+        let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+        OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+            .unwrap_or_else(|e| panic!("slot hole {width_mm} mm OgcWorld::new failed: {e}"));
+    }
+
+    assert!(
+        overrefined.is_empty(),
+        "empty space outside cloth or inside holes drove refinement:\n{}",
+        overrefined.join("\n")
+    );
+}
+
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;

@@ -9,10 +9,11 @@ use super::{
 use glam::DVec2;
 use serde::{Deserialize, Serialize};
 use spade::{
-    AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
-    handles::FixedVertexHandle,
+    AngleLimit, ConstrainedDelaunayTriangulation, Point2, PositionInTriangulation,
+    RefinementParameters, Triangulation,
+    handles::{FixedFaceHandle, FixedUndirectedEdgeHandle, FixedVertexHandle, InnerTag},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -712,6 +713,379 @@ fn assemble_atomic_chain(
     Ok(chain)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterialRefinementHint {
+    Ignore,
+    ShouldRefine,
+    MustRefine,
+}
+
+fn is_encroaching_edge(a: Point2<f64>, b: Point2<f64>, q: Point2<f64>) -> bool {
+    let mid = Point2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+    let r2 = a.distance_2(b) * 0.25;
+    q.distance_2(mid) < r2
+}
+
+fn in_circumcircle_ccw(v1: Point2<f64>, v2: Point2<f64>, v3: Point2<f64>, p: Point2<f64>) -> bool {
+    let ax = v1.x - p.x;
+    let ay = v1.y - p.y;
+    let bx = v2.x - p.x;
+    let by = v2.y - p.y;
+    let cx = v3.x - p.x;
+    let cy = v3.y - p.y;
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let det = a2 * (bx * cy - by * cx) - b2 * (ax * cy - ay * cx) + c2 * (ax * by - ay * bx);
+    det > 0.0
+}
+
+fn split_arrangement_constraint(
+    cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    encroached_segments: &mut VecDeque<FixedUndirectedEdgeHandle>,
+    skinny_faces: &mut VecDeque<FixedFaceHandle<InnerTag>>,
+    constraint_edge_map: &mut BTreeMap<usize, [usize; 2]>,
+    encroached_edge: FixedUndirectedEdgeHandle,
+) -> bool {
+    if !cdt.is_constraint_edge(encroached_edge) {
+        return false;
+    }
+    let segment = cdt.directed_edge(encroached_edge.as_directed());
+    let [v0_h, v1_h] = segment.vertices();
+    let v0 = v0_h.fix();
+    let v1 = v1_h.fix();
+    let p0 = v0_h.position();
+    let p1 = v1_h.position();
+
+    let v0_orig = constraint_edge_map.get(&v0.index()).copied();
+    let v1_orig = constraint_edge_map.get(&v1.index()).copied();
+    let (w0, w1) = match (v0_orig, v1_orig) {
+        (None, None) => (0.5, 0.5),
+        _ => {
+            let half_len = segment.length_2().sqrt() * 0.5;
+            if half_len <= 0.0 || !half_len.is_finite() {
+                return false;
+            }
+            let nearest_pow2 = half_len.log2().round().exp2();
+            let other_w = 0.5 * nearest_pow2 / half_len;
+            let orig_w = 1.0 - other_w;
+            if v0_orig.is_none() {
+                (orig_w, other_w)
+            } else {
+                (other_w, orig_w)
+            }
+        }
+    };
+    let final_pos = Point2::new(p0.x * w0 + p1.x * w1, p0.y * w0 + p1.y * w1);
+    if !final_pos.x.is_finite() || !final_pos.y.is_finite() {
+        return false;
+    }
+
+    // Require `final_pos` to stay strictly inside the union of the two triangles incident to
+    // `segment` (using Spade's exact adaptive orientation predicate), preventing flipped faces
+    // and guaranteeing `(v0, final_pos)` and `(final_pos, v1)` cannot intersect any constraint.
+    if !segment.is_outer_edge()
+        && (!segment.next().side_query(final_pos).is_on_left_side()
+            || !segment.prev().side_query(final_pos).is_on_left_side())
+    {
+        return false;
+    }
+    let rev = segment.rev();
+    if !rev.is_outer_edge()
+        && (!rev.next().side_query(final_pos).is_on_left_side()
+            || !rev.prev().side_query(final_pos).is_on_left_side())
+    {
+        return false;
+    }
+    let left_face = segment.face().fix().as_inner();
+    let right_face = rev.face().fix().as_inner();
+
+    let (new_v, new_edges): (FixedVertexHandle, Vec<FixedUndirectedEdgeHandle>) =
+        match cdt.locate_with_hint(final_pos, v0) {
+            PositionInTriangulation::OnEdge(e) if e.as_undirected() == encroached_edge => {
+                let Ok(v) = cdt.insert_with_hint(final_pos, v0) else {
+                    return false;
+                };
+                let mut edges = Vec::with_capacity(2);
+                if let Some(e1) = cdt.get_edge_from_neighbors(v0, v) {
+                    edges.push(e1.as_undirected().fix());
+                }
+                if let Some(e2) = cdt.get_edge_from_neighbors(v, v1) {
+                    edges.push(e2.as_undirected().fix());
+                }
+                (v, edges)
+            }
+            PositionInTriangulation::OnFace(f) if Some(f) == left_face || Some(f) == right_face => {
+                cdt.remove_constraint_edge(encroached_edge);
+                let Ok(v) = cdt.insert_with_hint(final_pos, v0) else {
+                    let _ = cdt.try_add_constraint(v0, v1);
+                    return false;
+                };
+                let mut edges = Vec::with_capacity(2);
+                for de in cdt.try_add_constraint(v0, v) {
+                    edges.push(de.as_undirected());
+                }
+                for de in cdt.try_add_constraint(v, v1) {
+                    edges.push(de.as_undirected());
+                }
+                (v, edges)
+            }
+            _ => return false,
+        };
+
+    let orig = v0_orig.or(v1_orig).unwrap_or([v0.index(), v1.index()]);
+    constraint_edge_map.insert(new_v.index(), orig);
+
+    skinny_faces.extend(
+        cdt.vertex(new_v)
+            .out_edges()
+            .filter_map(|e| e.face().fix().as_inner()),
+    );
+    encroached_segments.extend(
+        cdt.vertex(new_v)
+            .out_edges()
+            .filter(|e| !e.is_outer_edge())
+            .map(|e| e.next().as_undirected())
+            .filter(|e| e.is_constraint_edge())
+            .map(|e| e.fix()),
+    );
+    for e in new_edges {
+        encroached_segments.push_back(e);
+    }
+    true
+}
+
+/// Domain-aware Ruppert Delaunay refinement for `triangulate_arrangement`: classifies triangles
+/// strictly by `material_face` (outer contour and holes only, never counting open/closed internal
+/// line constraint crossings as Spade's `exclude_outer_faces(true)` does), so empty space outside
+/// the outline (such as narrow V slits) or inside holes never drives refinement or splits boundary
+/// edges.
+fn refine_arrangement_material(
+    cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    material_face: &impl Fn([Point2<f64>; 3]) -> bool,
+    max_area: f64,
+    angle_limit: AngleLimit,
+    max_additional_vertices: usize,
+) -> bool {
+    let ratio_limit = angle_limit.radius_to_shortest_edge_limit();
+    let ratio_limit_sq = ratio_limit * ratio_limit;
+
+    let mut legalize_edges_buffer: Vec<spade::handles::FixedDirectedEdgeHandle> =
+        Vec::with_capacity(20);
+    let mut visited_edges: BTreeSet<FixedUndirectedEdgeHandle> = BTreeSet::new();
+    let mut forcibly_split_segments_buffer: Vec<FixedUndirectedEdgeHandle> = Vec::with_capacity(5);
+    let mut revisit_after_split: Option<FixedFaceHandle<InnerTag>> = None;
+    let mut split_succeeded_for_revisit = false;
+    let mut constraint_edge_map: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
+
+    let mut encroached_segments: VecDeque<FixedUndirectedEdgeHandle> = cdt
+        .undirected_edges()
+        .filter(|e| e.is_constraint_edge())
+        .map(|e| e.fix())
+        .collect();
+    let mut skinny_faces: VecDeque<FixedFaceHandle<InnerTag>> = cdt.fixed_inner_faces().collect();
+
+    let max_allowed_vertices = cdt.num_vertices().saturating_add(max_additional_vertices);
+    let mut refinement_complete = true;
+
+    'main_loop: loop {
+        if cdt.num_vertices() >= max_allowed_vertices {
+            refinement_complete = false;
+            break;
+        }
+
+        // Step 1: forcibly split segments encroached by a candidate circumcenter.
+        if let Some(seg) = forcibly_split_segments_buffer.pop() {
+            if split_arrangement_constraint(
+                cdt,
+                &mut encroached_segments,
+                &mut skinny_faces,
+                &mut constraint_edge_map,
+                seg,
+            ) {
+                split_succeeded_for_revisit = true;
+            }
+            if forcibly_split_segments_buffer.is_empty()
+                && let Some(revisit) = revisit_after_split.take()
+                && split_succeeded_for_revisit
+            {
+                skinny_faces.push_back(revisit);
+            }
+            continue;
+        }
+
+        // Step 2: check constraint edges for encroachment from adjacent material faces only.
+        if let Some(seg_candidate) = encroached_segments.pop_front() {
+            if !cdt.is_constraint_edge(seg_candidate) {
+                continue;
+            }
+            let mut encroached = false;
+            for de_fix in seg_candidate.directed_edges() {
+                let edge = cdt.directed_edge(de_fix);
+                let Some(face) = edge.face().as_inner() else {
+                    continue;
+                };
+                if !material_face(face.vertices().map(|v| v.position())) {
+                    continue;
+                }
+                if let Some(opp) = edge.opposite_position()
+                    && is_encroaching_edge(edge.from().position(), edge.to().position(), opp)
+                {
+                    encroached = true;
+                    break;
+                }
+            }
+            if encroached {
+                let _ = split_arrangement_constraint(
+                    cdt,
+                    &mut encroached_segments,
+                    &mut skinny_faces,
+                    &mut constraint_edge_map,
+                    seg_candidate,
+                );
+            }
+            continue;
+        }
+
+        // Step 3: refine skinny or oversized material faces only.
+        if let Some(face_fix) = skinny_faces.pop_front() {
+            let face = cdt.face(face_fix);
+            if !material_face(face.vertices().map(|v| v.position())) {
+                continue;
+            }
+            let area = face.area();
+            let adj = face.adjacent_edges();
+            let mut shortest_edge = adj[0];
+            let mut shortest_len2 = adj[0].length_2();
+            for e in &adj[1..] {
+                let len2 = e.length_2();
+                if len2 < shortest_len2 {
+                    shortest_len2 = len2;
+                    shortest_edge = *e;
+                }
+            }
+            let (circumcenter, radius2) = face.circumcircle();
+            let hint = if area > max_area {
+                MaterialRefinementHint::MustRefine
+            } else if shortest_len2 > 0.0 && radius2 / shortest_len2 > ratio_limit_sq {
+                MaterialRefinementHint::ShouldRefine
+            } else {
+                MaterialRefinementHint::Ignore
+            };
+            if hint == MaterialRefinementHint::Ignore {
+                continue;
+            }
+
+            if hint == MaterialRefinementHint::ShouldRefine
+                && !shortest_edge.as_undirected().is_constraint_edge()
+            {
+                // Skip subdividing across two sub-segments sharing an original acute input apex
+                // (Miller-Pav-Walkington termination guard, matching Spade's refine).
+                let orig_from = constraint_edge_map
+                    .get(&shortest_edge.from().fix().index())
+                    .copied();
+                let orig_to = constraint_edge_map
+                    .get(&shortest_edge.to().fix().index())
+                    .copied();
+                for a in orig_from.iter().flatten() {
+                    for b in orig_to.iter().flatten() {
+                        if a == b {
+                            continue 'main_loop;
+                        }
+                    }
+                }
+            }
+
+            let locate_hint = face.vertices()[0].fix();
+            forcibly_split_segments_buffer.clear();
+            revisit_after_split = None;
+            split_succeeded_for_revisit = false;
+            legalize_edges_buffer.clear();
+            visited_edges.clear();
+
+            match cdt.locate_with_hint(circumcenter, locate_hint) {
+                PositionInTriangulation::OnEdge(de_fix) => {
+                    let edge = cdt.directed_edge(de_fix);
+                    if edge.is_constraint_edge() {
+                        forcibly_split_segments_buffer.push(de_fix.as_undirected());
+                        revisit_after_split = Some(face_fix);
+                        continue;
+                    }
+                    let on_material = edge
+                        .face()
+                        .as_inner()
+                        .is_some_and(|f| material_face(f.vertices().map(|v| v.position())));
+                    if !on_material {
+                        continue;
+                    }
+                    for e in [edge, edge.rev()] {
+                        if !e.is_outer_edge() {
+                            legalize_edges_buffer.push(e.next().fix());
+                            legalize_edges_buffer.push(e.prev().fix());
+                        }
+                    }
+                }
+                PositionInTriangulation::OnFace(f_under) => {
+                    let under = cdt.face(f_under);
+                    if !material_face(under.vertices().map(|v| v.position())) {
+                        continue;
+                    }
+                    for e in under.adjacent_edges() {
+                        legalize_edges_buffer.push(e.fix());
+                    }
+                }
+                PositionInTriangulation::OutsideOfConvexHull(_)
+                | PositionInTriangulation::OnVertex(_)
+                | PositionInTriangulation::NoTriangulation => continue,
+            }
+
+            let mut is_encroaching = false;
+            while let Some(de_fix) = legalize_edges_buffer.pop() {
+                if !visited_edges.insert(de_fix.as_undirected()) {
+                    continue;
+                }
+                let edge = cdt.directed_edge(de_fix);
+                let undir = edge.as_undirected();
+                if undir.is_constraint_edge() || undir.is_part_of_convex_hull() {
+                    let [from, to] = undir.positions();
+                    if is_encroaching_edge(from, to, circumcenter) {
+                        is_encroaching = true;
+                        if undir.is_constraint_edge() {
+                            forcibly_split_segments_buffer.push(undir.fix());
+                        }
+                    }
+                    continue;
+                }
+                let Some(opposite) = edge.rev().opposite_position() else {
+                    continue;
+                };
+                let from = edge.from().position();
+                let to = edge.to().position();
+                if in_circumcircle_ccw(opposite, to, from, circumcenter) {
+                    legalize_edges_buffer.push(edge.rev().next().fix());
+                    legalize_edges_buffer.push(edge.rev().prev().fix());
+                }
+            }
+
+            if !is_encroaching {
+                if let Ok(new_v) = cdt.insert_with_hint(circumcenter, locate_hint) {
+                    skinny_faces.extend(
+                        cdt.vertex(new_v)
+                            .out_edges()
+                            .filter_map(|e| e.face().fix().as_inner()),
+                    );
+                }
+            } else if !forcibly_split_segments_buffer.is_empty() {
+                revisit_after_split = Some(face_fix);
+            }
+        } else {
+            break;
+        }
+    }
+
+    refinement_complete
+}
+
 fn triangulate_arrangement(
     names: &[String],
     arrangement: &PlanarArrangement,
@@ -880,13 +1254,15 @@ fn triangulate_arrangement(
 
     let mut complete = false;
     for _ in 0..8 {
-        let parameters = RefinementParameters::new()
-            .exclude_outer_faces(false)
-            .with_max_allowed_area(max_area)
-            .with_angle_limit(AngleLimit::from_deg(settings.min_angle_degrees))
-            .with_max_additional_vertices(settings.max_vertices.saturating_sub(cdt.num_vertices()));
-        let result = cdt.refine(parameters);
-        if !result.refinement_complete {
+        let max_additional = settings.max_vertices.saturating_sub(cdt.num_vertices());
+        let refinement_complete = refine_arrangement_material(
+            &mut cdt,
+            &material_face,
+            max_area,
+            AngleLimit::from_deg(settings.min_angle_degrees),
+            max_additional,
+        );
+        if !refinement_complete {
             return Err(format!(
                 "Delaunay refinement incomplete at {} / {} vertices; increase target size or budget",
                 cdt.num_vertices(),
