@@ -731,16 +731,50 @@ impl FittingProject {
             .pointer("/template/format")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|tag| crate::garment::template::LEGACY_TEMPLATE_FORMATS.contains(&tag));
-        let project: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let mut project: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         let directory = path.parent().unwrap_or(Path::new("."));
         let mut warnings = if legacy {
             vec![LEGACY_DOCUMENT_WARNING.to_owned()]
         } else {
             Vec::new()
         };
-        let mut project = project;
         warnings.extend(project.provenance_warnings());
-        Ok((project.resolved_in(directory)?, warnings))
+        let mut project = project.resolved_in(directory)?;
+        if let Some(warning) = project.drop_stale_json_cache() {
+            warnings.push(warning);
+        }
+        Ok((project, warnings))
+    }
+
+    /// Checks a loose JSON document's saved simulation state against its compiled template using
+    /// the same rules and warning text as `.fcraft` archive opens. When the template itself fails
+    /// to compile, leaves the state untouched and produces no load error.
+    fn drop_stale_json_cache(&mut self) -> Option<String> {
+        let state = self.state.as_ref()?;
+        let Ok(garment) = self.template.compile() else {
+            return None;
+        };
+        let reason = if !state.time.is_finite()
+            || state.x.iter().chain(&state.v).any(|p| !p.is_finite())
+        {
+            Some("non-finite values")
+        } else if state.x.len() != garment.mesh.uv.len() || state.v.len() != garment.mesh.uv.len() {
+            Some("its vertex count differs from the pattern's mesh")
+        } else {
+            match self.mesh_signature.as_deref() {
+                None => Some("it was made for a different pattern or mesh"),
+                Some(stored) => match signature_matches(&self.template, &garment, stored, true) {
+                    Ok(true) => None,
+                    Ok(false) => Some("it was made for a different pattern or mesh"),
+                    Err(_) => return None,
+                },
+            }
+        }?;
+        self.state = None;
+        self.mesh_signature = None;
+        Some(format!(
+            "The saved drape was dropped ({reason}); simulate again."
+        ))
     }
 
     /// One warning per fabric whose recorded measurements disagree with their hash, and per

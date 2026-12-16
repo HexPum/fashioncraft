@@ -2980,3 +2980,392 @@ fn dxf_review_b4_l2_error_attribution_keeps_innocent_lines_and_resets_build_hook
         "early Err in convert_with_rules must reset last_convert_mesh_builds() to 0"
     );
 }
+
+/// Review Blocking 1 & Blocking 2: the diverging-chord corridor exception must be symmetric and
+/// independent of DXF entity order or point counts (`ADV_A1`, `ADV_A2`), and must measure
+/// perpendicular distance to the target segment's supporting line within the overlapping
+/// projection so longitudinal travel past endpoints cannot bypass a `20..64 µm` corridor
+/// (`ADV_B`, `ADV_B2`).
+#[test]
+fn dxf_review_b5c_corridor_symmetry_and_line_projection() {
+    let base = sample();
+    let square = dxf_polyline(1, &[(0., 0.), (300., 0.), (300., 300.), (0., 300.)], true);
+    let grain = "0\nLINE\n8\n7\n10\n20\n20\n20\n30\n0\n11\n20\n21\n280\n31\n0\n";
+
+    // ADV_A1: 2-point baseline vs multi-point diverging polyline at 2.5°, 5°, 10° in BOTH entity
+    // orders and BOTH point-direction reversals.
+    for (deg, len_mm) in [(2.5_f64, 10.0_f64), (5.0, 5.0), (10.0, 2.5)] {
+        let rad = deg.to_radians();
+        let l_2pt = vec![(100.0, 150.0), (100.0 + len_mm, 150.0)];
+        let l_multi: Vec<(f64, f64)> = (0..=10)
+            .map(|i| {
+                let s = (i as f64 / 10.0) * len_mm;
+                (100.0 + s * rad.cos(), 150.0 + s * rad.sin())
+            })
+            .collect();
+        for swap_order in [false, true] {
+            for rev_pts in [false, true] {
+                let mut a = l_2pt.clone();
+                let mut b = l_multi.clone();
+                if rev_pts {
+                    a.reverse();
+                    b.reverse();
+                }
+                let mut entities = String::new();
+                entities.push_str(&square);
+                if swap_order {
+                    entities.push_str(&dxf_polyline(8, &b, false));
+                    entities.push_str(&dxf_polyline(8, &a, false));
+                } else {
+                    entities.push_str(&dxf_polyline(8, &a, false));
+                    entities.push_str(&dxf_polyline(8, &b, false));
+                }
+                entities.push_str(grain);
+                let text = handmade_metric_block("ADV_A1", "AdvA1", &entities);
+                let file = read(&text, ReadOptions::default()).unwrap();
+                let converted = template::convert(&file.pieces[0]).unwrap();
+                assert_eq!(
+                    converted.polygon.lines.len(),
+                    2,
+                    "ADV_A1 deg={deg} swap={swap_order} rev={rev_pts} must keep both lines; notes={:?}",
+                    converted.notes
+                );
+                assert!(
+                    !converted.notes.iter().any(|n| n.contains("too close")),
+                    "ADV_A1 deg={deg} swap={swap_order} rev={rev_pts} unexpected note: {:?}",
+                    converted.notes
+                );
+                assert_eq!(template::last_convert_mesh_builds(), 1);
+                let edit = template::prepare(
+                    &base,
+                    &file,
+                    &[0],
+                    &base.fabrics[0].id,
+                    MeshingSettings::default(),
+                    DVec3::new(3., 1.5, 0.),
+                )
+                .unwrap();
+                assert!(edit.template.compile().is_ok());
+            }
+        }
+    }
+
+    // ADV_A2: curved multi-segment polyline (~21 mm arc) vs 2-point straight diverging line at
+    // 2.5°, 4°, 6° in BOTH entity orders.
+    for deg in [2.5_f64, 4.0, 6.0] {
+        let r = 200.0_f64;
+        let curved: Vec<(f64, f64)> = (0..=20)
+            .map(|i| {
+                let theta = (i as f64 / 20.0) * (6.0_f64).to_radians();
+                (100.0 + r * theta.sin(), 150.0 + r * (1.0 - theta.cos()))
+            })
+            .collect();
+        let rad = deg.to_radians();
+        let straight_2pt = vec![
+            (100.0, 150.0),
+            (100.0 + 20.0 * rad.cos(), 150.0 - 20.0 * rad.sin()),
+        ];
+        for curved_first in [false, true] {
+            let mut entities = String::new();
+            entities.push_str(&square);
+            if curved_first {
+                entities.push_str(&dxf_polyline(8, &curved, false));
+                entities.push_str(&dxf_polyline(8, &straight_2pt, false));
+            } else {
+                entities.push_str(&dxf_polyline(8, &straight_2pt, false));
+                entities.push_str(&dxf_polyline(8, &curved, false));
+            }
+            entities.push_str(grain);
+            let text = handmade_metric_block("ADV_A2", "AdvA2", &entities);
+            let file = read(&text, ReadOptions::default()).unwrap();
+            let converted = template::convert(&file.pieces[0]).unwrap();
+            assert_eq!(
+                converted.polygon.lines.len(),
+                2,
+                "ADV_A2 deg={deg} curved_first={curved_first} must keep both lines; notes={:?}",
+                converted.notes
+            );
+            assert!(
+                !converted.notes.iter().any(|n| n.contains("too close")),
+                "ADV_A2 deg={deg} curved_first={curved_first} unexpected note: {:?}",
+                converted.notes
+            );
+            assert_eq!(template::last_convert_mesh_builds(), 1);
+            let edit = template::prepare(
+                &base,
+                &file,
+                &[0],
+                &base.fabrics[0].id,
+                MeshingSettings::default(),
+                DVec3::new(3., 1.5, 0.),
+            )
+            .unwrap();
+            assert!(edit.template.compile().is_ok());
+        }
+    }
+
+    // ADV_B: 3-point 2.1° corridor with y offsets [20.0, 56.67, 64.00] µm extending longitudinally
+    // past a 1.0 mm straight line MUST be dropped as a corridor in BOTH entity orders.
+    let slope = (2.1_f64).to_radians().tan();
+    let l_short = vec![(100.0, 150.0), (101.0, 150.0)];
+    let l_corridor = vec![
+        (100.0, 150.020),
+        (101.0, 150.020 + 1.0 * slope),
+        (101.2, 150.020 + 1.2 * slope),
+    ];
+    for swap_order in [false, true] {
+        let mut entities = String::new();
+        entities.push_str(&square);
+        if swap_order {
+            entities.push_str(&dxf_polyline(8, &l_corridor, false));
+            entities.push_str(&dxf_polyline(8, &l_short, false));
+        } else {
+            entities.push_str(&dxf_polyline(8, &l_short, false));
+            entities.push_str(&dxf_polyline(8, &l_corridor, false));
+        }
+        entities.push_str(grain);
+        let text = handmade_metric_block("ADV_B", "AdvB", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            1,
+            "ADV_B swap={swap_order} must drop the 20..64 µm longitudinal corridor; notes={:?}",
+            converted.notes
+        );
+        assert!(
+            converted.notes.iter().any(|n| n.contains("too close")),
+            "ADV_B swap={swap_order} must emit a corridor 'too close' note; notes={:?}",
+            converted.notes
+        );
+        assert_eq!(template::last_convert_mesh_builds(), 1);
+    }
+
+    // ADV_B_long: even when `l_corridor` extends far past `l_short` (e.g. 5 mm reaching 203 µm),
+    // within `l_short`'s overlapping projection [0, 1 mm] its perpendicular clearance never
+    // reaches 100 µm, so it must still be dropped as a corridor in BOTH entity orders.
+    let l_corridor_long = vec![
+        (100.0, 150.020),
+        (101.0, 150.020 + 1.0 * slope),
+        (105.0, 150.020 + 5.0 * slope),
+    ];
+    for swap_order in [false, true] {
+        let mut entities = String::new();
+        entities.push_str(&square);
+        if swap_order {
+            entities.push_str(&dxf_polyline(8, &l_corridor_long, false));
+            entities.push_str(&dxf_polyline(8, &l_short, false));
+        } else {
+            entities.push_str(&dxf_polyline(8, &l_short, false));
+            entities.push_str(&dxf_polyline(8, &l_corridor_long, false));
+        }
+        entities.push_str(grain);
+        let text = handmade_metric_block("ADV_B_LONG", "AdvBLong", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            1,
+            "ADV_B_long swap={swap_order} must drop corridor that only clears 100 µm past endpoint; notes={:?}",
+            converted.notes
+        );
+        assert!(converted.notes.iter().any(|n| n.contains("too close")));
+    }
+
+    // ADV_B2: same 3-point 2.1° 20..64 µm corridor alongside an outer edge (`y = 0`) MUST be
+    // dropped with a corridor note.
+    {
+        let mut entities = String::new();
+        entities.push_str(&square);
+        entities.push_str(&dxf_polyline(
+            8,
+            &[
+                (100.0, 0.020),
+                (101.0, 0.020 + 1.0 * slope),
+                (101.2, 0.020 + 1.2 * slope),
+            ],
+            false,
+        ));
+        entities.push_str(grain);
+        let text = handmade_metric_block("ADV_B2", "AdvB2", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert!(
+            converted.polygon.lines.is_empty(),
+            "ADV_B2 outer 20..64 µm corridor must be dropped; kept={:?} notes={:?}",
+            converted.polygon.lines,
+            converted.notes
+        );
+        assert!(
+            converted.notes.iter().any(|n| n.contains("too close")),
+            "ADV_B2 must emit 'too close' note; notes={:?}",
+            converted.notes
+        );
+        assert_eq!(template::last_convert_mesh_builds(), 1);
+    }
+}
+
+/// Review Medium 2, Low 1 & Low 2:
+/// - `ADV_C1_away_hook`: interior orthogonal projection must never snap an end backwards past
+///   the next vertex.
+/// - `ADV_C2_ray_self_cross`: interior forward ray extension must never cross a later segment of
+///   the same polyline.
+/// - Low 1 (`EXT_STUB_*`): pure exterior `<= 10 µm` stubs ending on the outline drop in Stage 1
+///   with `"The internal line must stay inside the fabric"` and zero extra mesh builds (`builds=1`).
+/// - Low 2: exact `10.0 µm` and `100.0 µm` corridor boundaries are invariant to absolute offsets.
+#[test]
+fn dxf_review_b5c_interior_snap_guards_stubs_and_offset_invariance() {
+    let base = sample();
+    let square = dxf_polyline(1, &[(0., 0.), (300., 0.), (300., 300.), (0., 300.)], true);
+    let grain = "0\nLINE\n8\n7\n10\n200\n20\n20\n30\n0\n11\n200\n21\n280\n31\n0\n";
+
+    // ADV_C1_away_hook: P0=(0.14, 100.0) -> P1=(0.02, 100.05) -> P2=(20.0, 100.05) in both
+    // polyline directions: P0 points away from x=0, so orthogonal projection must NOT pull it
+    // backwards to x=0.
+    for rev in [false, true] {
+        let mut pts = vec![(0.14, 100.0), (0.02, 100.05), (20.0, 100.05)];
+        if rev {
+            pts.reverse();
+        }
+        let mut entities = String::new();
+        entities.push_str(&square);
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str(grain);
+        let text = handmade_metric_block("ADV_C1", "AdvC1", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(converted.polygon.lines.len(), 1, "ADV_C1 rev={rev}");
+        let end = if rev {
+            *converted.polygon.lines[0].points.last().unwrap()
+        } else {
+            converted.polygon.lines[0].points[0]
+        };
+        assert!(
+            end.x > 0.00010,
+            "ADV_C1 rev={rev}: P0 must not snap backwards to x=0, got {end:?}"
+        );
+        assert_eq!(template::last_convert_mesh_builds(), 1);
+    }
+
+    // ADV_C2_ray_self_cross: P0=(0.14, 100.0), P1=(5.0, 100.0), P2=(5.0, 105.0),
+    // P3=(0.11, 105.0), P4=(0.11, 95.0): (P3, P4) sits at 110 µm from x=0 (valid, outside the
+    // 10..100 µm corridor band), while P0 is 0.14 mm <= 0.15 mm from x=0 and its forward ray along
+    // (-1, 0) hits x=0 within FIT_BAND_M (0.14 mm <= 0.30 mm) AND crosses segment (P3, P4) at
+    // x=0.11. Guard must skip both ray extension and orthogonal projection that would cross
+    // (P3, P4), keeping the valid interior polyline cleanly.
+    for rev in [false, true] {
+        let mut pts = vec![
+            (0.14, 100.0),
+            (5.0, 100.0),
+            (5.0, 105.0),
+            (0.11, 105.0),
+            (0.11, 95.0),
+        ];
+        if rev {
+            pts.reverse();
+        }
+        let mut entities = String::new();
+        entities.push_str(&square);
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str(grain);
+        let text = handmade_metric_block("ADV_C2", "AdvC2", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            1,
+            "ADV_C2 rev={rev} must keep valid interior polyline without creating a self-crossing; notes={:?}",
+            converted.notes
+        );
+        assert!(
+            !converted
+                .notes
+                .iter()
+                .any(|n| n.contains("intersects itself")),
+            "ADV_C2 rev={rev}: unexpected self-intersection note: {:?}",
+            converted.notes
+        );
+        assert_eq!(template::last_convert_mesh_builds(), 1);
+        let edit = template::prepare(
+            &base,
+            &file,
+            &[0],
+            &base.fabrics[0].id,
+            MeshingSettings::default(),
+            DVec3::new(3., 1.5, 0.),
+        )
+        .unwrap();
+        assert!(edit.template.compile().is_ok());
+    }
+
+    // Low 1: pure exterior `<= 10 µm` stubs ending on the outline drop in Stage 1 with zero extra
+    // mesh builds (`builds == 1`) and `"The internal line must stay inside the fabric"`.
+    for (name, pts) in [
+        ("EXT_STUB_CORNER_5UM", vec![(-0.005, -0.005), (0.0, 0.0)]),
+        ("EXT_STUB_EDGE_5UM", vec![(-0.005, 100.0), (0.0, 100.0)]),
+        (
+            "EXT_STUB_3PT_5UM",
+            vec![(-0.005, 100.0), (-0.002, 100.0), (0.0, 100.0)],
+        ),
+    ] {
+        let mut entities = String::new();
+        entities.push_str(&square);
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str(grain);
+        let text = handmade_metric_block(name, name, &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert!(
+            converted.polygon.lines.is_empty(),
+            "{name} must be dropped; kept={:?}",
+            converted.polygon.lines
+        );
+        assert!(
+            converted
+                .notes
+                .iter()
+                .any(|n| n.contains("The internal line must stay inside the fabric")),
+            "{name} must emit out-of-fabric note; notes={:?}",
+            converted.notes
+        );
+        assert_eq!(
+            template::last_convert_mesh_builds(),
+            1,
+            "{name} must drop in Stage 1 without an extra PolygonPattern::build"
+        );
+    }
+
+    // Low 2: `10.0 µm` and `100.0 µm` thresholds must be invariant to absolute panel/line offset.
+    let big_square = dxf_polyline(1, &[(0., 0.), (600., 0.), (600., 600.), (0., 600.)], true);
+    for y_mm in [50.0_f64, 128.0, 150.0, 237.3, 500.0] {
+        for (gap_mm, expect_kept, label) in [
+            (0.00999, true, "9.99um"),
+            (0.010, false, "exact_10um"),
+            (0.01001, false, "10.01um"),
+            (0.09999, false, "99.99um"),
+            (0.100, true, "exact_100um"),
+            (0.10001, true, "100.01um"),
+        ] {
+            let mut entities = String::new();
+            entities.push_str(&big_square);
+            entities.push_str(&dxf_polyline(8, &[(50.0, y_mm), (250.0, y_mm)], false));
+            entities.push_str(&dxf_polyline(
+                8,
+                &[(50.0, y_mm + gap_mm), (250.0, y_mm + gap_mm)],
+                false,
+            ));
+            entities.push_str(grain);
+            let text = handmade_metric_block("LOW2", "Low2", &entities);
+            let file = read(&text, ReadOptions::default()).unwrap();
+            let converted = template::convert(&file.pieces[0]).unwrap();
+            let expected_count = if expect_kept { 2 } else { 1 };
+            assert_eq!(
+                converted.polygon.lines.len(),
+                expected_count,
+                "Low 2 offset y={y_mm} mm {label}: expected {expected_count} kept, got {} (notes={:?})",
+                converted.polygon.lines.len(),
+                converted.notes
+            );
+        }
+    }
+}

@@ -1265,25 +1265,35 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
     // Build a single sorted-bucket `EdgeGrid` over outer contour, holes, and candidate line
     // segments, then accept candidates in order while rejecting `10..100 µm` parallel corridors
     // and enforcing per-panel line/sample budgets.
+    #[derive(Clone, Copy)]
+    enum PolySource {
+        Outer,
+        Hole(usize),
+        Line(usize),
+    }
     let mut all_segs: Vec<(DVec2, DVec2)> = Vec::new();
-    let mut seg_owner: Vec<Option<usize>> = Vec::new();
+    let mut seg_source: Vec<PolySource> = Vec::new();
+    let mut seg_local_idx: Vec<usize> = Vec::new();
     for i in 0..outer.len() {
         all_segs.push((outer[i], outer[(i + 1) % outer.len()]));
-        seg_owner.push(None);
+        seg_source.push(PolySource::Outer);
+        seg_local_idx.push(i);
     }
-    for hole in &polygon.holes {
+    for (h_idx, hole) in polygon.holes.iter().enumerate() {
         let hm = hole.points.len();
         for i in 0..hm {
             all_segs.push((hole.points[i], hole.points[(i + 1) % hm]));
-            seg_owner.push(None);
+            seg_source.push(PolySource::Hole(h_idx));
+            seg_local_idx.push(i);
         }
     }
     let mut line_seg_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(pre_lines.len());
     for (idx, (_, _, samples, _)) in pre_lines.iter().enumerate() {
         let start = all_segs.len();
-        for w in samples.windows(2) {
+        for (local_i, w) in samples.windows(2).enumerate() {
             all_segs.push((w[0], w[1]));
-            seg_owner.push(Some(idx));
+            seg_source.push(PolySource::Line(idx));
+            seg_local_idx.push(local_i);
         }
         line_seg_ranges.push(start..all_segs.len());
     }
@@ -1293,7 +1303,8 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
     let pad = DVec2::splat(MIN_PARALLEL_CORRIDOR_M + 1e-9);
     let mut sample_budget =
         outer.len() + polygon.holes.iter().map(|h| h.points.len()).sum::<usize>();
-    for (idx, (k, candidate, samples, deviation)) in pre_lines.into_iter().enumerate() {
+    for idx in 0..pre_lines.len() {
+        let (k, ref candidate, ref samples, deviation) = pre_lines[idx];
         if polygon.lines.len() >= MAX_INTERNAL_LINES_PER_PANEL {
             notes.push(format!(
                 "Internal line {} left out: At most {} holes and {MAX_INTERNAL_LINES_PER_PANEL} internal lines are supported per panel",
@@ -1309,6 +1320,7 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
             ));
             continue;
         }
+        let poly_a = PolyRef::line_samples(samples, candidate.closed);
         let mut worst_corridor: Option<f64> = None;
         for (local_idx, s_idx) in line_seg_ranges[idx].clone().enumerate() {
             let (a, b) = all_segs[s_idx];
@@ -1316,13 +1328,19 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
             let hi = a.max(b) + pad;
             grid.query_aabb(lo, hi, &mut query_buf);
             for &j in &query_buf {
-                match seg_owner[j] {
-                    Some(other) if other == idx || !accepted[other] => continue,
-                    _ => {}
-                }
+                let poly_b = match seg_source[j] {
+                    PolySource::Outer => PolyRef::ring(&outer),
+                    PolySource::Hole(h_idx) => PolyRef::ring(&polygon.holes[h_idx].points),
+                    PolySource::Line(other) => {
+                        if other == idx || !accepted[other] {
+                            continue;
+                        }
+                        PolyRef::line_samples(&pre_lines[other].2, pre_lines[other].1.closed)
+                    }
+                };
                 let (c, d) = all_segs[j];
                 if let Some(gap) = parallel_corridor_gap(a, b, c, d) {
-                    if samples.len() > 2 && is_diverging_polyline_chord(&samples, local_idx, c, d) {
+                    if is_diverging_chord_pair(poly_a, local_idx, poly_b, seg_local_idx[j]) {
                         continue;
                     }
                     worst_corridor = Some(worst_corridor.map_or(gap, |g| g.min(gap)));
@@ -1341,7 +1359,7 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
         accepted[idx] = true;
         sample_budget += samples.len();
         let kept_len = candidate.points.len();
-        polygon.lines.push(candidate);
+        polygon.lines.push(candidate.clone());
         if deviation > 0. {
             notes.push(format!(
                 "Internal line {} simplified to {} points (within {:.2} mm)",
@@ -1964,7 +1982,8 @@ fn clip_or_project_open_start(
                             distance_to(extended, r1).total_cmp(&distance_to(extended, r2))
                         })
                         .unwrap_or(ring);
-                    if !ray_violates_ring_angle(extended, points[1], hit_ring)
+                    if snapped_start_is_simple(points, extended)
+                        && !ray_violates_ring_angle(extended, points[1], hit_ring)
                         && !segment_is_corridor_with_rings(extended, points[1], outer, holes)
                     {
                         points[0] = extended;
@@ -1973,10 +1992,12 @@ fn clip_or_project_open_start(
                 }
             }
             // Fall back to orthogonal projection onto the closest point on the qualifying ring
-            // only when the incident segment actually approaches the ring (not parallel to it)
-            // and projection does not create a sub-2° wedge or a parallel corridor.
+            // only when `q` advances forward past `points[0]` (never pulling backwards past
+            // `points[1]`), does not create a self-crossing or double-back, approaches the ring
+            // (not parallel to it), and does not create a sub-2° wedge or a parallel corridor.
             let (_, q) = closest_point_on_ring(points[0], ring);
-            if q.distance(points[1]) < 1e-6
+            if (points[0] - points[1]).dot(q - points[0]) <= 0.0
+                || !snapped_start_is_simple(points, q)
                 || segment_nearly_parallel_at_ring(points[0], points[1], q, ring)
                 || ray_violates_ring_angle(q, points[1], ring)
                 || segment_is_corridor_with_rings(q, points[1], outer, holes)
@@ -1986,6 +2007,21 @@ fn clip_or_project_open_start(
             project_start_to_point(points, q);
         }
     }
+}
+
+fn snapped_start_is_simple(points: &[DVec2], new_start: DVec2) -> bool {
+    if points.len() < 2 || new_start.distance(points[1]) < 1e-6 {
+        return false;
+    }
+    if points.len() >= 3 && is_double_back(new_start, points[1], points[2]) {
+        return false;
+    }
+    for j in 2..points.len().saturating_sub(1) {
+        if segments_intersect_eps(new_start, points[1], points[j], points[j + 1]) {
+            return false;
+        }
+    }
+    true
 }
 
 fn replace_clipped_start(points: &mut Vec<DVec2>, first_in_idx: usize, p_hit: DVec2) {
@@ -2176,8 +2212,37 @@ fn sample_strictly_outside_material(
             return true;
         }
     }
+    // Reject pure exterior `<= 10 µm` stubs ending on the outline or a hole rim before Stage 3:
+    // no vertex or segment midpoint sits strictly inside fabric while at least one point is
+    // strictly outside and another touches the boundary.
+    let mut any_strictly_inside = false;
+    let mut any_on_boundary = false;
+    let mut any_outside = false;
+    for &p in samples {
+        match classify_material_point(p, outer, holes) {
+            MaterialPoint::StrictlyInside => any_strictly_inside = true,
+            MaterialPoint::OnBoundary => any_on_boundary = true,
+            MaterialPoint::OutsideOuter | MaterialPoint::InsideHole(_) => any_outside = true,
+        }
+    }
+    if !any_strictly_inside && any_on_boundary && any_outside {
+        let any_mid_inside = samples.windows(2).any(|w| {
+            matches!(
+                classify_material_point(w[0].lerp(w[1], 0.5), outer, holes),
+                MaterialPoint::StrictlyInside
+            )
+        });
+        if !any_mid_inside {
+            return true;
+        }
+    }
     false
 }
+
+/// Small tolerance (`0.01 nm`) isolating the `10 µm` / `100 µm` corridor thresholds from 1-ULP
+/// floating-point rounding across arbitrary absolute coordinates while keeping `0.01 µm` (`10 nm`)
+/// steps distinct.
+const CORRIDOR_BAND_TOL_M: f64 = 1e-11;
 
 fn segments_intersect_eps(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
     let eps = 1e-12;
@@ -2202,6 +2267,8 @@ fn segment_segment_distance(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> f64 {
 /// Returns `Some(gap)` when non-intersecting segments `(a, b)` and `(c, d)` form an elongated
 /// parallel corridor with clearance strictly inside `(EPS_SNAP_M, MIN_PARALLEL_CORRIDOR_M)`
 /// (`10..100 µm`). Crossings, T-junctions, and `<= 10 µm` near-misses return `None`.
+/// Evaluated in local coordinates relative to `a` with `CORRIDOR_BAND_TOL_M` so boundary outcomes
+/// at `10 µm` and `100 µm` do not depend on absolute panel offsets.
 fn parallel_corridor_gap(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<f64> {
     if a.min(b).x > c.max(d).x + MIN_PARALLEL_CORRIDOR_M
         || c.min(d).x > a.max(b).x + MIN_PARALLEL_CORRIDOR_M
@@ -2210,15 +2277,21 @@ fn parallel_corridor_gap(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<f64> 
     {
         return None;
     }
-    if segments_intersect_eps(a, b, c, d) {
+    let a0 = DVec2::ZERO;
+    let b0 = b - a;
+    let c0 = c - a;
+    let d0 = d - a;
+    if segments_intersect_eps(a0, b0, c0, d0) {
         return None;
     }
-    let gap = segment_segment_distance(a, b, c, d);
-    if gap <= EPS_SNAP_M || gap >= MIN_PARALLEL_CORRIDOR_M {
+    let gap = segment_segment_distance(a0, b0, c0, d0);
+    if gap <= EPS_SNAP_M - CORRIDOR_BAND_TOL_M
+        || gap >= MIN_PARALLEL_CORRIDOR_M - CORRIDOR_BAND_TOL_M
+    {
         return None;
     }
-    let u = b - a;
-    let v = d - c;
+    let u = b0;
+    let v = d0 - c0;
     let lu = u.length();
     let lv = v.length();
     if lu < 1e-12 || lv < 1e-12 {
@@ -2230,29 +2303,32 @@ fn parallel_corridor_gap(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<f64> 
     if u_hat.perp_dot(v_hat).abs() >= sin_limit {
         return None;
     }
-    let tc = (c - a).dot(u_hat);
-    let td = (d - a).dot(u_hat);
+    let tc = c0.dot(u_hat);
+    let td = d0.dot(u_hat);
     let lo_u = tc.min(td).max(0.0);
     let hi_u = tc.max(td).min(lu);
     let overlap_u = (hi_u - lo_u).max(0.0);
 
-    let ta = (a - c).dot(v_hat);
-    let tb = (b - c).dot(v_hat);
+    let ta = (-c0).dot(v_hat);
+    let tb = (b0 - c0).dot(v_hat);
     let lo_v = ta.min(tb).max(0.0);
     let hi_v = ta.max(tb).min(lv);
     let overlap_v = (hi_v - lo_v).max(0.0);
 
-    let in_band = |dist: f64| dist > EPS_SNAP_M && dist < MIN_PARALLEL_CORRIDOR_M;
+    let in_band = |dist: f64| {
+        dist > EPS_SNAP_M - CORRIDOR_BAND_TOL_M
+            && dist < MIN_PARALLEL_CORRIDOR_M - CORRIDOR_BAND_TOL_M
+    };
     if overlap_u > 1e-6 {
-        let d_lo = super::read::segment_distance(a + u_hat * lo_u, c, d);
-        let d_hi = super::read::segment_distance(a + u_hat * hi_u, c, d);
+        let d_lo = super::read::segment_distance(u_hat * lo_u, c0, d0);
+        let d_hi = super::read::segment_distance(u_hat * hi_u, c0, d0);
         if in_band(d_lo) && in_band(d_hi) {
             return Some(gap);
         }
     }
     if overlap_v > 1e-6 {
-        let d_lo = super::read::segment_distance(c + v_hat * lo_v, a, b);
-        let d_hi = super::read::segment_distance(c + v_hat * hi_v, a, b);
+        let d_lo = super::read::segment_distance(c0 + v_hat * lo_v, a0, b0);
+        let d_hi = super::read::segment_distance(c0 + v_hat * hi_v, a0, b0);
         if in_band(d_lo) && in_band(d_hi) {
             return Some(gap);
         }
@@ -2260,16 +2336,130 @@ fn parallel_corridor_gap(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<f64> 
     None
 }
 
-/// Returns `true` when chord `seg_idx` of a multi-segment polyline meets target segment `(c, d)`
-/// at `>= MIN_JUNCTION_ANGLE_DEG` (`2.0°`) and belongs to a smoothly continuing stretch of the
-/// polyline that leaves the `(10 µm, 100 µm)` corridor band (`>= MIN_PARALLEL_CORRIDOR_M`)
-/// rather than running parallel inside it.
-fn is_diverging_polyline_chord(samples: &[DVec2], seg_idx: usize, c: DVec2, d: DVec2) -> bool {
-    let seg_count = samples.len().saturating_sub(1);
-    if seg_idx >= seg_count {
+#[derive(Clone, Copy)]
+struct PolyRef<'a> {
+    pts: &'a [DVec2],
+    wrap: bool,
+    seg_count: usize,
+}
+
+impl<'a> PolyRef<'a> {
+    fn ring(pts: &'a [DVec2]) -> Self {
+        Self {
+            pts,
+            wrap: true,
+            seg_count: pts.len(),
+        }
+    }
+
+    fn line_samples(samples: &'a [DVec2], closed: bool) -> Self {
+        Self {
+            pts: samples,
+            wrap: closed,
+            seg_count: samples.len().saturating_sub(1),
+        }
+    }
+
+    fn seg(&self, i: usize) -> (DVec2, DVec2) {
+        (self.pts[i], self.pts[(i + 1) % self.pts.len()])
+    }
+}
+
+/// Projection interval `[min_proj, max_proj]` along `v_hat` (relative to `c`) spanned by the
+/// smoothly continuing stretch of `poly` containing chord `seg_idx`.
+fn smooth_projection_span(poly: PolyRef<'_>, seg_idx: usize, c: DVec2, v_hat: DVec2) -> (f64, f64) {
+    let (s0, s1) = poly.seg(seg_idx);
+    let mut min_p = (s0 - c).dot(v_hat).min((s1 - c).dot(v_hat));
+    let mut max_p = (s0 - c).dot(v_hat).max((s1 - c).dot(v_hat));
+    let sin_floor = MIN_JUNCTION_ANGLE_DEG.to_radians().sin();
+
+    // Forward smooth continuation.
+    let mut cur = seg_idx;
+    let mut cur_dir = v_hat;
+    for _ in 0..poly.seg_count.saturating_sub(1) {
+        let next = if cur + 1 < poly.seg_count {
+            cur + 1
+        } else if poly.wrap {
+            0
+        } else {
+            break;
+        };
+        if next == seg_idx {
+            break;
+        }
+        let (p0, p1) = poly.seg(next);
+        let d = p1 - p0;
+        let ld = d.length();
+        if ld < 1e-12 {
+            break;
+        }
+        let d_hat = d / ld;
+        if cur_dir.dot(d_hat) <= 0.0
+            || cur_dir.perp_dot(d_hat).abs() >= sin_floor
+            || v_hat.dot(d_hat) <= 0.5
+        {
+            break;
+        }
+        let proj = (p1 - c).dot(v_hat);
+        min_p = min_p.min(proj);
+        max_p = max_p.max(proj);
+        cur = next;
+        cur_dir = d_hat;
+    }
+
+    // Backward smooth continuation.
+    cur = seg_idx;
+    cur_dir = v_hat;
+    for _ in 0..poly.seg_count.saturating_sub(1) {
+        let prev = if cur > 0 {
+            cur - 1
+        } else if poly.wrap {
+            poly.seg_count - 1
+        } else {
+            break;
+        };
+        if prev == seg_idx {
+            break;
+        }
+        let (p0, p1) = poly.seg(prev);
+        let d = p1 - p0;
+        let ld = d.length();
+        if ld < 1e-12 {
+            break;
+        }
+        let d_hat = d / ld;
+        if cur_dir.dot(d_hat) <= 0.0
+            || cur_dir.perp_dot(d_hat).abs() >= sin_floor
+            || v_hat.dot(d_hat) <= 0.5
+        {
+            break;
+        }
+        let proj = (p0 - c).dot(v_hat);
+        min_p = min_p.min(proj);
+        max_p = max_p.max(proj);
+        cur = prev;
+        cur_dir = d_hat;
+    }
+
+    (min_p, max_p)
+}
+
+/// Checks whether chord `seg_a` of `poly_a` belongs to a smoothly continuing stretch that diverges
+/// at `>= MIN_JUNCTION_ANGLE_DEG` (`2.0°`) from chord `seg_b` of `poly_b`, reaching perpendicular
+/// distance `>= MIN_PARALLEL_CORRIDOR_M` from `(c, d)`'s supporting line **within** `poly_b`'s
+/// smooth-continuation projection along `(c, d)`.
+fn diverges_from_other_continuation(
+    poly_a: PolyRef<'_>,
+    seg_a: usize,
+    poly_b: PolyRef<'_>,
+    seg_b: usize,
+) -> bool {
+    if seg_a >= poly_a.seg_count || seg_b >= poly_b.seg_count {
         return false;
     }
-    let u = samples[seg_idx + 1] - samples[seg_idx];
+    let (a, b) = poly_a.seg(seg_a);
+    let (c, d) = poly_b.seg(seg_b);
+    let u = b - a;
     let v = d - c;
     let lu = u.length();
     let lv = v.length();
@@ -2282,12 +2472,55 @@ fn is_diverging_polyline_chord(samples: &[DVec2], seg_idx: usize, c: DVec2, d: D
     if u_hat.perp_dot(v_hat).abs() < sin_floor {
         return false;
     }
-    // Walk forward and backward along smoothly continuing segments (< 2.0° turn) to see whether
-    // the polyline exits the 100 µm corridor band along the same direction.
-    let mut fwd = seg_idx;
+    let (b_min_proj, b_max_proj) = smooth_projection_span(poly_b, seg_b, c, v_hat);
+    let threshold = MIN_PARALLEL_CORRIDOR_M - CORRIDOR_BAND_TOL_M;
+
+    let seg_clears_band_in_projection = |p0: DVec2, p1: DVec2| -> bool {
+        let t0 = (p0 - c).dot(v_hat);
+        let t1 = (p1 - c).dot(v_hat);
+        let seg_lo = t0.min(t1);
+        let seg_hi = t0.max(t1);
+        let ov_lo = seg_lo.max(b_min_proj);
+        let ov_hi = seg_hi.min(b_max_proj);
+        if ov_lo > ov_hi + 1e-12 {
+            return false;
+        }
+        let dt = t1 - t0;
+        let (s_lo, s_hi) = if dt.abs() > 1e-15 {
+            (
+                ((ov_lo - t0) / dt).clamp(0.0, 1.0),
+                ((ov_hi - t0) / dt).clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 1.0)
+        };
+        let q_lo = p0 + (p1 - p0) * s_lo;
+        let q_hi = p0 + (p1 - p0) * s_hi;
+        let perp_lo = (q_lo - c).perp_dot(v_hat).abs();
+        let perp_hi = (q_hi - c).perp_dot(v_hat).abs();
+        perp_lo >= threshold || perp_hi >= threshold
+    };
+
+    if seg_clears_band_in_projection(a, b) {
+        return true;
+    }
+
+    // Walk forward along smoothly continuing segments (< 2.0° turn) of `poly_a`.
+    let mut cur = seg_a;
     let mut cur_dir = u_hat;
-    while fwd + 1 < seg_count {
-        let nxt = samples[fwd + 2] - samples[fwd + 1];
+    for _ in 0..poly_a.seg_count.saturating_sub(1) {
+        let next = if cur + 1 < poly_a.seg_count {
+            cur + 1
+        } else if poly_a.wrap {
+            0
+        } else {
+            break;
+        };
+        if next == seg_a {
+            break;
+        }
+        let (p0, p1) = poly_a.seg(next);
+        let nxt = p1 - p0;
         let ln = nxt.length();
         if ln < 1e-12 {
             break;
@@ -2296,31 +2529,58 @@ fn is_diverging_polyline_chord(samples: &[DVec2], seg_idx: usize, c: DVec2, d: D
         if cur_dir.dot(n_hat) <= 0.0 || cur_dir.perp_dot(n_hat).abs() >= sin_floor {
             break;
         }
-        fwd += 1;
+        cur = next;
         cur_dir = n_hat;
-        if super::read::segment_distance(samples[fwd + 1], c, d) >= MIN_PARALLEL_CORRIDOR_M {
+        if seg_clears_band_in_projection(p0, p1) {
             return true;
         }
     }
-    let mut bwd = seg_idx;
+
+    // Walk backward along smoothly continuing segments (< 2.0° turn) of `poly_a`.
+    cur = seg_a;
     cur_dir = u_hat;
-    while bwd > 0 {
-        let prev = samples[bwd] - samples[bwd - 1];
-        let lp = prev.length();
+    for _ in 0..poly_a.seg_count.saturating_sub(1) {
+        let prev = if cur > 0 {
+            cur - 1
+        } else if poly_a.wrap {
+            poly_a.seg_count - 1
+        } else {
+            break;
+        };
+        if prev == seg_a {
+            break;
+        }
+        let (p0, p1) = poly_a.seg(prev);
+        let prv = p1 - p0;
+        let lp = prv.length();
         if lp < 1e-12 {
             break;
         }
-        let p_hat = prev / lp;
+        let p_hat = prv / lp;
         if cur_dir.dot(p_hat) <= 0.0 || cur_dir.perp_dot(p_hat).abs() >= sin_floor {
             break;
         }
-        bwd -= 1;
+        cur = prev;
         cur_dir = p_hat;
-        if super::read::segment_distance(samples[bwd], c, d) >= MIN_PARALLEL_CORRIDOR_M {
+        if seg_clears_band_in_projection(p0, p1) {
             return true;
         }
     }
+
     false
+}
+
+/// Symmetric, order-independent diverging-chord exemption: returns `true` when either polyline
+/// diverges cleanly out of the `100 µm` band relative to the other's supporting line within their
+/// overlapping smooth-continuation projection.
+fn is_diverging_chord_pair(
+    poly_a: PolyRef<'_>,
+    seg_a: usize,
+    poly_b: PolyRef<'_>,
+    seg_b: usize,
+) -> bool {
+    diverges_from_other_continuation(poly_a, seg_a, poly_b, seg_b)
+        || diverges_from_other_continuation(poly_b, seg_b, poly_a, seg_a)
 }
 
 fn line_note_label(id: &str) -> String {

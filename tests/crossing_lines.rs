@@ -3,7 +3,9 @@
 //! (v0.2.9 crossing lines, Step 2).
 
 use fashioncraft::{
-    fitting::mesh_signature,
+    agent_headless::{HeadlessOptions, HeadlessSession},
+    fcraft,
+    fitting::{self, FittingProject, mesh_signature},
     garment::{
         CompiledGarment, GarmentTemplate, curves,
         domain::{Hole, InternalLine},
@@ -14,8 +16,9 @@ use fashioncraft::{
         meshing::{self, MeshingSettings, RefineZone},
         polygon::PolygonPattern,
         presets::{self, GarmentKind},
+        seam::{BoundaryRef, SeamSpec, Side},
         shapes2d::{self, InternalShapeKind},
-        template::{Panel, Placement},
+        template::{LEGACY_TEMPLATE_FORMATS, Panel, Placement},
     },
     garment_spec::{self, Body, GarmentSpec},
     model::{Material, Pattern},
@@ -584,6 +587,13 @@ fn historical_fixtures_mesh_bit_identically() {
             "698a597d03b00726",
         ),
         (
+            "near-miss:0.4um-0.5deg",
+            "ce12da6b64816bffea5a181e66b559c3892b63ef9be15f27d2c46dba89e6ab04",
+            "9c7ce79adc67ba7e85326a6e26a721245c45a823c1d4a1c7e0949813ce21eaac",
+            "e640cd5436728c1a0abbbba2d0c396f881795497eb47d0741f4457b4ccc4eea1",
+            "43e1389bb5b75b5c",
+        ),
+        (
             "near-miss:8um-90deg",
             "ad0c8336ade24e10cc18f9de76044f3fe98576f53939cc130675773c6ed8e411",
             "814fddd7231b1378e3718af9c7fbe9bc3b5d7b82cdf056777e1c6f2d99b2fc1e",
@@ -823,17 +833,12 @@ fn historical_fixtures_mesh_bit_identically() {
         .lines
         .push(line("l2", &[(0.25, 0.25 + 8e-6), (0.25, 0.40)], false));
 
-    // Confirm `0.4 µm @ 0.5°`'s legacy mesh is refused by OGC (so it could not be draped on
-    // `71da698` and rightly routes to the arrangement fallback under the shared OGC predicate).
+    // Confirm `0.4 µm @ 0.5°` compiles bit-identically to 71da698 (owner rule: what opens today
+    // keeps opening even when OGC refuses it) while draping still gives the same OGC error.
     {
-        let legacy_04 = near_04um_05deg.build_legacy_direct(&default_mat).unwrap();
-        let x: Vec<DVec3> = legacy_04.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
-        let tris: Vec<[usize; 3]> = legacy_04
-            .mesh
-            .triangles
-            .iter()
-            .map(|t| t.vertices)
-            .collect();
+        let built_04 = near_04um_05deg.build(&default_mat).unwrap();
+        let x: Vec<DVec3> = built_04.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+        let tris: Vec<[usize; 3]> = built_04.mesh.triangles.iter().map(|t| t.vertices).collect();
         let ogc_err = OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
             .expect_err("0.4 µm @ 0.5° legacy mesh must fail OGC initial-face check");
         assert!(
@@ -844,6 +849,7 @@ fn historical_fixtures_mesh_bit_identically() {
 
     for (label, poly) in [
         ("near-miss:8um-1.5deg", near_8um_15deg),
+        ("near-miss:0.4um-0.5deg", near_04um_05deg),
         ("near-miss:8um-90deg", near_8um_90deg),
     ] {
         let template = single_panel_template(poly, 0.2);
@@ -852,8 +858,8 @@ fn historical_fixtures_mesh_bit_identically() {
 
     assert_eq!(
         actual.len(),
-        51,
-        "expected 49 historical + 2 OGC-valid near-miss fixtures"
+        52,
+        "expected 49 historical + 3 LegacyDisjointWithFallback near-miss fixtures"
     );
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1346,13 +1352,11 @@ fn crossing_mesh_preserves_angle_and_area_bounds_away_from_acute_junctions() {
         .is_some_and(|e| e.contains("OGC degenerate initial face")),
         "0.4 µm + 0.5° legacy mesh must fail OGC initial-face check"
     );
-    let near_err = near_acute.build(&mat).err().expect(
-        "0.4 µm + 0.5° OGC-degenerate legacy mesh must fall back to arrangement and reject < 2.0°",
-    );
-    assert!(
-        near_err.contains("base_line") && near_err.contains("near_acute"),
-        "fallback error must name both lines: {near_err}"
-    );
+    let built_near_acute = near_acute
+        .build(&mat)
+        .expect("0.4 µm + 0.5° panel must return legacy mesh when arrangement rejects < 2.0°");
+    assert_eq!(built_near_acute.mesh.uv, near_legacy.mesh.uv);
+    assert!(built_near_acute.junction_vertices.is_empty());
 
     // 50 nm near-miss combined with a 0.5° approach: legacy triangulation yields a degenerate
     // `<= 1e-14 m²` sliver (rejected by `build` on `71da698`), so `build`/`triangulate_domain`
@@ -2947,8 +2951,8 @@ fn micro_v_notch_outline_builds_identically_and_real_double_backs_stay_rejected(
             .err()
             .expect("triangulate_domain must reject macro fold");
     assert!(
-        tri_fold_err.contains("double back"),
-        "expected double-back error from triangulate_domain for macro outline fold, got: {tri_fold_err}"
+        tri_fold_err.contains("double back") || tri_fold_err.contains("Self-intersecting"),
+        "expected double-back or self-intersection error from triangulate_domain for macro outline fold, got: {tri_fold_err}"
     );
 
     let mut macro_line_poly = rect_poly(0.3, 0.3, settings.clone());
@@ -3380,8 +3384,11 @@ fn legacy_ogc_degenerate_face_routes_to_arrangement_and_arrangement_meshes_pass_
             .unwrap_or_else(|e| panic!("{label}: OgcWorld::new failed on flat mesh: {e}"));
     };
 
-    // Part A: Panel with two internal lines ~1.2 µm apart whose legacy mesh compiles (> 1e-14 m²)
-    // yet contains a triangle with area in (1e-14, 5e-13) m² that OGC rejects.
+    // Part A: `1.2 µm` panel whose legacy mesh compiles (> 1e-14 m²) yet fails OGC: because the
+    // arrangement snaps `l2` (`0.0499995 m -> 0.0500000 m`), it cannot preserve boundaries
+    // identically, so `build` returns the legacy mesh unchanged (keeping any `!allow_ease` seam
+    // compiling). By contrast, when legacy meshing itself fails (`50 nm @ 90°`), arrangement takes
+    // over and `VbdSolver::new` + `step` succeed.
     let settings = MeshingSettings {
         target_edge_m: 0.025,
         ..Default::default()
@@ -3402,7 +3409,7 @@ fn legacy_ogc_degenerate_face_routes_to_arrangement_and_arrangement_meshes_pass_
     let mat = Material::default();
     let legacy = poly
         .build_legacy_direct(&mat)
-        .expect("direct legacy mesh must compile (> 1e-14 m²) to reproduce Mac defect 2");
+        .expect("direct legacy mesh must compile (> 1e-14 m²)");
     let legacy_min_area = legacy
         .mesh
         .triangles
@@ -3413,30 +3420,37 @@ fn legacy_ogc_degenerate_face_routes_to_arrangement_and_arrangement_meshes_pass_
         legacy_min_area > 1e-14 && legacy_min_area < 5e-13,
         "reproducer precondition: legacy min triangle area must lie in (1e-14, 5e-13) m², got {legacy_min_area:.3e}"
     );
-    let legacy_x: Vec<DVec3> = legacy.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
-    let legacy_tris: Vec<[usize; 3]> = legacy.mesh.triangles.iter().map(|t| t.vertices).collect();
-    let legacy_ogc_err = OgcWorld::new(
-        &legacy_x,
-        legacy_tris,
-        legacy_x.len(),
-        std::iter::empty::<[usize; 2]>(),
-    )
-    .expect_err("legacy mesh must fail OgcWorld::new with OGC degenerate initial face");
-    assert!(
-        legacy_ogc_err.contains("OGC degenerate initial face"),
-        "expected OGC degenerate initial face, got: {legacy_ogc_err}"
+    let built_12 = poly.build(&mat).unwrap();
+    assert_eq!(
+        built_12.mesh.uv, legacy.mesh.uv,
+        "1.2 µm fallback must return legacy mesh when arrangement shifts boundary l2"
     );
 
-    let tmpl = single_panel_template(poly, 0.2);
+    let mut sliver_ortho = rect_poly(
+        0.6,
+        0.5,
+        MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        },
+    );
+    sliver_ortho
+        .lines
+        .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+    sliver_ortho
+        .lines
+        .push(line("l2", &[(0.35, 0.25 - 5e-8), (0.35, 0.10)], false));
+    assert!(sliver_ortho.build_legacy_direct(&mat).is_err());
+
+    let tmpl = single_panel_template(sliver_ortho, 0.2);
     let compiled = tmpl
         .compile()
-        .expect("panel with OGC-degenerate legacy face must compile via arrangement fallback");
-    assert_ogc_valid_flat("mac_defect2_fallback", &compiled);
+        .expect("50 nm @ 90° panel whose legacy build fails must compile via arrangement fallback");
+    assert_ogc_valid_flat("sliver_ortho_fallback", &compiled);
 
     let mut state = compiled.initial_state.clone();
-    let mut solver = VbdSolver::new(std::sync::Arc::new(compiled), None, &state).expect(
-        "VbdSolver::new must succeed after routing OGC-degenerate legacy mesh to arrangement",
-    );
+    let mut solver = VbdSolver::new(std::sync::Arc::new(compiled), None, &state)
+        .expect("VbdSolver::new must succeed after routing legacy-failing sliver to arrangement");
     let vbd_settings = VbdSettings {
         dt: 1.0 / 240.0,
         iterations: 2,
@@ -3534,4 +3548,767 @@ fn legacy_ogc_degenerate_face_routes_to_arrangement_and_arrangement_meshes_pass_
             .unwrap_or_else(|e| panic!("{label}: compile failed: {e}"));
         assert_ogc_valid_flat(label, &compiled);
     }
+}
+
+/// Owner decision (b5d-owner + b5d-cache): on `LegacyDisjointWithFallback`, if the legacy mesh
+/// compiles (`area > 1e-14`) and OGC refuses it, the arrangement is used only if it succeeds AND
+/// preserves every boundary curve and its length identically to legacy; otherwise the unmodified
+/// legacy mesh is returned (keeping `!allow_ease` seams and `0.4 µm @ 0.5°` compiling bit-
+/// identically to `71da698`). Only when legacy meshing itself fails (`Err` or `area <= 1e-14`)
+/// does the arrangement (or its error) take over unconditionally.
+#[test]
+fn legacy_ogc_refused_fallback_preserves_boundaries_and_non_ease_seams() {
+    let mat = Material::default();
+
+    // 1. `0.4 µm @ 0.5°`: legacy builds (`area > 1e-14`), OGC refuses, arrangement rejects `< 2°`
+    // -> must return the exact legacy mesh (same as `build_legacy_direct`), and all four entry
+    // points must agree (`Ok`).
+    let mut near_04 = rect_poly(
+        0.5,
+        0.5,
+        MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        },
+    );
+    near_04
+        .lines
+        .push(line("base_line", &[(0.10, 0.25), (0.40, 0.25)], false));
+    let rad05 = 0.5_f64.to_radians();
+    let s2 = DVec2::new(0.20, 0.25 + 4e-7);
+    let e2 = s2 + DVec2::new(rad05.cos(), rad05.sin()) * 0.15;
+    near_04
+        .lines
+        .push(line("near_acute", &[(s2.x, s2.y), (e2.x, e2.y)], false));
+
+    let outer_04 = near_04.outer_points().unwrap();
+    near_04
+        .validate_geometry()
+        .expect("0.4 µm @ 0.5° must pass validate_geometry");
+    apply::check(&near_04).expect("0.4 µm @ 0.5° must pass grading::apply::check");
+    let tri_04 = meshing::triangulate_domain(
+        &outer_04,
+        &near_04.edges,
+        &near_04.holes,
+        &near_04.lines,
+        &near_04.meshing_settings(),
+    )
+    .expect("0.4 µm @ 0.5° must pass triangulate_domain via legacy mesh");
+    let built_04 = near_04
+        .build(&mat)
+        .expect("0.4 µm @ 0.5° must build via legacy mesh");
+    let direct_04 = near_04.build_legacy_direct(&mat).unwrap();
+    assert_eq!(built_04.mesh.uv, direct_04.mesh.uv);
+    assert_eq!(built_04.boundaries, direct_04.boundaries);
+    assert_eq!(tri_04.uv, direct_04.mesh.uv);
+    assert!(built_04.junction_vertices.is_empty());
+
+    // 2. Review Check 3 item 2: `1.2 µm` panel paired with a `!allow_ease` seam matched to
+    // pre-snap `l2` (`0.0499995 m`). Arrangement snaps `l2` to `0.0500000 m` (shifting its
+    // length > 1e-8), so the boundary-identity check must return the legacy mesh and let
+    // `GarmentTemplate::compile()` succeed.
+    let settings = MeshingSettings {
+        target_edge_m: 0.025,
+        ..Default::default()
+    };
+    let mut p0 = rect_poly(0.2, 0.2, settings.clone());
+    p0.lines.push(line(
+        "l1",
+        &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+        false,
+    ));
+    p0.lines
+        .push(line("l2", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+    let mut p1 = rect_poly(0.2, 0.2, settings);
+    p1.lines
+        .push(line("mate", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+
+    let mut tmpl = single_panel_template(p0.clone(), 0.2);
+    let mut p1_panel = tmpl.panels[0].clone();
+    p1_panel.id = "p1".into();
+    p1_panel.name = "p1".into();
+    p1_panel.polygon = Some(p1);
+    p1_panel.placement = Placement {
+        translation: DVec3::new(0.5, 0.0, 0.0),
+        rotation_degrees: DVec3::ZERO,
+    };
+    tmpl.panels.push(p1_panel);
+    tmpl.seams.push(SeamSpec {
+        id: "s_ease".into(),
+        a: BoundaryRef {
+            panel: "p0".into(),
+            side: Side::Bottom,
+            edge: Some("l2".into()),
+            range: [0.0, 1.0],
+            reversed: false,
+        },
+        a_tail: vec![],
+        b: BoundaryRef {
+            panel: "p1".into(),
+            side: Side::Bottom,
+            edge: Some("mate".into()),
+            range: [0.0, 1.0],
+            reversed: false,
+        },
+        b_tail: vec![],
+        reverse_b: false,
+        stiffness: 50_000.0,
+        allow_ease: false,
+        notches: vec![],
+    });
+    let compiled = tmpl
+        .compile()
+        .expect("1.2 µm panel with !allow_ease seam matched to pre-snap l2 must compile");
+    assert_eq!(compiled.seams.len(), 1);
+    assert!(
+        (compiled.seams[0].lengths[0] - 0.049_999_5).abs() < 1e-12,
+        "seam length must match pre-snap l2 (0.0499995 m), got {}",
+        compiled.seams[0].lengths[0]
+    );
+    let built_p0 = p0.build(&mat).unwrap();
+    let direct_p0 = p0.build_legacy_direct(&mat).unwrap();
+    assert_eq!(built_p0.mesh.uv, direct_p0.mesh.uv);
+    assert!(built_p0.junction_vertices.is_empty());
+
+    // 3. When legacy meshing itself fails (`area <= 1e-14`, e.g. `50 nm @ 90°`), the arrangement
+    // takes over and passes `VbdSolver::new` + `step`; for `50 nm @ 0.5°`, the arrangement error
+    // surfaces.
+    let mut sliver_ortho = rect_poly(
+        0.6,
+        0.5,
+        MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        },
+    );
+    sliver_ortho
+        .lines
+        .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+    sliver_ortho
+        .lines
+        .push(line("l2", &[(0.35, 0.25 - 5e-8), (0.35, 0.10)], false));
+    assert!(
+        sliver_ortho.build_legacy_direct(&mat).is_err(),
+        "50 nm @ 90° precondition: legacy build itself must fail with degenerate triangle"
+    );
+    let compiled_sliv = single_panel_template(sliver_ortho, 0.2)
+        .compile()
+        .expect("50 nm @ 90° must compile via arrangement fallback");
+    let mut state = compiled_sliv.initial_state.clone();
+    let mut solver = VbdSolver::new(std::sync::Arc::new(compiled_sliv), None, &state)
+        .expect("50 nm @ 90° arrangement mesh must pass VbdSolver::new");
+    solver
+        .step(
+            &mut state,
+            &VbdSettings {
+                dt: 1.0 / 240.0,
+                iterations: 2,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("50 nm @ 90° short VBD step must succeed");
+}
+
+/// Review Medium 1: exact 320-row double-back sweep (`2A_line_sym` 160 rows, `2B_line_asym` 100
+/// rows, `2C_outer_v` 60 rows) asserting zero differences against `71da698`'s `PolygonPattern::build`
+/// rule computed directly from its mathematical definition, full parity across `validate_geometry`,
+/// `grading::apply::check`, `triangulate_domain`, and `build`, and preservation of the
+/// `1.1 µm @ 48.45°` outer V-notch (both standalone and with crossing internal lines).
+#[test]
+fn double_back_320_row_sweep_matches_71da698_build_rule() {
+    fn intersects_71da698(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
+        let eps = 1e-12;
+        if a.min(b).x > c.max(d).x + eps
+            || c.min(d).x > a.max(b).x + eps
+            || a.min(b).y > c.max(d).y + eps
+            || c.min(d).y > a.max(b).y + eps
+        {
+            return false;
+        }
+        let cross = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
+        cross(a, b, c) * cross(a, b, d) <= eps * eps && cross(c, d, a) * cross(c, d, b) <= eps * eps
+    }
+
+    fn outer_valid_71da698(pts: &[DVec2]) -> bool {
+        let n = pts.len();
+        if n < 3 || pts.iter().any(|p| !p.is_finite()) {
+            return false;
+        }
+        let mut area = 0.0;
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            area += a.perp_dot(b) * 0.5;
+            if a.distance(b) < 1e-6 {
+                return false;
+            }
+            for j in i + 1..n {
+                if j == i + 1 || (i == 0 && j == n - 1) {
+                    continue;
+                }
+                if intersects_71da698(a, b, pts[j], pts[(j + 1) % n]) {
+                    return false;
+                }
+            }
+        }
+        area > 1e-8
+    }
+
+    fn open_line_simple_71da698(pts: &[DVec2]) -> bool {
+        if pts.len() < 2 || pts.iter().any(|p| !p.is_finite()) {
+            return false;
+        }
+        let segs: Vec<[DVec2; 2]> = pts.windows(2).map(|w| [w[0], w[1]]).collect();
+        for (i, [a, b]) in segs.iter().copied().enumerate() {
+            if a.distance(b) < 1e-6 {
+                return false;
+            }
+            if i + 1 < segs.len() {
+                let d = segs[i + 1][1];
+                if (b - a).perp_dot(d - b).abs() < 1e-12 && (b - a).dot(d - b) < 0.0 {
+                    return false;
+                }
+            }
+            for (j, [c, d]) in segs.iter().copied().enumerate().skip(i + 1) {
+                if j == i + 1 {
+                    continue;
+                }
+                if intersects_71da698(a, b, c, d) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    let mat = Material::default();
+    let settings = MeshingSettings {
+        target_edge_m: 0.05,
+        ..Default::default()
+    };
+
+    let angles_20 = [
+        0.00001_f64,
+        0.0001,
+        0.001,
+        0.005,
+        0.01,
+        0.02,
+        0.03,
+        0.05,
+        0.1,
+        0.3,
+        0.32,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        15.0,
+        48.45,
+        90.0,
+        150.0,
+        179.9999,
+    ];
+    let mut total_rows = 0usize;
+    let mut diffs = Vec::<String>::new();
+
+    // 2A_line_sym: 8 leg lengths × 20 angles = 160 rows.
+    let legs_2a = [
+        0.5e-6, 0.9999e-6, 1.0e-6, 1.0001e-6, 1.1e-6, 2.0e-6, 3.0e-6, 5.0e-6,
+    ];
+    for &leg in &legs_2a {
+        for &ang in &angles_20 {
+            total_rows += 1;
+            let rad = ang.to_radians();
+            let p0 = DVec2::new(0.15, 0.15);
+            let p1 = p0 + DVec2::new(leg, 0.0);
+            let p2 = p1 + DVec2::new(-rad.cos(), rad.sin()) * leg;
+            let mut poly = rect_poly(0.3, 0.3, settings.clone());
+            poly.lines.push(line(
+                "micro_fold",
+                &[(p0.x, p0.y), (p1.x, p1.y), (p2.x, p2.y)],
+                false,
+            ));
+            let expected_pre = open_line_simple_71da698(&[p0, p1, p2]);
+            let expected_build = expected_pre && poly.build_legacy_direct(&mat).is_ok();
+            let outer = poly.outer_points().unwrap();
+            let r_val = poly.validate_geometry().is_ok();
+            let r_chk = apply::check(&poly).is_ok();
+            let r_tri = meshing::triangulate_domain(
+                &outer,
+                &poly.edges,
+                &poly.holes,
+                &poly.lines,
+                &settings,
+            )
+            .is_ok();
+            let r_bld = poly.build(&mat).is_ok();
+            if r_val != expected_pre
+                || r_chk != expected_pre
+                || r_bld != expected_build
+                || r_tri != r_bld
+            {
+                diffs.push(format!(
+                    "2A leg={:.4}um ang={ang}deg: exp_pre={expected_pre} exp_bld={expected_build} got val={r_val} chk={r_chk} tri={r_tri} bld={r_bld}",
+                    leg * 1e6
+                ));
+            }
+        }
+    }
+
+    // 2B_line_asym: l1 = 0.10 m, 5 l2 lengths × 20 angles = 100 rows.
+    let l1 = 0.10;
+    let l2s_2b = [1.1e-6, 2.0e-6, 5.0e-6, 100.0e-6, 0.10];
+    for &l2 in &l2s_2b {
+        for &ang in &angles_20 {
+            total_rows += 1;
+            let rad = ang.to_radians();
+            let p0 = DVec2::new(0.10, 0.15);
+            let p1 = p0 + DVec2::new(l1, 0.0);
+            let p2 = p1 + DVec2::new(-rad.cos(), rad.sin()) * l2;
+            let mut poly = rect_poly(0.35, 0.35, settings.clone());
+            poly.lines.push(line(
+                "asym_fold",
+                &[(p0.x, p0.y), (p1.x, p1.y), (p2.x, p2.y)],
+                false,
+            ));
+            let expected_pre = open_line_simple_71da698(&[p0, p1, p2]);
+            let expected_build = expected_pre && poly.build_legacy_direct(&mat).is_ok();
+            let outer = poly.outer_points().unwrap();
+            let r_val = poly.validate_geometry().is_ok();
+            let r_chk = apply::check(&poly).is_ok();
+            let r_tri = meshing::triangulate_domain(
+                &outer,
+                &poly.edges,
+                &poly.holes,
+                &poly.lines,
+                &settings,
+            )
+            .is_ok();
+            let r_bld = poly.build(&mat).is_ok();
+            if r_val != expected_pre
+                || r_chk != expected_pre
+                || r_bld != expected_build
+                || r_tri != r_bld
+            {
+                diffs.push(format!(
+                    "2B l2={:.4}um ang={ang}deg: exp_pre={expected_pre} exp_bld={expected_build} got val={r_val} chk={r_chk} tri={r_tri} bld={r_bld}",
+                    l2 * 1e6
+                ));
+            }
+        }
+    }
+
+    // 2C_outer_v: inward V-indentation on `outer`, 4 leg lengths × 15 angles = 60 rows.
+    let legs_2c = [1.0001e-6, 1.1e-6, 2.0e-6, 5.0e-6];
+    let angles_15 = [
+        0.00001_f64,
+        0.0001,
+        0.001,
+        0.005,
+        0.01,
+        0.02,
+        0.05,
+        0.1,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        15.0,
+        48.45,
+        90.0,
+    ];
+    for &leg in &legs_2c {
+        for &ang in &angles_15 {
+            total_rows += 1;
+            let half = (ang * 0.5).to_radians();
+            let dx = leg * half.sin();
+            let dy = leg * half.cos();
+            let pts = vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.15 - dx, 0.0),
+                DVec2::new(0.15, dy),
+                DVec2::new(0.15 + dx, 0.0),
+                DVec2::new(0.30, 0.0),
+                DVec2::new(0.30, 0.30),
+                DVec2::new(0.0, 0.30),
+            ];
+            let poly = PolygonPattern {
+                points: pts.clone(),
+                edges: vec![
+                    "b0".into(),
+                    "v0".into(),
+                    "v1".into(),
+                    "b1".into(),
+                    "right".into(),
+                    "top".into(),
+                    "left".into(),
+                ],
+                ..rect_poly(0.3, 0.3, settings.clone())
+            };
+            let expected_pre = outer_valid_71da698(&pts);
+            let expected_build = expected_pre && poly.build_legacy_direct(&mat).is_ok();
+            let r_val = poly.validate_geometry().is_ok();
+            let r_chk = apply::check(&poly).is_ok();
+            let r_tri =
+                meshing::triangulate_domain(&pts, &poly.edges, &poly.holes, &poly.lines, &settings)
+                    .is_ok();
+            let r_bld = poly.build(&mat).is_ok();
+            if r_val != expected_pre
+                || r_chk != expected_pre
+                || r_bld != expected_build
+                || r_tri != r_bld
+            {
+                diffs.push(format!(
+                    "2C leg={:.4}um ang={ang}deg: exp_pre={expected_pre} exp_bld={expected_build} got val={r_val} chk={r_chk} tri={r_tri} bld={r_bld}",
+                    leg * 1e6
+                ));
+            }
+        }
+    }
+
+    assert_eq!(
+        total_rows, 320,
+        "sweep must cover exact 320 rows (160+100+60)"
+    );
+    assert!(
+        diffs.is_empty(),
+        "found {} difference(s) vs 71da698 build rule (first 10):\n{}",
+        diffs.len(),
+        diffs
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // Confirm `1.1 µm @ 48.45°` outer V-notch stays accepted even when crossing lines route the
+    // panel through `PlanarArrangement::build`.
+    let half = (48.45_f64 * 0.5).to_radians();
+    let dx = 1.1e-6 * half.sin();
+    let dy = 1.1e-6 * half.cos();
+    let mut v_with_cross = PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.15 - dx, 0.0),
+            DVec2::new(0.15, dy),
+            DVec2::new(0.15 + dx, 0.0),
+            DVec2::new(0.30, 0.0),
+            DVec2::new(0.30, 0.30),
+            DVec2::new(0.0, 0.30),
+        ],
+        edges: vec![
+            "b0".into(),
+            "v0".into(),
+            "v1".into(),
+            "b1".into(),
+            "right".into(),
+            "top".into(),
+            "left".into(),
+        ],
+        ..rect_poly(0.3, 0.3, settings.clone())
+    };
+    v_with_cross
+        .lines
+        .push(line("h", &[(0.05, 0.15), (0.25, 0.15)], false));
+    v_with_cross
+        .lines
+        .push(line("v", &[(0.15, 0.05), (0.15, 0.25)], false));
+    v_with_cross
+        .validate_geometry()
+        .expect("1.1 µm @ 48.45° outer V-notch with crossing lines must validate");
+    v_with_cross
+        .build(&mat)
+        .expect("1.1 µm @ 48.45° outer V-notch with crossing lines must build");
+}
+
+/// Owner decision (b5d-cache): loose `.json` projects with a stale or unsigned fitting cache drop
+/// `state` and `mesh_signature` at read time in `FittingProject::load_with_warnings()` with the
+/// exact `.fcraft` warning, without modifying disk or weakening `FittingProject::compile()`;
+/// matching states (including legacy-tag files) stay bit-identical; uncompilable templates do not
+/// fail load or drop state; `HeadlessSession::open` surfaces the warning.
+#[test]
+fn json_stale_fitting_cache_dropped_at_load_matching_fcraft() {
+    let dir = std::env::temp_dir().join(format!(
+        "fashioncraft-b5d-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let avatar_path = dir.join("box.obj");
+    std::fs::write(
+        &avatar_path,
+        "v -0.15 0.95 -0.1\nv 0.15 0.95 -0.1\nv 0.15 1.45 -0.1\nv -0.15 1.45 -0.1\n\
+         v -0.15 0.95 0.1\nv 0.15 0.95 0.1\nv 0.15 1.45 0.1\nv -0.15 1.45 0.1\n\
+         f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 4 8 7\nf 4 7 3\nf 1 5 8\nf 1 8 4\nf 2 3 7\nf 2 7 6\n",
+    )
+    .unwrap();
+
+    let make_valid_project = || {
+        let mut p = FittingProject::basic(GarmentKind::Tshirt, 0, avatar_path.clone());
+        p.template = GarmentTemplate::two_panel_demo();
+        let mut scene = p.compile().unwrap();
+        for (k, x) in scene.state.x.iter_mut().enumerate() {
+            x.y += (k as f64 * 0.17).sin() * 1e-4;
+        }
+        scene.state.time = 0.25;
+        let sig = mesh_signature(&p.template, &scene.garment).unwrap();
+        p.state = Some(scene.state);
+        p.mesh_signature = Some(sig);
+        p
+    };
+
+    // Helper: write a raw JSON project directly without recomputing `mesh_signature`.
+    let write_raw_json = |path: &Path, project: &FittingProject| {
+        std::fs::write(path, serde_json::to_string_pretty(project).unwrap()).unwrap();
+    };
+
+    let assert_state_bits_eq = |a: &fashioncraft::model::State, b: &fashioncraft::model::State| {
+        assert_eq!(a.time.to_bits(), b.time.to_bits());
+        assert_eq!(a.x.len(), b.x.len());
+        assert_eq!(a.v.len(), b.v.len());
+        for (pa, pb) in a.x.iter().zip(&b.x) {
+            assert_eq!(
+                pa.to_array().map(f64::to_bits),
+                pb.to_array().map(f64::to_bits)
+            );
+        }
+        for (va, vb) in a.v.iter().zip(&b.v) {
+            assert_eq!(
+                va.to_array().map(f64::to_bits),
+                vb.to_array().map(f64::to_bits)
+            );
+        }
+    };
+
+    // 1. Matching state (current format) keeps `state` and `mesh_signature` bit-identical with no warning.
+    let valid = make_valid_project();
+    let valid_path = dir.join("valid.json");
+    valid.save(&valid_path).unwrap();
+    let (loaded_valid, warnings_valid) = FittingProject::load_with_warnings(&valid_path).unwrap();
+    assert!(
+        warnings_valid.is_empty(),
+        "matching state must produce no warnings, got {warnings_valid:?}"
+    );
+    assert_state_bits_eq(
+        loaded_valid.state.as_ref().unwrap(),
+        valid.state.as_ref().unwrap(),
+    );
+    assert_eq!(loaded_valid.mesh_signature, valid.mesh_signature);
+
+    // 1b. Legacy-tag `.json` whose state matches keeps state bit-identical with NO drape-dropped warning.
+    for tag in LEGACY_TEMPLATE_FORMATS {
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&valid_path).unwrap()).unwrap();
+        raw["template"]["format"] = serde_json::Value::String((*tag).to_owned());
+        // Recompute signature under the legacy tag (just as an older build wrote it).
+        let compiled = valid.template.compile().unwrap();
+        let mut legacy_proj = valid.clone();
+        legacy_proj.template.format = (*tag).to_owned();
+        let legacy_sig = mesh_signature(&legacy_proj.template, &compiled).unwrap();
+        raw["mesh_signature"] = serde_json::Value::String(legacy_sig.clone());
+        let legacy_path = dir.join(format!("legacy-{tag}.json"));
+        std::fs::write(&legacy_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        let (loaded_legacy, warnings_legacy) =
+            FittingProject::load_with_warnings(&legacy_path).unwrap();
+        assert_eq!(
+            warnings_legacy,
+            vec![fitting::LEGACY_DOCUMENT_WARNING.to_owned()],
+            "legacy-tag matching cache must only emit LEGACY_DOCUMENT_WARNING, got {warnings_legacy:?}"
+        );
+        assert_state_bits_eq(
+            loaded_legacy.state.as_ref().unwrap(),
+            valid.state.as_ref().unwrap(),
+        );
+        assert_eq!(
+            loaded_legacy.mesh_signature.as_deref(),
+            Some(legacy_sig.as_str())
+        );
+        loaded_legacy.compile().unwrap();
+    }
+
+    // 2. Same stale project saved as `.json` and as `.fcraft` gives the exact same outcome and warning:
+    //    (a) vertex-count mismatch; (b) same vertex count, different mesh/signature.
+    let fcraft_extract_root = dir.join("extract");
+    std::fs::create_dir_all(&fcraft_extract_root).unwrap();
+
+    for (label, mutate_template) in [
+        (
+            "vertex_count_diff",
+            (|t: &mut GarmentTemplate| {
+                t.panels[0].pattern.nx += 1;
+            }) as fn(&mut GarmentTemplate),
+        ),
+        (
+            "same_count_sig_diff",
+            (|t: &mut GarmentTemplate| {
+                // Swap nx/ny so vertex count stays identical while mesh signature changes.
+                let nx = t.panels[0].pattern.nx;
+                let ny = t.panels[0].pattern.ny;
+                t.panels[0].pattern.nx = ny + 1;
+                t.panels[0].pattern.ny = nx;
+                // Adjust back if nx == ny so vertex count is identical: use nx=3, ny=4 vs nx=4, ny=3.
+                t.panels[0].pattern.nx = 4;
+                t.panels[0].pattern.ny = 3;
+            }) as fn(&mut GarmentTemplate),
+        ),
+    ] {
+        let mut base = make_valid_project();
+        if label == "same_count_sig_diff" {
+            base.template.panels[0].pattern.nx = 3;
+            base.template.panels[0].pattern.ny = 4;
+            let scene = base.compile().unwrap();
+            let sig = mesh_signature(&base.template, &scene.garment).unwrap();
+            base.state = Some(scene.state);
+            base.mesh_signature = Some(sig);
+        }
+        // Save a valid `.fcraft` first, then rewrite `project.json` inside the archive with the
+        // mutated template so the `.fcraft` cache stays from the original mesh.
+        let fcraft_path = dir.join(format!("stale-{label}.fcraft"));
+        fcraft::save(&base, &fcraft_path).unwrap();
+
+        let mut mutated = base.clone();
+        mutate_template(&mut mutated.template);
+
+        // Patch `project.json` inside the `.fcraft` archive to use `mutated.template` while
+        // keeping the original cache files and manifest hash updated for `project.json`.
+        {
+            use std::io::{Cursor, Read, Write};
+            let orig_bytes = std::fs::read(&fcraft_path).unwrap();
+            let mut zip_in = zip::ZipArchive::new(Cursor::new(orig_bytes)).unwrap();
+            let mut entries = Vec::new();
+            for i in 0..zip_in.len() {
+                let mut f = zip_in.by_index(i).unwrap();
+                let mut data = Vec::new();
+                f.read_to_end(&mut data).unwrap();
+                entries.push((f.name().to_owned(), data));
+            }
+            let mut new_project_bytes = Vec::new();
+            for (name, data) in &mut entries {
+                if name == "project.json" {
+                    let mut proj_in_zip: FittingProject = serde_json::from_slice(data).unwrap();
+                    proj_in_zip.template = mutated.template.clone();
+                    *data = serde_json::to_vec_pretty(&proj_in_zip).unwrap();
+                    new_project_bytes = data.clone();
+                }
+            }
+            let new_hash = fcraft::sha256_hex(&new_project_bytes);
+            for (name, data) in &mut entries {
+                if name == "manifest.json" {
+                    let mut m: serde_json::Value = serde_json::from_slice(data).unwrap();
+                    m["entries"]["project.json"]["sha256"] =
+                        serde_json::Value::String(new_hash.clone());
+                    m["entries"]["project.json"]["bytes"] =
+                        serde_json::Value::from(new_project_bytes.len() as u64);
+                    *data = serde_json::to_vec_pretty(&m).unwrap();
+                }
+            }
+            let mut out = Vec::new();
+            {
+                let mut zw = zip::ZipWriter::new(Cursor::new(&mut out));
+                for (name, data) in entries {
+                    let opts = if name == "mimetype" {
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored)
+                    } else {
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated)
+                    };
+                    zw.start_file(name, opts).unwrap();
+                    zw.write_all(&data).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            std::fs::write(&fcraft_path, out).unwrap();
+        }
+
+        let json_path = dir.join(format!("stale-{label}.json"));
+        write_raw_json(&json_path, &mutated);
+        let disk_before = std::fs::read(&json_path).unwrap();
+
+        let (json_proj, json_warnings) = FittingProject::load_with_warnings(&json_path).unwrap();
+        let disk_after = std::fs::read(&json_path).unwrap();
+        assert_eq!(
+            disk_before, disk_after,
+            "{label}: opening a stale .json must never write to disk"
+        );
+
+        let fcraft_opened = fcraft::open_in(&fcraft_path, &fcraft_extract_root).unwrap();
+
+        assert!(
+            json_proj.state.is_none() && json_proj.mesh_signature.is_none(),
+            "{label}: stale .json must clear state and mesh_signature"
+        );
+        assert!(
+            fcraft_opened.project.state.is_none() && fcraft_opened.project.mesh_signature.is_none(),
+            "{label}: stale .fcraft must clear state and mesh_signature"
+        );
+        assert_eq!(
+            json_warnings, fcraft_opened.warnings,
+            "{label}: .json and .fcraft warnings must match verbatim"
+        );
+        assert_eq!(json_warnings.len(), 1);
+        assert!(
+            json_warnings[0].starts_with("The saved drape was dropped ("),
+            "{label}: unexpected warning {:?}",
+            json_warnings
+        );
+
+        // Compiles cleanly and starts from flat placement.
+        let compiled = json_proj
+            .compile()
+            .expect("stale .json after load must compile cleanly");
+        assert_eq!(compiled.state.x, compiled.garment.initial_state.x);
+
+        // Non-test `load()` caller: `HeadlessSession::open` must open and surface the warning.
+        let session = HeadlessSession::open(&json_path, HeadlessOptions::default())
+            .expect("HeadlessSession::open must succeed on stale-cache .json");
+        assert!(
+            session.status.contains("The saved drape was dropped"),
+            "{label}: HeadlessSession::open must report dropped drape in status, got {:?}",
+            session.status
+        );
+    }
+
+    // 3. State present with `mesh_signature = None` is treated identically to a mismatch.
+    let mut unsigned = make_valid_project();
+    unsigned.mesh_signature = None;
+    let unsigned_path = dir.join("unsigned.json");
+    write_raw_json(&unsigned_path, &unsigned);
+    let (loaded_unsigned, warnings_unsigned) =
+        FittingProject::load_with_warnings(&unsigned_path).unwrap();
+    assert!(loaded_unsigned.state.is_none() && loaded_unsigned.mesh_signature.is_none());
+    assert_eq!(
+        warnings_unsigned,
+        vec![
+            "The saved drape was dropped (it was made for a different pattern or mesh); simulate again."
+        ]
+    );
+    loaded_unsigned.compile().unwrap();
+
+    // 4. Uncompilable template: `load_with_warnings` returns `Ok` (no new load error) and does NOT
+    //    drop `state`.
+    let mut broken = make_valid_project();
+    broken.template.panels[0].fabric = "missing_fabric".into();
+    let broken_path = dir.join("broken-template.json");
+    write_raw_json(&broken_path, &broken);
+    let (loaded_broken, warnings_broken) =
+        FittingProject::load_with_warnings(&broken_path).unwrap();
+    assert!(
+        loaded_broken.state.is_some(),
+        "uncompilable template must not drop state on load"
+    );
+    assert!(
+        !warnings_broken
+            .iter()
+            .any(|w| w.contains("The saved drape was dropped")),
+        "uncompilable template must not emit drape-dropped warning: {warnings_broken:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -441,19 +441,87 @@ pub fn triangulate_domain(
     triangulate_validated(points, names, holes, lines, settings, domain)
 }
 
-fn has_degenerate_material_triangle(mesh: &TriangulatedContour) -> bool {
+fn has_legacy_degenerate_triangle(mesh: &TriangulatedContour) -> bool {
     mesh.faces.iter().any(|&[a, b, c]| {
         let pa = mesh.uv[a];
         let pb = mesh.uv[b];
         let pc = mesh.uv[c];
         let area = (pb - pa).perp_dot(pc - pa) * 0.5;
         area <= 1e-14
-            || crate::ogc::initial_face_is_degenerate(
-                pa.extend(0.0),
-                pb.extend(0.0),
-                pc.extend(0.0),
-            )
     })
+}
+
+fn has_ogc_degenerate_triangle(mesh: &TriangulatedContour) -> bool {
+    mesh.faces.iter().any(|&[a, b, c]| {
+        let pa = mesh.uv[a];
+        let pb = mesh.uv[b];
+        let pc = mesh.uv[c];
+        crate::ogc::initial_face_is_degenerate(pa.extend(0.0), pb.extend(0.0), pc.extend(0.0))
+    })
+}
+
+fn has_degenerate_material_triangle(mesh: &TriangulatedContour) -> bool {
+    has_legacy_degenerate_triangle(mesh) || has_ogc_degenerate_triangle(mesh)
+}
+
+fn chain_length(uv: &[DVec2], ids: &[usize]) -> f64 {
+    ids.windows(2).map(|w| uv[w[0]].distance(uv[w[1]])).sum()
+}
+
+fn point_on_chain_distance(p: DVec2, uv: &[DVec2], ids: &[usize]) -> f64 {
+    ids.windows(2)
+        .map(|w| segment_distance(p, uv[w[0]], uv[w[1]]))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Returns `true` when `arranged` preserves every named boundary curve and its arclength
+/// identically to `legacy` (allowing only exact collinear Steiner subdivisions along the same
+/// segments, never vertex snaps that shift endpoints or curve lengths).
+fn boundaries_match_legacy(legacy: &TriangulatedContour, arranged: &TriangulatedContour) -> bool {
+    if legacy.boundaries.len() != arranged.boundaries.len() {
+        return false;
+    }
+    const BOUNDARY_TOL_M: f64 = 1e-12;
+    for (name, leg_ids) in &legacy.boundaries {
+        let Some(arr_ids) = arranged.boundaries.get(name) else {
+            return false;
+        };
+        if leg_ids.len() < 2 || arr_ids.len() < 2 {
+            return false;
+        }
+        let Some(&leg_first) = leg_ids.first() else {
+            return false;
+        };
+        let Some(&leg_last) = leg_ids.last() else {
+            return false;
+        };
+        let Some(&arr_first) = arr_ids.first() else {
+            return false;
+        };
+        let Some(&arr_last) = arr_ids.last() else {
+            return false;
+        };
+        if legacy.uv[leg_first].distance(arranged.uv[arr_first]) > BOUNDARY_TOL_M
+            || legacy.uv[leg_last].distance(arranged.uv[arr_last]) > BOUNDARY_TOL_M
+        {
+            return false;
+        }
+        let leg_len = chain_length(&legacy.uv, leg_ids);
+        let arr_len = chain_length(&arranged.uv, arr_ids);
+        if (leg_len - arr_len).abs() > BOUNDARY_TOL_M * leg_len.max(arr_len).max(1.0) {
+            return false;
+        }
+        if arr_ids
+            .iter()
+            .any(|&v| point_on_chain_distance(arranged.uv[v], &legacy.uv, leg_ids) > BOUNDARY_TOL_M)
+            || leg_ids.iter().any(|&v| {
+                point_on_chain_distance(legacy.uv[v], &arranged.uv, arr_ids) > BOUNDARY_TOL_M
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn triangulate_validated(
@@ -466,12 +534,42 @@ pub(crate) fn triangulate_validated(
 ) -> Result<TriangulatedContour, String> {
     match validated {
         ValidatedDomain::LegacyDisjoint => {
-            triangulate_domain_legacy(points, names, holes, lines, settings)
+            let mesh = triangulate_domain_legacy(points, names, holes, lines, settings)?;
+            if has_legacy_degenerate_triangle(&mesh) {
+                return Err("Degenerate polygon triangle".into());
+            }
+            Ok(mesh)
         }
         ValidatedDomain::LegacyDisjointWithFallback {
             outer_segment_names,
         } => match triangulate_domain_legacy(points, names, holes, lines, settings) {
-            Ok(mesh) if !has_degenerate_material_triangle(&mesh) => Ok(mesh),
+            Ok(legacy_mesh) if !has_legacy_degenerate_triangle(&legacy_mesh) => {
+                if !has_ogc_degenerate_triangle(&legacy_mesh) {
+                    // 1. Legacy mesh accepted by OGC: keep unchanged.
+                    Ok(legacy_mesh)
+                } else {
+                    // 2. Legacy mesh refused by OGC: use the arrangement only if it succeeds AND
+                    //    leaves every boundary curve and its length identical to legacy.
+                    // 3. Otherwise return the unmodified legacy mesh exactly as on 71da698.
+                    let arranged = PlanarArrangement::build(
+                        points,
+                        &outer_segment_names,
+                        holes,
+                        lines,
+                        settings,
+                    )
+                    .and_then(|arrangement| triangulate_arrangement(names, &arrangement, settings));
+                    match arranged {
+                        Ok(arr_mesh) if boundaries_match_legacy(&legacy_mesh, &arr_mesh) => {
+                            Ok(arr_mesh)
+                        }
+                        _ => Ok(legacy_mesh),
+                    }
+                }
+            }
+            // 4. Legacy meshing itself failed (triangulator Err or `area <= 1e-14` rejected by
+            //    `PolygonPattern::build` on 71da698): run arrangement and surface its error if
+            //    that fails too.
             _ => {
                 let arrangement =
                     PlanarArrangement::build(points, &outer_segment_names, holes, lines, settings)?;

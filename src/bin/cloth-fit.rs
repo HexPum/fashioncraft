@@ -85,6 +85,7 @@ fn run_ogc(
     args: &Args,
     mut project: FittingProject,
     mut scene: fashioncraft::fitting::FittingScene,
+    #[cfg_attr(not(feature = "desktop"), allow(unused_variables))] load_warnings: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use fashioncraft::vbd::{VbdSettings, VbdSolver};
     let floored = project
@@ -222,6 +223,7 @@ fn run_ogc(
                 source: args.project.clone(),
                 modified: args.steps > 0 || args.mesh_mm.is_some(),
                 home: false,
+                warnings: load_warnings,
             },
             args.ui_smoke,
             args.ui_interaction_smoke,
@@ -242,10 +244,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build_global()?;
-    let mut project = if let Some(path) = &args.project {
-        FittingProject::load(path)?
+    let (mut project, load_warnings) = if let Some(path) = &args.project {
+        let (project, warnings) = FittingProject::load_with_warnings(path)?;
+        for warning in &warnings {
+            eprintln!("cloth-fit: {warning}");
+        }
+        (project, warnings)
     } else {
-        FittingProject::basic(args.garment, args.subdivisions, args.avatar.clone())
+        (
+            FittingProject::basic(args.garment, args.subdivisions, args.avatar.clone()),
+            Vec::new(),
+        )
     };
     if let Some(mm) = args.mesh_mm {
         for panel in &mut project.template.panels {
@@ -262,7 +271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut scene = project.compile()?;
     fs::create_dir_all(&args.output)?;
     if !args.reference {
-        return run_ogc(&args, project, scene);
+        return run_ogc(&args, project, scene, load_warnings);
     }
     let initial_gap = scene.garment.max_seam_gap(&scene.state.x);
     let initial_penetration = scene
@@ -374,6 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 source: args.project,
                 modified: args.steps > 0 || args.mesh_mm.is_some(),
                 home: false,
+                warnings: load_warnings,
             },
             args.ui_smoke,
             args.ui_interaction_smoke,

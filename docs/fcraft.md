@@ -261,7 +261,10 @@ versioned migration and are **not** changed here:
   length different from its shape, holds non-finite values, has a `vertex_count` different from
   the compiled mesh, or has a `mesh_signature` different from the signature recomputed with the
   current tag, the reader drops the cache (`state = None`). It reports one warning: "The saved
-  drape was dropped (<reason>); simulate again."
+  drape was dropped (<reason>); simulate again." Loose `.json` projects follow the same read-time
+  rule in `FittingProject::load_with_warnings` (using `signature_matches(..., legacy_tags: true)`,
+  leaving the file on disk untouched and leaving `state` untouched if the template fails to
+  compile), while `FittingProject::compile()` stays strict on in-memory stale caches.
 
 ### `assets/`
 

@@ -268,6 +268,8 @@ pub struct DocumentFiles {
     pub modified: bool,
     /// Open the Home screen over the document, unless the preferences say not to.
     pub home: bool,
+    /// Warnings reported while loading `source` (e.g. legacy format or dropped drape cache).
+    pub warnings: Vec<String>,
 }
 /// Target startup window geometry `(inner_size, outer_position)` in logical points on a monitor
 /// of `monitor_size` at `monitor_origin`, keeping ~90% of the usable work area, capped at
@@ -435,10 +437,21 @@ pub fn run(
             let home = home::HomeUi::new(
                 files.home && prefs.home_at_startup && demo::window_size().is_none(),
             );
+            let mut document = documents_ui::DocumentUi::new(&output, files.source, files.modified);
+            document.converts_legacy = files
+                .warnings
+                .iter()
+                .any(|w| w == fashioncraft::fitting::LEGACY_DOCUMENT_WARNING);
+            let mut startup_status: String =
+                i18n::tr(ui_lang, "Ready · Space to start the simulation").into();
+            for warning in &files.warnings {
+                startup_status.push_str(" · ");
+                startup_status.push_str(warning);
+            }
             Ok(Box::new(Atelier {
                 home,
                 dialogs: file_dialog::PendingDialogs::with_context(cc.egui_ctx.clone()),
-                document: documents_ui::DocumentUi::new(&output, files.source, files.modified),
+                document,
                 issue: Default::default(),
                 update: Default::default(),
                 quick: Default::default(),
@@ -515,7 +528,7 @@ pub fn run(
                 cadence: Default::default(),
                 rest: Default::default(),
                 simulation_error: None,
-                status: i18n::tr(ui_lang, "Ready · Space to start the simulation").into(),
+                status: startup_status,
                 grab: None,
                 grab_radius_px: 30.,
                 grab_strength: 1.,

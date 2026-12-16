@@ -119,28 +119,35 @@ fn segments(points: &[DVec2], closed: bool) -> Vec<[DVec2; 2]> {
     }
     out
 }
-/// Dimensionless sine threshold (~0.000057°) for rejecting near-180° double-backs at any scale.
-const DOUBLE_BACK_SIN_TOL: f64 = 1e-6;
-/// Absolute perpendicular turn-back clearance (`1 nm`): when a sharp turn sends the shorter leg
-/// back to within `1 nm` of the previous segment, treat it as a degenerate double-back while still
-/// accepting valid micrometre-scale V-notches (e.g. `1.1 µm`-leg `48°` notches at `~823 nm`).
-const DOUBLE_BACK_DIST_M: f64 = 1e-9;
-
+/// Exact historical double-back predicate used for holes and internal lines: rejects sharp
+/// turn-backs (`(b - a) · (d - b) < 0`) when `|(b - a) × (d - b)| < 1e-12 m²`.
 pub(crate) fn is_double_back(a: DVec2, b: DVec2, d: DVec2) -> bool {
-    let u = b - a;
-    let v = d - b;
-    let lu = u.length();
-    let lv = v.length();
-    if lu <= 0.0 || lv <= 0.0 {
-        return false;
+    (b - a).perp_dot(d - b).abs() < 1e-12 && (b - a).dot(d - b) < 0.0
+}
+
+/// Exact historical outer-contour simplicity check matching `PolygonPattern::validate_for_build`:
+/// finite points, at least 3 vertices, every edge `>= 1 µm`, and no non-adjacent self-intersection
+/// at `eps = 1e-12 m` (no adjacent double-back rejection on the outer contour).
+pub(crate) fn simple_outline(points: &[DVec2]) -> Result<(), String> {
+    if points.len() < 3 || points.iter().any(|p| !p.is_finite()) {
+        return Err("Polygon outline requires at least 3 finite points".into());
     }
-    let u_hat = u / lu;
-    let v_hat = v / lv;
-    if u_hat.dot(v_hat) >= 0.0 {
-        return false;
+    let n = points.len();
+    for i in 0..n {
+        let (a, b) = (points[i], points[(i + 1) % n]);
+        if a.distance(b) < 1e-6 {
+            return Err("Zero-length polygon edge".into());
+        }
+        for j in i + 1..n {
+            if j == i + 1 || (i == 0 && j == n - 1) {
+                continue;
+            }
+            if intersects(a, b, points[j], points[(j + 1) % n]) {
+                return Err("Self-intersecting polygon".into());
+            }
+        }
     }
-    let sin_turn = u_hat.perp_dot(v_hat).abs();
-    sin_turn < DOUBLE_BACK_SIN_TOL || lu.min(lv) * sin_turn < DOUBLE_BACK_DIST_M
+    Ok(())
 }
 
 pub(crate) fn simple(points: &[DVec2], closed: bool) -> Result<(), String> {
@@ -257,7 +264,7 @@ pub(crate) fn validate_and_arrange_raw(
             return Err("Invalid/duplicate polygon edge name".into());
         }
     }
-    simple(outer, true)?;
+    simple_outline(outer)?;
     if area(outer) <= 1e-8 {
         return Err("Polygon must have positive signed area in (u,v)".into());
     }
