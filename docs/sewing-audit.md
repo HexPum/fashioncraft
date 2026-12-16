@@ -76,12 +76,14 @@ boundary curves build cleanly (including open or partially closed
 `seam_zippers`, as on earlier builds). Seams switched off in `inactive_seams`
 and seams touching panels deactivated with `sewing: true` are left out of the
 fatal ownership rules (Rules 1–4) in both the compiler and `audit::report` so
-previously saved documents keep opening; when reactivating such a seam would
-violate Rules 1–4, `audit::report` emits one non-fatal
-`inactive_overlapping_ownership` entry in `SewingAudit.warnings` per
-conflicting suppressed seam (keeping `valid == compile().is_ok()`). Multiple
-active seams may share an overlapping boundary interval when joining distinct
-partner boundaries, subject to four structural rules:
+previously saved documents keep opening; `audit::report` validates each
+suppressed seam individually against the active set (and each
+deactivated-sewing panel's non-inactive seam cohort when reactivating that
+panel would enable multiple seams together), emitting one non-fatal
+`inactive_overlapping_ownership` entry in `SewingAudit.warnings` per suppressed
+seam whose reactivation would fail (keeping `valid == compile().is_ok()`).
+Multiple active seams may share an overlapping boundary interval when joining
+distinct partner boundaries, subject to four structural rules:
 
 1. No intra-seam self-overlap on the same boundary or canonical compiled mesh
    edge.
@@ -96,16 +98,23 @@ partner boundaries, subject to four structural rules:
    sewn together at any 1D seam point (with an $O(M \log M)$ per-boundary fast
    pre-filter).
 4. No shifted self-cycles and bounded 1D co-refinement
-   (`MAX_CUTS_PER_EDGE = 4096`). Co-refinement snaps cuts within 10 µm of
-   material rest length (`CO_REFINE_SNAP_M = 1e-5`, matching `EPS_SNAP_M`) onto
-   existing cuts deterministically (without altering `eps_alpha` in Rules 1–2
-   or overlap detection) so sub-micrometre rounding does not produce sliver
-   sub-intervals or false shifted cycles; shifts strictly above 10 µm (e.g.
-   50 µm or >= 1 mm) do not snap and are rejected either as a shifted
-   self-cycle or as unbounded refinement when exceeding `MAX_CUTS_PER_EDGE`.
-   Cut-budget overflow is classified as an `overlapping_ownership` conflict
-   (`valid = false`), never a fatal audit error, preserving compiler/audit
-   validity parity.
+   (`MAX_CUTS_PER_EDGE = 4096`). Co-refinement propagates exact breakpoints
+   (deduplicated only by `eps_alpha(e)`, never moving cuts per hop or snapping
+   them onto mesh vertices) while tracking each trace's ancestry and physical
+   scale, stopping a trace only when a simple cycle closes with total physical
+   round-trip displacement within 10 µm (`CO_REFINE_SNAP_M = 1e-5`, matching
+   `EPS_SNAP_M`) across every edge on the cycle. `build_1d_components` matches
+   sub-intervals symmetrically via mutual midpoint inclusion, and Rule 4 checks
+   exact composed affine displacements (both between sub-intervals on the same
+   canonical mesh edge and around fundamental cycles in each component) against
+   10 µm without altering `eps_alpha` in Rules 1–2 or overlap detection. Total
+   round-trip shifts strictly above 10 µm — even when built from multiple hops
+   below 10 µm, amplified by ease, or separated by intermediate bystander
+   cuts — are rejected deterministically (independent of panel order, seam
+   order, or side A/B orientation) either as a shifted self-cycle or as
+   unbounded refinement when exceeding `MAX_CUTS_PER_EDGE`. Cut-budget overflow
+   is classified as an `overlapping_ownership` conflict (`valid = false`),
+   never a fatal audit error, preserving compiler/audit validity parity.
 
 Diagnostics are deduplicated to at most one `overlapping_ownership` entry per
 `(seam_index, boundary)` rather than enumerating conflicting pairs. Redundant

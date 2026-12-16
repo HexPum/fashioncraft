@@ -385,14 +385,8 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
     let mut redundant_cycles = ownership.redundant_cycles;
     let mut inactive_conflict_seams: BTreeSet<usize> = BTreeSet::new();
     if owned_seams.iter().any(|s| s.suppressed) {
-        let suppressed_indices: BTreeSet<usize> = owned_seams
-            .iter()
-            .filter(|s| s.suppressed)
-            .map(|s| s.seam_idx)
-            .collect();
-        let all_inputs: Vec<OwnershipSeam<'_>> = owned_seams
-            .iter()
-            .map(|s| OwnershipSeam {
+        fn make_input<'a>(s: &'a OwnedAuditSeam<'a>) -> OwnershipSeam<'a> {
+            OwnershipSeam {
                 seam_idx: s.seam_idx,
                 id: s.id,
                 valid_refs: &s.valid_refs,
@@ -400,23 +394,59 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                 b_keys: &s.b_keys,
                 curves: s.curves.as_ref().map(|(a, b)| (a, b)),
                 notches: s.notches,
-            })
-            .collect();
-        let all_ownership = validate_ownership(&all_inputs);
-        let mut all_conflict_ids: BTreeSet<&str> = BTreeSet::new();
-        for (seam_idx, _) in all_ownership.boundary_conflicts {
-            all_conflict_ids.insert(template.seams[seam_idx].id.as_str());
-            if suppressed_indices.contains(&seam_idx) {
-                inactive_conflict_seams.insert(seam_idx);
             }
         }
-        for cycle in all_ownership.redundant_cycles {
-            if cycle
+        let active_len = ownership_inputs.len();
+        let mut trial_inputs = ownership_inputs;
+
+        // Validate each suppressed seam individually against the active set so a warning
+        // means "reactivating this seam alone would fail", never blaming innocent inactive
+        // seams that happen to share a component with an unrelated invalid inactive seam.
+        for s in owned_seams.iter().filter(|s| s.suppressed) {
+            trial_inputs.push(make_input(s));
+            let trial = validate_ownership(&trial_inputs);
+            trial_inputs.truncate(active_len);
+
+            if trial
+                .boundary_conflicts
                 .iter()
-                .all(|id| !all_conflict_ids.contains(id.as_str()))
+                .any(|&(seam_idx, _)| seam_idx == s.seam_idx)
             {
-                redundant_cycles.insert(cycle);
+                inactive_conflict_seams.insert(s.seam_idx);
+            } else {
+                redundant_cycles.extend(trial.redundant_cycles);
             }
+        }
+
+        // Also validate each deactivated-sewing panel's reactivation cohort (all non-inactive
+        // seams whose only deactivated panel is `panel`) when it has >= 2 seams, because
+        // reactivating a deactivated panel re-enables all of its seams together.
+        for &panel in &unsewn {
+            let mut cohort_indices: BTreeSet<usize> = BTreeSet::new();
+            for s in owned_seams.iter().filter(|s| s.suppressed) {
+                let spec = &template.seams[s.seam_idx];
+                if template.inactive_seams.contains(&spec.id) {
+                    continue;
+                }
+                let touches_panel = spec.references().any(|r| r.panel == panel);
+                let blocked_by_other = spec
+                    .references()
+                    .any(|r| r.panel != panel && unsewn.contains(r.panel.as_str()));
+                if touches_panel && !blocked_by_other {
+                    cohort_indices.insert(s.seam_idx);
+                    trial_inputs.push(make_input(s));
+                }
+            }
+            if cohort_indices.len() >= 2 {
+                let trial = validate_ownership(&trial_inputs);
+                for (seam_idx, _) in trial.boundary_conflicts {
+                    if cohort_indices.contains(&seam_idx) {
+                        inactive_conflict_seams.insert(seam_idx);
+                    }
+                }
+                redundant_cycles.extend(trial.redundant_cycles);
+            }
+            trial_inputs.truncate(active_len);
         }
     }
     let mut warnings: Vec<Diagnostic> = redundant_cycles

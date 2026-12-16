@@ -1469,10 +1469,43 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
     dup_inactive.inactive_seams.insert("s1".into());
     assert_suppressed_warns("dup_inactive", &dup_inactive, &["s1"]);
 
+    // When both duplicate seams are inactive and no conflicting seam is active, reactivating
+    // either seam alone succeeds (so neither gets a false-positive single-seam warning), while
+    // reactivating both together still fails transactionally.
     let mut dup_both_inactive = base_dup();
     dup_both_inactive.inactive_seams.insert("s0".into());
     dup_both_inactive.inactive_seams.insert("s1".into());
-    assert_suppressed_warns("dup_both_inactive", &dup_both_inactive, &["s0", "s1"]);
+    assert_suppressed_warns("dup_both_inactive", &dup_both_inactive, &[]);
+    assert!(
+        authoring::apply(
+            &dup_both_inactive,
+            Command::SetSeamsActive {
+                seams: vec!["s0".into()],
+                active: true,
+            },
+        )
+        .is_ok()
+    );
+    assert!(
+        authoring::apply(
+            &dup_both_inactive,
+            Command::SetSeamsActive {
+                seams: vec!["s1".into()],
+                active: true,
+            },
+        )
+        .is_ok()
+    );
+    assert!(
+        authoring::apply(
+            &dup_both_inactive,
+            Command::SetSeamsActive {
+                seams: vec!["s0".into(), "s1".into()],
+                active: true,
+            },
+        )
+        .is_err()
+    );
 
     let deactivate_panel = |t: &GarmentTemplate, panel_id: &str| -> GarmentTemplate {
         let mut geom = t.clone();
@@ -2174,4 +2207,882 @@ fn inactive_and_deactivated_duplicate_seams_routes_a_and_b_open_and_block_reacti
             "Route B (range={range:?}): failed reactivation must leave template unchanged"
         );
     }
+}
+
+fn flip_seam_sides(spec: &mut SeamSpec) {
+    assert!(
+        spec.a_tail.is_empty() && spec.b_tail.is_empty() && spec.notches.is_empty(),
+        "flip_seam_sides expects single-segment linear seams"
+    );
+    std::mem::swap(&mut spec.a, &mut spec.b);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompileOutcomeKind {
+    Ok,
+    ShiftedSelfCycle,
+    UnboundedRefinement,
+    MoreThanMaxLayers,
+    OverlappingOwnership,
+    Other(String),
+}
+
+fn classify_compile(res: Result<CompiledGarment, String>) -> CompileOutcomeKind {
+    match res {
+        Ok(_) => CompileOutcomeKind::Ok,
+        Err(msg) if msg.contains("shifts a boundary onto itself") => {
+            CompileOutcomeKind::ShiftedSelfCycle
+        }
+        Err(msg) if msg.contains("unbounded refinement") => CompileOutcomeKind::UnboundedRefinement,
+        Err(msg) if msg.contains("More than") => CompileOutcomeKind::MoreThanMaxLayers,
+        Err(msg) if msg.contains("Overlapping seam ownership") => {
+            CompileOutcomeKind::OverlappingOwnership
+        }
+        Err(msg) => CompileOutcomeKind::Other(msg),
+    }
+}
+
+fn build_b1_1a(swap_shell_facing: bool, swap_zip1: bool) -> GarmentTemplate {
+    let l_s = 0.120;
+    let l_f = 0.125;
+    let z1 = 0.5 + 9.9e-6 / l_s;
+    let mut t = multi_rect_template(&[
+        ("shell", 0.10, l_s, 2, 2),
+        ("facing", 0.10, l_f, 2, 3),
+        ("zipper", 0.04, l_s, 1, 3),
+    ]);
+    let mut sf = make_seam(
+        "shell-facing",
+        rect_ref("shell", Side::Right, [0.0, 1.0]),
+        rect_ref("facing", Side::Left, [0.0, 1.0]),
+        true,
+    );
+    if swap_shell_facing {
+        flip_seam_sides(&mut sf);
+    }
+    t.seams.push(sf);
+    t.seams.push(make_seam(
+        "zip-0",
+        rect_ref("zipper", Side::Right, [0.0, z1]),
+        rect_ref("shell", Side::Right, [0.0, z1]),
+        true,
+    ));
+    let mut z1_seam = make_seam(
+        "zip-1",
+        rect_ref("zipper", Side::Right, [z1, 1.0]),
+        rect_ref("facing", Side::Left, [z1, 1.0]),
+        true,
+    );
+    if swap_zip1 {
+        flip_seam_sides(&mut z1_seam);
+    }
+    t.seams.push(z1_seam);
+    t
+}
+
+fn build_b1_1b(swap_shell_facing: bool, swap_zip1: bool) -> GarmentTemplate {
+    let l_s = 0.130;
+    let l_f = 0.125;
+    let z1 = 0.5 + 9.9e-6 / l_f;
+    let mut t = multi_rect_template(&[
+        ("shell", 0.10, l_s, 2, 3),
+        ("facing", 0.10, l_f, 2, 2),
+        ("zipper", 0.04, l_s, 1, 3),
+    ]);
+    let mut sf = make_seam(
+        "shell-facing",
+        rect_ref("shell", Side::Right, [0.0, 1.0]),
+        rect_ref("facing", Side::Left, [0.0, 1.0]),
+        true,
+    );
+    if swap_shell_facing {
+        flip_seam_sides(&mut sf);
+    }
+    t.seams.push(sf);
+    t.seams.push(make_seam(
+        "zip-0",
+        rect_ref("zipper", Side::Right, [0.0, z1]),
+        rect_ref("shell", Side::Right, [0.0, z1]),
+        true,
+    ));
+    let mut z1_seam = make_seam(
+        "zip-1",
+        rect_ref("zipper", Side::Right, [z1, 1.0]),
+        rect_ref("facing", Side::Left, [z1, 1.0]),
+        true,
+    );
+    if swap_zip1 {
+        flip_seam_sides(&mut z1_seam);
+    }
+    t.seams.push(z1_seam);
+    t
+}
+
+fn build_b1_2(swap_zip1: bool) -> GarmentTemplate {
+    let len = 0.120;
+    let z1_s = 0.5 + 10.1e-6 / len;
+    let z1_f = 0.5 + 9.9e-6 / len;
+    let mut t = multi_rect_template(&[
+        ("shell", 0.10, len, 2, 3),
+        ("facing", 0.10, len, 2, 2),
+        ("zipper", 0.04, len, 1, 3),
+    ]);
+    t.seams.push(make_seam(
+        "shell-facing",
+        rect_ref("shell", Side::Right, [0.0, 1.0]),
+        rect_ref("facing", Side::Left, [0.0, 1.0]),
+        true,
+    ));
+    t.seams.push(make_seam(
+        "zip-0",
+        rect_ref("zipper", Side::Right, [0.0, z1_s]),
+        rect_ref("shell", Side::Right, [0.0, z1_s]),
+        true,
+    ));
+    let mut z1_seam = make_seam(
+        "zip-1",
+        rect_ref("zipper", Side::Right, [z1_s, 1.0]),
+        rect_ref("facing", Side::Left, [z1_f, 1.0]),
+        true,
+    );
+    if swap_zip1 {
+        flip_seam_sides(&mut z1_seam);
+    }
+    t.seams.push(z1_seam);
+    t
+}
+
+fn build_b2_1a() -> GarmentTemplate {
+    let r_10mm = 1.0 - 9.9e-6 / 0.01;
+    let mut t = multi_rect_template(&[
+        ("e0", 0.25, 1.00, 1, 1),
+        ("e1", 0.02, 0.01, 1, 1),
+        ("e2", 0.02, 0.01, 1, 1),
+    ]);
+    t.seams.push(make_seam(
+        "s01",
+        rect_ref("e0", Side::Right, [0.0, 1.0]),
+        rect_ref("e1", Side::Right, [0.0, r_10mm]),
+        true,
+    ));
+    t.seams.push(make_seam(
+        "s12",
+        rect_ref("e1", Side::Right, [0.0, 1.0]),
+        rect_ref("e2", Side::Right, [0.0, r_10mm]),
+        true,
+    ));
+    t.seams.push(make_seam(
+        "s20",
+        rect_ref("e2", Side::Right, [0.0, 1.0]),
+        rect_ref("e0", Side::Right, [0.0, 1.0]),
+        true,
+    ));
+    t
+}
+
+fn build_b2_1b() -> GarmentTemplate {
+    let hi = 0.2 - 9.9e-6 / 0.02;
+    let mut t = multi_rect_template(&[
+        ("e0", 0.25, 0.40, 1, 1),
+        ("e1", 0.02, 0.02, 1, 5),
+        ("e2", 0.02, 0.02, 1, 5),
+    ]);
+    t.seams.push(make_seam(
+        "s01",
+        rect_ref("e0", Side::Right, [0.0, 1.0]),
+        rect_ref("e1", Side::Right, [0.0, hi]),
+        true,
+    ));
+    t.seams.push(make_seam(
+        "s12",
+        rect_ref("e1", Side::Right, [0.0, 0.2]),
+        rect_ref("e2", Side::Right, [0.0, hi]),
+        true,
+    ));
+    t.seams.push(make_seam(
+        "s20",
+        rect_ref("e2", Side::Right, [0.0, 0.2]),
+        rect_ref("e0", Side::Right, [0.0, 1.0]),
+        true,
+    ));
+    t
+}
+
+fn build_b2_2(lo: f64, hi: f64, hop_shift_m: f64) -> GarmentTemplate {
+    let len = 0.10;
+    let s = hop_shift_m / len;
+    let names: Vec<String> = (0..7).map(|i| format!("e{i}")).collect();
+    let specs: Vec<(&str, f64, f64, usize, usize)> = names
+        .iter()
+        .map(|id| (id.as_str(), 0.10, len, 1, 1))
+        .collect();
+    let mut t = multi_rect_template(&specs);
+    for i in 0..7 {
+        t.seams.push(make_seam(
+            &format!("s{i}"),
+            rect_ref(&format!("e{i}"), Side::Right, [lo, hi]),
+            rect_ref(&format!("e{}", (i + 1) % 7), Side::Right, [lo + s, hi + s]),
+            true,
+        ));
+    }
+    t
+}
+
+fn build_b3(panel_order: &[&str]) -> GarmentTemplate {
+    let len = 0.10;
+    let specs: Vec<(&str, f64, f64, usize, usize)> = panel_order
+        .iter()
+        .map(|&id| (id, 0.10, len, 1, 1))
+        .collect();
+    let mut t = multi_rect_template(&specs);
+    for partner in ["A", "B", "C"] {
+        t.seams.push(make_seam(
+            &format!("H-{partner}"),
+            rect_ref("H", Side::Right, [0.0, 1.0]),
+            rect_ref(partner, Side::Left, [0.0, 1.0]),
+            true,
+        ));
+    }
+    t.seams.push(make_seam(
+        "Z-A",
+        rect_ref("Z", Side::Right, [0.0, 0.5]),
+        rect_ref("A", Side::Left, [0.0, 0.5]),
+        true,
+    ));
+    t.seams.push(make_seam(
+        "Z-C",
+        rect_ref("Z", Side::Right, [0.5, 1.0]),
+        rect_ref("C", Side::Left, [0.5 - 16e-6 / len, 1.0]),
+        true,
+    ));
+    t.seams.push(make_seam(
+        "T-B",
+        rect_ref("T", Side::Right, [0.0, 1.0]),
+        rect_ref("B", Side::Left, [0.0, 0.5 - 8e-6 / len]),
+        true,
+    ));
+    t
+}
+
+#[test]
+fn co_refinement_b1_near_mesh_vertex_and_ease_passes_in_both_orientations() {
+    // B1.1a: zero-mismatch eased zipper (120 mm shell ny=2, 125 mm facing ny=3, 120 mm zipper ny=3).
+    for swap_sf in [false, true] {
+        for swap_z1 in [false, true] {
+            let t = build_b1_1a(swap_sf, swap_z1);
+            t.compile().unwrap_or_else(|e| {
+                panic!("B1.1a (swap_sf={swap_sf}, swap_z1={swap_z1}) must compile: {e}")
+            });
+            let audit = audit_report(&t).unwrap();
+            assert!(
+                audit.valid,
+                "B1.1a (swap_sf={swap_sf}, swap_z1={swap_z1}) must audit valid: {:?}",
+                audit.seams
+            );
+            assert!(audit.warnings.is_empty());
+        }
+    }
+
+    // B1.1b: zero-mismatch eased zipper (130 mm shell ny=3, 125 mm facing ny=2, 130 mm zipper ny=3).
+    for swap_sf in [false, true] {
+        for swap_z1 in [false, true] {
+            let t = build_b1_1b(swap_sf, swap_z1);
+            t.compile().unwrap_or_else(|e| {
+                panic!("B1.1b (swap_sf={swap_sf}, swap_z1={swap_z1}) must compile: {e}")
+            });
+            let audit = audit_report(&t).unwrap();
+            assert!(
+                audit.valid,
+                "B1.1b (swap_sf={swap_sf}, swap_z1={swap_z1}) must audit valid: {:?}",
+                audit.seams
+            );
+            assert!(audit.warnings.is_empty());
+        }
+    }
+
+    // B1.2: zero-ease 0.20 um rounding mismatch straddling the 10 um mark from facing's midpoint.
+    for swap_z1 in [false, true] {
+        let t = build_b1_2(swap_z1);
+        t.compile()
+            .unwrap_or_else(|e| panic!("B1.2 (swap_z1={swap_z1}) must compile: {e}"));
+        let audit = audit_report(&t).unwrap();
+        assert!(
+            audit.valid,
+            "B1.2 (swap_z1={swap_z1}) must audit valid: {:?}",
+            audit.seams
+        );
+        assert!(audit.warnings.is_empty());
+    }
+
+    // B1.3: 5.2 um mismatch straddling 10 um from facing's midpoint (4.9 um vs 10.1 um).
+    let len = 0.120;
+    for swap_z1 in [false, true] {
+        let mut t = build_b1_2(swap_z1);
+        let z1_f = 0.5 + 4.9e-6 / len;
+        let seam = t.seams.iter_mut().find(|s| s.id == "zip-1").unwrap();
+        if swap_z1 {
+            seam.a.range = [z1_f, 1.0];
+        } else {
+            seam.b.range = [z1_f, 1.0];
+        }
+        t.compile()
+            .unwrap_or_else(|e| panic!("B1.3 (swap_z1={swap_z1}) must compile: {e}"));
+        let audit = audit_report(&t).unwrap();
+        assert!(audit.valid, "B1.3 (swap_z1={swap_z1}) must audit valid");
+    }
+}
+
+#[test]
+fn co_refinement_b2_cumulative_round_trip_exceeding_10um_is_rejected() {
+    // B2.1a: 1.98 mm contractive 3-panel cycle through 10 mm eased intermediates.
+    let b2_1a = build_b2_1a();
+    let err_1a = b2_1a
+        .compile()
+        .expect_err("B2.1a 1.98 mm eased cycle must be rejected");
+    assert!(
+        err_1a.contains("shifts a boundary onto itself") || err_1a.contains("unbounded refinement"),
+        "B2.1a unexpected error: {err_1a}"
+    );
+    assert!(!audit_report(&b2_1a).unwrap().valid);
+
+    // B2.1b: 1.978 mm contractive 3-panel cycle on 0.40 m with ny=5 20 mm intermediates.
+    let b2_1b = build_b2_1b();
+    let err_1b = b2_1b
+        .compile()
+        .expect_err("B2.1b 1.978 mm eased cycle must be rejected");
+    assert!(
+        err_1b.contains("shifts a boundary onto itself") || err_1b.contains("unbounded refinement"),
+        "B2.1b unexpected error: {err_1b}"
+    );
+    assert!(!audit_report(&b2_1b).unwrap().valid);
+
+    // B2.2a: 63 um zero-ease 7-panel translation cycle (7 hops x 9 um on [0.2, 0.8]).
+    let b2_2a = build_b2_2(0.2, 0.8, 9e-6);
+    let err_2a = b2_2a
+        .compile()
+        .expect_err("B2.2a 63 um 7-panel translation cycle must be rejected");
+    assert!(
+        err_2a.contains("shifts a boundary onto itself") || err_2a.contains("unbounded refinement"),
+        "B2.2a unexpected error: {err_2a}"
+    );
+    assert!(!audit_report(&b2_2a).unwrap().valid);
+
+    // B2.2b: shorter-domain 63 um 7-panel translation cycle ([0.45, 0.55], converges within budget).
+    let b2_2b = build_b2_2(0.45, 0.55, 9e-6);
+    let err_2b = b2_2b
+        .compile()
+        .expect_err("B2.2b 63 um 7-panel translation cycle must be rejected");
+    assert!(
+        err_2b.contains("shifts a boundary onto itself"),
+        "B2.2b unexpected error: {err_2b}"
+    );
+    assert!(!audit_report(&b2_2b).unwrap().valid);
+
+    // Positive control: 7-panel cycle with 1 um per hop (7 um total <= 10 um) is accepted.
+    let b2_ok = build_b2_2(0.2, 0.8, 1e-6);
+    let compiled_ok = b2_ok
+        .compile()
+        .expect("7 um total round-trip cycle (<= 10 um) must compile");
+    assert_eq!(compiled_ok.warnings.len(), 1);
+    let audit_ok = audit_report(&b2_ok).unwrap();
+    assert!(audit_ok.valid);
+    assert_eq!(audit_ok.warnings.len(), 1);
+    assert_eq!(audit_ok.warnings[0].code, "redundant_seam_cycle");
+}
+
+#[test]
+fn co_refinement_b3_no_transitive_chaining_independent_of_panel_order() {
+    for order in [
+        ["A", "B", "C", "H", "Z", "T"],
+        ["B", "A", "C", "H", "Z", "T"],
+        ["C", "B", "A", "T", "Z", "H"],
+        ["H", "Z", "T", "B", "C", "A"],
+    ] {
+        let t = build_b3(&order);
+        let err = t.compile().expect_err(&format!(
+            "B3 order {order:?}: 16 um overlap must be rejected"
+        ));
+        assert!(
+            err.contains("shifts a boundary onto itself"),
+            "B3 order {order:?}: unexpected error: {err}"
+        );
+        let audit = audit_report(&t).unwrap();
+        assert!(
+            !audit.valid,
+            "B3 order {order:?}: audit must report valid=false"
+        );
+    }
+}
+
+fn permute_template(
+    base: &GarmentTemplate,
+    reverse_panels: bool,
+    rotate_panels: usize,
+    reverse_seams: bool,
+    rotate_seams: usize,
+    flip_mask: usize,
+) -> GarmentTemplate {
+    let mut t = base.clone();
+    if reverse_panels {
+        t.panels.reverse();
+    }
+    if !t.panels.is_empty() {
+        let k = rotate_panels % t.panels.len();
+        t.panels.rotate_left(k);
+    }
+    if reverse_seams {
+        t.seams.reverse();
+    }
+    if !t.seams.is_empty() {
+        let k = rotate_seams % t.seams.len();
+        t.seams.rotate_left(k);
+    }
+    for (i, seam) in t.seams.iter_mut().enumerate() {
+        if (flip_mask & (1usize << (i % 16))) != 0
+            && seam.a_tail.is_empty()
+            && seam.b_tail.is_empty()
+            && seam.notches.is_empty()
+            && !t.seam_zippers.contains_key(&seam.id)
+            && !t.seam_tears.contains_key(&seam.id)
+        {
+            flip_seam_sides(seam);
+        }
+    }
+    t
+}
+
+#[test]
+fn co_refinement_order_independence_across_panel_seam_and_side_permutations() {
+    // Build a comprehensive suite covering every review reproducer and existing multilayer tests.
+    let mut cases: Vec<(&str, GarmentTemplate)> = vec![
+        ("B1.1a", build_b1_1a(false, false)),
+        ("B1.1b", build_b1_1b(false, false)),
+        ("B1.2", build_b1_2(false)),
+        ("B2.1a", build_b2_1a()),
+        ("B2.1b", build_b2_1b()),
+        ("B2.2a", build_b2_2(0.2, 0.8, 9e-6)),
+        ("B2.2b", build_b2_2(0.45, 0.55, 9e-6)),
+        ("B2.3_ok_7um", build_b2_2(0.2, 0.8, 1e-6)),
+        ("B3", build_b3(&["A", "B", "C", "H", "Z", "T"])),
+    ];
+
+    // Existing 0.25 um alternating zipper (ny=2).
+    {
+        let l_s = 0.120;
+        let l_f = 0.125;
+        let df = 0.25e-6 / l_f;
+        let z1 = 1.0 / 3.0;
+        let z2 = 2.0 / 3.0;
+        let mut t = multi_rect_template(&[
+            ("shell", 0.10, l_s, 2, 2),
+            ("facing", 0.10, l_f, 2, 2),
+            ("zipper", 0.04, l_s, 1, 2),
+        ]);
+        t.seams.push(make_seam(
+            "shell-facing",
+            rect_ref("shell", Side::Right, [0.0, 1.0]),
+            rect_ref("facing", Side::Left, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-0",
+            rect_ref("zipper", Side::Right, [0.0, z1]),
+            rect_ref("shell", Side::Right, [0.0, z1]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-1",
+            rect_ref("zipper", Side::Right, [z1, z2]),
+            rect_ref("facing", Side::Left, [z1 - df, z2 + df]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-2",
+            rect_ref("zipper", Side::Right, [z2, 1.0]),
+            rect_ref("shell", Side::Right, [z2, 1.0]),
+            true,
+        ));
+        cases.push(("existing_zipper_0.25um_ny2", t));
+    }
+
+    // Existing 0.25 um closed 3-edge cycle ([3, 4, 5]).
+    {
+        let len = 0.40;
+        let mismatch = 0.25e-6 / len;
+        let mut t = multi_rect_template(&[
+            ("e0", 0.25, len, 1, 3),
+            ("e1", 0.25, len, 1, 4),
+            ("e2", 0.25, len, 1, 5),
+        ]);
+        t.seams.push(make_seam(
+            "c01",
+            rect_ref("e0", Side::Right, [0.0, 1.0]),
+            rect_ref("e1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c12",
+            rect_ref("e1", Side::Right, [0.0, 1.0]),
+            rect_ref("e2", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c20",
+            rect_ref("e2", Side::Right, [0.0, 1.0]),
+            rect_ref("e0", Side::Right, [0.0, 1.0 - mismatch]),
+            true,
+        ));
+        cases.push(("existing_cycle_0.25um_3_4_5", t));
+    }
+
+    // Existing 50 um alternating zipper rejection.
+    {
+        let l_s = 0.120;
+        let l_f = 0.125;
+        let df = 50e-6 / l_f;
+        let mut t = multi_rect_template(&[
+            ("shell", 0.10, l_s, 2, 5),
+            ("facing", 0.10, l_f, 2, 5),
+            ("zipper", 0.04, l_s, 1, 5),
+        ]);
+        t.seams.push(make_seam(
+            "shell-facing",
+            rect_ref("shell", Side::Right, [0.0, 1.0]),
+            rect_ref("facing", Side::Left, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-0",
+            rect_ref("zipper", Side::Right, [0.0, 0.5]),
+            rect_ref("shell", Side::Right, [0.0, 0.5]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-1",
+            rect_ref("zipper", Side::Right, [0.5, 1.0]),
+            rect_ref("facing", Side::Left, [0.5 - df, 1.0]),
+            true,
+        ));
+        cases.push(("existing_zipper_50um", t));
+    }
+
+    // Existing 0.999 and 0.9995 contractive cycles on 0.40 m.
+    for (name, r) in [("existing_0.999", 0.999), ("existing_0.9995", 0.9995)] {
+        let mut t = multi_rect_template(&[
+            ("e0", 0.25, 0.40, 1, 1),
+            ("e1", 0.25, 0.40, 1, 1),
+            ("e2", 0.25, 0.40, 1, 1),
+        ]);
+        t.seams.push(make_seam(
+            "c01",
+            rect_ref("e0", Side::Right, [0.0, 1.0]),
+            rect_ref("e1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c12",
+            rect_ref("e1", Side::Right, [0.0, 1.0]),
+            rect_ref("e2", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c20",
+            rect_ref("e2", Side::Right, [0.0, 1.0]),
+            rect_ref("e0", Side::Right, [0.0, r]),
+            true,
+        ));
+        cases.push((name, t));
+    }
+
+    // Existing 8-layer valid star and 9-layer invalid chain.
+    for (name, count) in [
+        ("existing_8layer_chain", 8usize),
+        ("existing_9layer_chain", 9),
+    ] {
+        let names: Vec<String> = (0..count).map(|i| format!("c{i}")).collect();
+        let specs: Vec<(&str, f64, f64, usize, usize)> = names
+            .iter()
+            .map(|id| (id.as_str(), 0.25, 0.30, 1, 2))
+            .collect();
+        let mut t = multi_rect_template(&specs);
+        for i in 0..count - 1 {
+            t.seams.push(make_seam(
+                &format!("ch-{i}"),
+                rect_ref(&format!("c{i}"), Side::Right, [0.0, 1.0]),
+                rect_ref(&format!("c{}", i + 1), Side::Right, [0.0, 1.0]),
+                false,
+            ));
+        }
+        cases.push((name, t));
+    }
+
+    let permutations = [
+        (false, 0, false, 0, 0usize),
+        (true, 0, false, 0, 0),
+        (false, 1, true, 1, 0b0101),
+        (true, 2, true, 2, 0b1010),
+        (false, 3, false, 1, 0b1111),
+        (true, 1, false, 3, 0b0011),
+    ];
+
+    for (label, base) in &cases {
+        let expected_compile = classify_compile(base.compile());
+        let expected_audit = audit_report(base).unwrap();
+        let expected_valid = expected_audit.valid;
+        assert_eq!(
+            expected_compile == CompileOutcomeKind::Ok,
+            expected_valid,
+            "{label}: base compile/audit parity mismatch"
+        );
+
+        for &(rev_p, rot_p, rev_s, rot_s, flip) in &permutations[1..] {
+            let perm = permute_template(base, rev_p, rot_p, rev_s, rot_s, flip);
+            let got_compile = classify_compile(perm.compile());
+            let got_audit = audit_report(&perm).unwrap();
+            assert_eq!(
+                got_compile, expected_compile,
+                "{label}: compile outcome changed under perm (rev_p={rev_p}, rot_p={rot_p}, rev_s={rev_s}, rot_s={rot_s}, flip={flip:#b})"
+            );
+            assert_eq!(
+                got_audit.valid, expected_valid,
+                "{label}: audit.valid changed under perm (rev_p={rev_p}, rot_p={rot_p}, rev_s={rev_s}, rot_s={rot_s}, flip={flip:#b})"
+            );
+            assert_eq!(
+                got_audit.warnings.len(),
+                expected_audit.warnings.len(),
+                "{label}: audit warning count changed under perm (rev_p={rev_p}, rot_p={rot_p}, rev_s={rev_s}, rot_s={rot_s}, flip={flip:#b})"
+            );
+        }
+    }
+}
+
+#[test]
+fn audit_m1_per_suppressed_seam_warnings_do_not_blame_innocent_inactive_seam() {
+    // Review M1 reproducer:
+    // 4 panels A, B, C (0.40 m), D (0.08 m); active s0 (A<->B), s1 (A<->C);
+    // inactive s2_bad (B[0,1]<->C[0,0.999], shifted self-cycle) and inactive s3_ok
+    // (A[0.2,0.4]<->D[0,1], completely valid).
+    // Tested at both ny=1 (s2_bad converges and hits Rule 4 shifted self-cycle) and
+    // ny=2 (s2_bad overflows MAX_CUTS_PER_EDGE): in both cases, s3_ok must NOT be blamed.
+    for ny in [1usize, 2usize] {
+        let mut t = multi_rect_template(&[
+            ("A", 0.25, 0.40, 2, ny),
+            ("B", 0.25, 0.40, 2, ny),
+            ("C", 0.25, 0.40, 2, ny),
+            ("D", 0.15, 0.08, 1, 1),
+        ]);
+        t.seams.push(make_seam(
+            "s0",
+            rect_ref("A", Side::Right, [0.0, 1.0]),
+            rect_ref("B", Side::Left, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s1",
+            rect_ref("A", Side::Right, [0.0, 1.0]),
+            rect_ref("C", Side::Left, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s2_bad",
+            rect_ref("B", Side::Left, [0.0, 1.0]),
+            rect_ref("C", Side::Left, [0.0, 0.999]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s3_ok",
+            rect_ref("A", Side::Right, [0.2, 0.4]),
+            rect_ref("D", Side::Left, [0.0, 1.0]),
+            true,
+        ));
+        t.inactive_seams.insert("s2_bad".into());
+        t.inactive_seams.insert("s3_ok".into());
+
+        // Document compiles cleanly.
+        t.compile()
+            .unwrap_or_else(|e| panic!("M1 (ny={ny}) reproducer must compile: {e}"));
+
+        // audit::report emits valid=true and warns ONLY on s2_bad (never s3_ok).
+        let audit = audit_report(&t).unwrap();
+        assert!(audit.valid, "M1 (ny={ny}) audit must report valid=true");
+        let inactive_warnings: Vec<_> = audit
+            .warnings
+            .iter()
+            .filter(|w| w.code == "inactive_overlapping_ownership")
+            .collect();
+        assert_eq!(
+            inactive_warnings.len(),
+            1,
+            "M1 (ny={ny}) must emit exactly 1 inactive_overlapping_ownership warning (for s2_bad only), got {:?}",
+            inactive_warnings
+        );
+        assert!(
+            inactive_warnings[0].message.contains("s2_bad"),
+            "M1 (ny={ny}) warning must name s2_bad, got {:?}",
+            inactive_warnings[0]
+        );
+        assert!(
+            !inactive_warnings[0].message.contains("s3_ok"),
+            "M1 (ny={ny}) warning must not blame innocent s3_ok, got {:?}",
+            inactive_warnings[0]
+        );
+
+        // Reactivating s3_ok alone succeeds; reactivating s2_bad fails.
+        let reactivated_ok = authoring::apply(
+            &t,
+            Command::SetSeamsActive {
+                seams: vec!["s3_ok".into()],
+                active: true,
+            },
+        )
+        .unwrap_or_else(|e| {
+            panic!("M1 (ny={ny}): reactivating innocent s3_ok alone must succeed: {e}")
+        });
+        assert_eq!(reactivated_ok.garment.seams.len(), 3);
+
+        let err_bad = authoring::apply(
+            &t,
+            Command::SetSeamsActive {
+                seams: vec!["s2_bad".into()],
+                active: true,
+            },
+        )
+        .err()
+        .expect("reactivating shifted-cycle s2_bad must fail");
+        if ny == 1 {
+            assert!(
+                err_bad.contains("shifts a boundary onto itself"),
+                "M1 (ny=1): unexpected error reactivating s2_bad: {err_bad}"
+            );
+        } else {
+            assert!(
+                err_bad.contains("shifts a boundary onto itself")
+                    || err_bad.contains("unbounded refinement"),
+                "M1 (ny=2): unexpected error reactivating s2_bad: {err_bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn co_refinement_eight_layer_sub_micrometre_cycle_with_mesh_vertices_passes_and_nine_fails() {
+    // 8-panel closed cycle with ny=2 and 0.25 um mismatch on the closing seam:
+    // the 0.125 um sliver straddling vertex 0.5 must NOT falsely trigger Rule 3 (> 8 layers).
+    // Adding a 9th panel to the cycle must still be rejected by Rule 3.
+    let len = 0.40;
+    let mismatch = 0.25e-6 / len;
+    let build_cycle = |count: usize| {
+        let names: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+        let specs: Vec<(&str, f64, f64, usize, usize)> = names
+            .iter()
+            .map(|id| (id.as_str(), 0.20, len, 1, 2))
+            .collect();
+        let mut t = multi_rect_template(&specs);
+        for i in 0..count {
+            let next = (i + 1) % count;
+            let hi = if i + 1 == count { 1.0 - mismatch } else { 1.0 };
+            t.seams.push(make_seam(
+                &format!("c{i}"),
+                rect_ref(&format!("p{i}"), Side::Right, [0.0, 1.0]),
+                rect_ref(&format!("p{next}"), Side::Right, [0.0, hi]),
+                true,
+            ));
+        }
+        t
+    };
+
+    let cycle8 = build_cycle(8);
+    let compiled8 = cycle8
+        .compile()
+        .expect("8-layer closed cycle with ny=2 and 0.25 um mismatch must compile");
+    assert_eq!(
+        compiled8
+            .warnings
+            .iter()
+            .filter(|w| w.contains("Redundant seam cycle"))
+            .count(),
+        1,
+        "expected single deduplicated redundant-cycle warning: {:?}",
+        compiled8.warnings
+    );
+    let audit8 = audit_report(&cycle8).unwrap();
+    assert!(audit8.valid);
+    assert_eq!(audit8.warnings.len(), 1);
+    assert_eq!(audit8.warnings[0].code, "redundant_seam_cycle");
+
+    let cycle9 = build_cycle(9);
+    let err9 = cycle9
+        .compile()
+        .expect_err("9-layer closed cycle must fail Rule 3");
+    assert!(
+        err9.contains("More than 8 layers"),
+        "unexpected 9-layer cycle error: {err9}"
+    );
+    assert!(!audit_report(&cycle9).unwrap().valid);
+}
+
+#[test]
+fn deactivated_panel_with_sewing_false_does_not_suppress_ownership_conflict() {
+    // L2: a panel deactivated with sewing: false must NOT suppress fatal seam ownership conflicts
+    // in either compile() or audit::report().
+    let mut t = multi_rect_template(&[("host", 0.30, 0.40, 2, 4), ("partner", 0.30, 0.40, 2, 4)]);
+    t.seams.push(make_seam(
+        "s0",
+        rect_ref("host", Side::Right, [0.0, 1.0]),
+        rect_ref("partner", Side::Left, [0.0, 1.0]),
+        false,
+    ));
+    t.seams.push(make_seam(
+        "s1",
+        rect_ref("host", Side::Right, [0.6, 1.0]),
+        rect_ref("partner", Side::Left, [0.6, 1.0]),
+        false,
+    ));
+
+    // Deactivate `partner` with sewing: false.
+    let mut geom = t.clone();
+    geom.seams.clear();
+    let compiled = geom.compile().unwrap();
+    let (deact, _) = authoring::prepare_deactivate_edit(
+        &geom,
+        &compiled,
+        &compiled.initial_state,
+        &["partner".to_string()],
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(deact.template.deactivated_panels.len(), 1);
+    assert!(!deact.template.deactivated_panels[0].sewing);
+    t.deactivated_panels = deact.template.deactivated_panels;
+
+    let err = t
+        .compile()
+        .expect_err("panel deactivated with sewing: false must NOT suppress ownership conflict");
+    assert!(
+        err.contains("Overlapping seam ownership"),
+        "unexpected error for sewing: false panel: {err}"
+    );
+
+    let audit = audit_report(&t).unwrap();
+    assert!(
+        !audit.valid,
+        "audit must remain valid=false when panel is deactivated with sewing: false"
+    );
+    assert!(
+        audit
+            .seams
+            .iter()
+            .all(|s| s.errors.iter().any(|e| e.code == "overlapping_ownership")),
+        "both conflicting seams must carry overlapping_ownership errors: {:?}",
+        audit.seams
+    );
+    assert!(
+        !audit
+            .warnings
+            .iter()
+            .any(|w| w.code == "inactive_overlapping_ownership"),
+        "sewing: false must not emit inactive_overlapping_ownership warning: {:?}",
+        audit.warnings
+    );
 }

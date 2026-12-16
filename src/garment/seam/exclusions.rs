@@ -63,15 +63,18 @@ struct LocatedEdge {
     edge_len_m: f64,
 }
 
-/// Output of `extract_edge_links`: elementary affine links plus per-edge normalized tolerances.
+/// Output of `extract_edge_links`: elementary affine links plus per-edge normalized tolerances
+/// and physical rest lengths.
 pub(crate) struct ExtractedEdgeLinks {
     pub links: Vec<EdgeLink>,
     /// Knot-span-scaled numerical tolerance `(1e-12 / min_delta_k).min(1e-4)` for Rules 1–2
     /// and `find_overlapping_edges`.
     pub eps_alpha: BTreeMap<(usize, usize), f64>,
-    /// Physical-length co-refinement snap tolerance `(10 µm / edge_len_m).max(eps_alpha)` for
-    /// `build_initial_cuts`, `co_refine_1d`, and `build_1d_components`.
+    /// Physical-length 10 µm tolerance `(10 µm / edge_len_m).max(eps_alpha)` for exact
+    /// cycle-displacement checking in `co_refine_1d` and `component_has_shifted_self_cycle`.
     pub snap_alpha: BTreeMap<(usize, usize), f64>,
+    /// Physical rest material length (in metres) of each canonical mesh edge.
+    pub edge_len_m: BTreeMap<(usize, usize), f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -169,19 +172,6 @@ fn snap_alpha_endpoint(alpha: f64, tol: f64) -> f64 {
         1.0
     } else {
         clamped
-    }
-}
-
-fn nearest_cut_index(cuts: &[f64], alpha: f64) -> usize {
-    let pos = cuts.partition_point(|&c| c < alpha);
-    if pos == 0 {
-        0
-    } else if pos >= cuts.len() {
-        cuts.len() - 1
-    } else if (alpha - cuts[pos - 1]).abs() <= (cuts[pos] - alpha).abs() {
-        pos - 1
-    } else {
-        pos
     }
 }
 
@@ -370,6 +360,7 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
         links,
         eps_alpha,
         snap_alpha,
+        edge_len_m,
     }
 }
 
@@ -457,17 +448,24 @@ fn mark_overflow_component(
     }
 }
 
-/// Propagates 1D breakpoints across `links` starting from `overlapping_edges` until convergence
-/// or until a canonical edge exceeds `max_cuts_per_edge`, snapping cuts within `snap_alpha`
-/// (10 µm rest material length) onto existing cuts deterministically.
+/// Propagates exact 1D breakpoints across `links` starting from `overlapping_edges` until
+/// convergence or until a canonical edge exceeds `max_cuts_per_edge`.
+///
+/// Cuts are never moved during propagation (deduplication uses `eps_alpha` only). Each trace
+/// carries its ancestry `(edge, alpha, cumulative_physical_scale)`: when a trace closes a simple
+/// cycle onto an already-visited edge `e_opp`, propagation of that trace stops iff the cycle's
+/// physical round-trip displacement is within `CO_REFINE_SNAP_M` (10 µm) across every edge on
+/// the cycle. Shifted cycles exceeding 10 µm continue propagating until their local step decays
+/// to <= 10 µm or an edge exceeds `max_cuts_per_edge`.
 pub(crate) fn co_refine_1d(
     links: &[EdgeLink],
     eps_alpha: &BTreeMap<(usize, usize), f64>,
     snap_alpha: &BTreeMap<(usize, usize), f64>,
+    edge_len_m: &BTreeMap<(usize, usize), f64>,
     overlapping_edges: &BTreeSet<(usize, usize)>,
     max_cuts_per_edge: usize,
 ) -> CorefinedCuts {
-    let mut cuts = build_initial_cuts(links, snap_alpha);
+    let mut cuts = build_initial_cuts(links, eps_alpha);
     let mut links_by_edge: BTreeMap<(usize, usize), Vec<(usize, bool)>> = BTreeMap::new();
     for (idx, link) in links.iter().enumerate() {
         links_by_edge
@@ -494,28 +492,46 @@ pub(crate) fn co_refine_1d(
         );
     }
 
-    let mut queue: VecDeque<((usize, usize), f64)> = VecDeque::new();
+    struct PropItem {
+        edge: (usize, usize),
+        alpha: f64,
+        last_link: Option<usize>,
+        /// Simple ancestry `(edge, alpha, cumulative_physical_scale)` from trace origin.
+        path: Vec<((usize, usize), f64, f64)>,
+    }
+
+    let mut queue: VecDeque<PropItem> = VecDeque::new();
     for &edge in overlapping_edges {
         if overflow_edges.contains(&edge) {
             continue;
         }
         if let Some(edge_cuts) = cuts.get(&edge) {
             for &c in edge_cuts {
-                queue.push_back((edge, c));
+                queue.push_back(PropItem {
+                    edge,
+                    alpha: c,
+                    last_link: None,
+                    path: vec![(edge, c, 1.0)],
+                });
             }
         }
     }
 
-    while let Some((e, alpha)) = queue.pop_front() {
+    while let Some(item) = queue.pop_front() {
+        let e = item.edge;
+        let alpha = item.alpha;
         if overflow_edges.contains(&e) {
             continue;
         }
         let eps_src = eps_alpha.get(&e).copied().unwrap_or(EPS);
-        let snap_src = snap_alpha.get(&e).copied().unwrap_or(eps_src);
+        let len_src = edge_len_m.get(&e).copied().unwrap_or(0.0);
         let Some(incident) = links_by_edge.get(&e) else {
             continue;
         };
         for &(link_idx, src_is_b) in incident {
+            if item.last_link == Some(link_idx) {
+                continue;
+            }
             let link = &links[link_idx];
             let (src_alpha, e_opp, dst_alpha) = if src_is_b {
                 (link.alpha_b, link.e_a, link.alpha_a)
@@ -527,7 +543,7 @@ pub(crate) fn co_refine_1d(
             }
             let src_lo = src_alpha[0].min(src_alpha[1]);
             let src_hi = src_alpha[0].max(src_alpha[1]);
-            if alpha <= src_lo + snap_src || alpha >= src_hi - snap_src {
+            if alpha - src_lo <= eps_src || src_hi - alpha <= eps_src {
                 continue;
             }
             let denom = src_alpha[1] - src_alpha[0];
@@ -537,29 +553,77 @@ pub(crate) fn co_refine_1d(
             let theta = (alpha - src_alpha[0]) / denom;
             let raw_beta = dst_alpha[0] + theta * (dst_alpha[1] - dst_alpha[0]);
             let eps_opp = eps_alpha.get(&e_opp).copied().unwrap_or(EPS);
-            let snap_opp = snap_alpha.get(&e_opp).copied().unwrap_or(eps_opp);
-            let beta = snap_alpha_endpoint(raw_beta, snap_opp);
+            let beta = snap_alpha_endpoint(raw_beta, eps_opp);
 
             let Some(opp_cuts) = cuts.get_mut(&e_opp) else {
                 continue;
             };
             let pos = opp_cuts.partition_point(|&c| c < beta);
-            let already_present = (pos > 0 && (beta - opp_cuts[pos - 1]).abs() <= snap_opp)
-                || (pos < opp_cuts.len() && (opp_cuts[pos] - beta).abs() <= snap_opp);
-            if !already_present {
-                opp_cuts.insert(pos, beta);
-                if opp_cuts.len() > max_cuts_per_edge {
-                    mark_overflow_component(
-                        e_opp,
-                        links,
-                        &links_by_edge,
-                        &mut overflow_edges,
-                        &mut overflow_participants,
-                    );
-                    break;
-                }
-                queue.push_back((e_opp, beta));
+            let already_present = (pos > 0 && beta - opp_cuts[pos - 1] <= eps_opp)
+                || (pos < opp_cuts.len() && opp_cuts[pos] - beta <= eps_opp);
+            if already_present {
+                continue;
             }
+
+            let len_opp = edge_len_m.get(&e_opp).copied().unwrap_or(0.0);
+            let cur_scale = item.path.last().map_or(1.0, |&(_, _, s)| s);
+            let link_scale = if len_src > 0.0 && len_opp > 0.0 {
+                ((dst_alpha[1] - dst_alpha[0]).abs() * len_opp) / (denom.abs() * len_src)
+            } else {
+                1.0
+            };
+            let next_scale = cur_scale * link_scale;
+
+            // Ignore a 1-hop self-fold (`e_opp == e` on `path.len() == 1`); only multi-hop
+            // returns close a transitive cycle.
+            let cycle_pos = if e_opp == e && item.path.len() == 1 {
+                None
+            } else {
+                item.path.iter().position(|&(pe, _, _)| pe == e_opp)
+            };
+
+            let next_path = if let Some(j) = cycle_pos {
+                let (_, alpha_j, scale_j) = item.path[j];
+                let snap_opp = snap_alpha.get(&e_opp).copied().unwrap_or(eps_opp);
+                let d_alpha_opp = (beta - alpha_j).abs();
+                let d_m_opp = d_alpha_opp * len_opp;
+                let mut max_cycle_shift_m = d_m_opp;
+                for &(_, _, sk) in &item.path[j..] {
+                    if scale_j > 0.0 {
+                        max_cycle_shift_m = max_cycle_shift_m.max(d_m_opp * (sk / scale_j));
+                    }
+                    if next_scale > 0.0 {
+                        max_cycle_shift_m = max_cycle_shift_m.max(d_m_opp * (sk / next_scale));
+                    }
+                }
+                if d_alpha_opp <= snap_opp && max_cycle_shift_m <= CO_REFINE_SNAP_M {
+                    continue;
+                }
+                vec![(e_opp, beta, 1.0)]
+            } else {
+                let mut p = Vec::with_capacity(item.path.len() + 1);
+                p.extend_from_slice(&item.path);
+                p.push((e_opp, beta, next_scale));
+                p
+            };
+
+            opp_cuts.insert(pos, beta);
+            if opp_cuts.len() > max_cuts_per_edge {
+                mark_overflow_component(
+                    e_opp,
+                    links,
+                    &links_by_edge,
+                    &mut overflow_edges,
+                    &mut overflow_participants,
+                );
+                break;
+            }
+            queue.push_back(PropItem {
+                edge: e_opp,
+                alpha: beta,
+                last_link: Some(link_idx),
+                path: next_path,
+            });
         }
     }
 
@@ -576,24 +640,31 @@ pub(crate) fn co_refine_1d(
 pub(crate) struct Component1d {
     /// Canonical edge `(v_min, v_max)` for each sub-interval in this component.
     pub sub_edges: Vec<(usize, usize)>,
+    /// Exact normalized parameter span `[c0, c1]` on `sub_edges[i]` for each sub-interval.
+    pub sub_spans: Vec<[f64; 2]>,
     /// Deduplicated undirected edges `(local_u, local_v, seam_idx)` linking sub-intervals.
     pub graph_edges: Vec<(usize, usize, usize)>,
+    /// Deduplicated directed mutual link edges `(local_a, local_b, link_idx)` where `local_a`
+    /// lies on `links[link_idx].e_a` and `local_b` lies on `links[link_idx].e_b`.
+    pub link_edges: Vec<(usize, usize, usize)>,
     /// Deduplicated `(seam_idx, leaf_idx, is_b)` participating in this component.
     pub participants: Vec<(usize, usize, bool)>,
 }
 
-/// Builds connected components of the 1D sub-interval union-find over non-overflowing edges.
+/// Builds connected components of the 1D sub-interval union-find over non-overflowing edges
+/// using symmetric mutual midpoint matching (`link(mid(j_a)) in j_b` AND
+/// `link^{-1}(mid(j_b)) in j_a`).
 /// When `closed_only` is `true`, only links with `link.closed == true` are unioned.
 pub(crate) fn build_1d_components(
     links: &[EdgeLink],
     eps_alpha: &BTreeMap<(usize, usize), f64>,
-    snap_alpha: &BTreeMap<(usize, usize), f64>,
     corefined: &CorefinedCuts,
     closed_only: bool,
 ) -> Vec<Component1d> {
     let mut uf = DisjointSet::new();
     let mut sub_id_map: BTreeMap<((usize, usize), usize), usize> = BTreeMap::new();
     let mut all_sub_edges: Vec<(usize, usize)> = Vec::new();
+    let mut all_sub_spans: Vec<[f64; 2]> = Vec::new();
 
     for (&edge, edge_cuts) in &corefined.cuts {
         if corefined.overflow_edges.contains(&edge) {
@@ -605,6 +676,7 @@ pub(crate) fn build_1d_components(
                 let id = uf.push();
                 sub_id_map.insert((edge, j), id);
                 all_sub_edges.push(edge);
+                all_sub_spans.push([edge_cuts[j], edge_cuts[j + 1]]);
             }
         }
     }
@@ -612,8 +684,9 @@ pub(crate) fn build_1d_components(
     let mut sub_participants: Vec<Vec<(usize, usize, bool)>> =
         vec![Vec::new(); all_sub_edges.len()];
     let mut raw_edges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut raw_link_edges: Vec<(usize, usize, usize)> = Vec::new();
 
-    for link in links {
+    for (link_idx, link) in links.iter().enumerate() {
         if closed_only && !link.closed {
             continue;
         }
@@ -624,7 +697,6 @@ pub(crate) fn build_1d_components(
         }
         let eps_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
         let eps_b = eps_alpha.get(&link.e_b).copied().unwrap_or(EPS);
-        let snap_a = snap_alpha.get(&link.e_a).copied().unwrap_or(eps_a);
         let (Some(cuts_a), Some(cuts_b)) =
             (corefined.cuts.get(&link.e_a), corefined.cuts.get(&link.e_b))
         else {
@@ -637,47 +709,69 @@ pub(crate) fn build_1d_components(
         let [b0, b1] = link.alpha_b;
         let a_lo = a0.min(a1);
         let a_hi = a0.max(a1);
+        let b_lo = b0.min(b1);
+        let b_hi = b0.max(b1);
         let span_a = a1 - a0;
         let span_b = b1 - b0;
-        if span_a.abs() <= eps_a {
+        if span_a.abs() <= eps_a || span_b.abs() <= eps_b {
             continue;
         }
         let scale = span_b.abs() / span_a.abs();
-        let j_start = nearest_cut_index(cuts_a, snap_alpha_endpoint(a_lo, snap_a));
-        let j_end = nearest_cut_index(cuts_a, snap_alpha_endpoint(a_hi, snap_a));
+        let j_start = cuts_a.partition_point(|&c| a_lo - c > eps_a);
+        let j_end = cuts_a
+            .partition_point(|&c| c - a_hi <= eps_a)
+            .saturating_sub(1);
         if j_start >= j_end {
             continue;
         }
 
-        for j in j_start..j_end {
-            let c0 = cuts_a[j];
-            let c1 = cuts_a[j + 1];
-            if c0 < a_lo - snap_a || c1 > a_hi + snap_a {
+        for j_a in j_start..j_end {
+            let c0 = cuts_a[j_a];
+            let c1 = cuts_a[j_a + 1];
+            if a_lo - c0 > eps_a || c1 - a_hi > eps_a {
                 continue;
             }
             let width_a = c1 - c0;
             if width_a <= eps_a || width_a * scale <= eps_b {
                 continue;
             }
-            let ov0 = c0.max(a_lo);
-            let ov1 = c1.min(a_hi);
-            let alpha_m = if ov1 > ov0 + eps_a {
-                0.5 * (ov0 + ov1)
-            } else {
-                0.5 * (c0 + c1)
-            };
+            let alpha_m = 0.5 * (c0 + c1);
             let theta = ((alpha_m - a0) / span_a).clamp(0.0, 1.0);
             let beta_m = b0 + theta * span_b;
-            let pos = cuts_b.partition_point(|&c| c <= beta_m);
-            let j_b = pos.saturating_sub(1).min(cuts_b.len() - 2);
+            let pos_b = cuts_b.partition_point(|&c| c <= beta_m);
+            let j_b = pos_b.saturating_sub(1).min(cuts_b.len() - 2);
+
+            // Symmetric mutual partner verification: `j_b` must lie within `[b_lo, b_hi]`
+            // and map its own midpoint back into `j_a`, guaranteeing complete symmetry under
+            // swapping side A and side B and preventing <= 10 µm stopped slivers from bridging
+            // adjacent large intervals across mesh vertices.
+            let d0 = cuts_b[j_b];
+            let d1 = cuts_b[j_b + 1];
+            if b_lo - d0 > eps_b || d1 - b_hi > eps_b {
+                continue;
+            }
+            let width_b = d1 - d0;
+            if width_b <= eps_b || width_b / scale <= eps_a {
+                continue;
+            }
+            let beta_m2 = 0.5 * (d0 + d1);
+            let theta_back = ((beta_m2 - b0) / span_b).clamp(0.0, 1.0);
+            let alpha_m2 = a0 + theta_back * span_a;
+            let pos_a = cuts_a.partition_point(|&c| c <= alpha_m2);
+            let j_a_back = pos_a.saturating_sub(1).min(cuts_a.len() - 2);
+            if j_a_back != j_a {
+                continue;
+            }
+
             if let (Some(&id_a), Some(&id_b)) = (
-                sub_id_map.get(&(link.e_a, j)),
+                sub_id_map.get(&(link.e_a, j_a)),
                 sub_id_map.get(&(link.e_b, j_b)),
             ) {
                 uf.union(id_a, id_b);
                 sub_participants[id_a].push((link.seam_idx, link.leaf_a, false));
                 sub_participants[id_b].push((link.seam_idx, link.leaf_b, true));
                 raw_edges.push((id_a, id_b, link.seam_idx));
+                raw_link_edges.push((id_a, id_b, link_idx));
             }
         }
     }
@@ -694,17 +788,29 @@ pub(crate) fn build_1d_components(
         comp_edges.entry(root).or_default().push((u, v, seam_idx));
     }
 
+    let mut comp_link_edges: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for (u, v, link_idx) in raw_link_edges {
+        let root = uf.find(u);
+        comp_link_edges
+            .entry(root)
+            .or_default()
+            .push((u, v, link_idx));
+    }
+
     let mut out = Vec::new();
     for (root, nodes) in comp_nodes {
         let Some(edges_raw) = comp_edges.remove(&root) else {
             continue;
         };
+        let link_edges_raw = comp_link_edges.remove(&root).unwrap_or_default();
         let mut local_index: BTreeMap<usize, usize> = BTreeMap::new();
         let mut sub_edges = Vec::with_capacity(nodes.len());
+        let mut sub_spans = Vec::with_capacity(nodes.len());
         let mut participants = Vec::new();
         for (local_id, &global_id) in nodes.iter().enumerate() {
             local_index.insert(global_id, local_id);
             sub_edges.push(all_sub_edges[global_id]);
+            sub_spans.push(all_sub_spans[global_id]);
             participants.extend_from_slice(&sub_participants[global_id]);
         }
         participants.sort_unstable();
@@ -721,13 +827,259 @@ pub(crate) fn build_1d_components(
         graph_edges.sort_unstable();
         graph_edges.dedup();
 
+        let mut link_edges: Vec<(usize, usize, usize)> = link_edges_raw
+            .into_iter()
+            .map(|(u, v, link_idx)| (local_index[&u], local_index[&v], link_idx))
+            .collect();
+        link_edges.sort_unstable();
+        link_edges.dedup();
+
         out.push(Component1d {
             sub_edges,
+            sub_spans,
             graph_edges,
+            link_edges,
             participants,
         });
     }
     out
+}
+
+fn eval_link_point(link: &EdgeLink, forward: bool, x: f64) -> f64 {
+    let (src, dst) = if forward {
+        (link.alpha_a, link.alpha_b)
+    } else {
+        (link.alpha_b, link.alpha_a)
+    };
+    let denom = src[1] - src[0];
+    if denom == 0.0 {
+        return dst[0];
+    }
+    dst[0] + ((x - src[0]) / denom) * (dst[1] - dst[0])
+}
+
+/// Composes exact restricted affine maps along `path`, returning `Some((dom, img))` where
+/// `dom` is the surviving sub-interval of `start_span` and `img` is its image on the final edge.
+fn compose_affine_path(
+    start_span: [f64; 2],
+    path: &[(usize, bool)],
+    links: &[EdgeLink],
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+) -> Option<([f64; 2], [f64; 2])> {
+    let mut dom = start_span;
+    let mut img = start_span;
+    for &(link_idx, forward) in path {
+        let link = &links[link_idx];
+        let (src_e, src_a, dst_b) = if forward {
+            (link.e_a, link.alpha_a, link.alpha_b)
+        } else {
+            (link.e_b, link.alpha_b, link.alpha_a)
+        };
+        let eps_src = eps_alpha.get(&src_e).copied().unwrap_or(EPS);
+        let src_span = src_a[1] - src_a[0];
+        if src_span.abs() <= eps_src {
+            return None;
+        }
+        let src_lo = src_a[0].min(src_a[1]);
+        let src_hi = src_a[0].max(src_a[1]);
+        let img_lo = img[0].min(img[1]);
+        let img_hi = img[0].max(img[1]);
+        let clip_lo = img_lo.max(src_lo);
+        let clip_hi = img_hi.min(src_hi);
+        if clip_hi - clip_lo <= eps_src {
+            return None;
+        }
+        let img_span = img[1] - img[0];
+        if img_span.abs() <= eps_src {
+            return None;
+        }
+        let t0 = (clip_lo - img[0]) / img_span;
+        let t1 = (clip_hi - img[0]) / img_span;
+        let ta = t0.min(t1).clamp(0.0, 1.0);
+        let tb = t0.max(t1).clamp(0.0, 1.0);
+        let dom_span = dom[1] - dom[0];
+        dom = [dom[0] + ta * dom_span, dom[0] + tb * dom_span];
+        let new_src0 = img[0] + ta * img_span;
+        let new_src1 = img[0] + tb * img_span;
+        let dst_span = dst_b[1] - dst_b[0];
+        img = [
+            dst_b[0] + ((new_src0 - src_a[0]) / src_span) * dst_span,
+            dst_b[0] + ((new_src1 - src_a[0]) / src_span) * dst_span,
+        ];
+    }
+    Some((dom, img))
+}
+
+/// Checks whether a 1D component (with `>= 3` sub-intervals, preserving 2-node single-seam
+/// self-folds) contains a transitive path returning to the same canonical mesh edge with
+/// physical rest-length displacement strictly exceeding `CO_REFINE_SNAP_M` (10 µm).
+pub(crate) fn component_has_shifted_self_cycle(
+    comp: &Component1d,
+    links: &[EdgeLink],
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    snap_alpha: &BTreeMap<(usize, usize), f64>,
+    edge_len_m: &BTreeMap<(usize, usize), f64>,
+) -> bool {
+    let n = comp.sub_edges.len();
+    if n < 3 {
+        return false;
+    }
+
+    let mut adj: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); n];
+    for (e_idx, &(la, lb, _)) in comp.link_edges.iter().enumerate() {
+        adj[la].push((lb, e_idx, true));
+        adj[lb].push((la, e_idx, false));
+    }
+
+    let mut visited = vec![false; n];
+    let mut parent: Vec<Option<(usize, usize, bool)>> = vec![None; n];
+    let mut depth = vec![0usize; n];
+    let mut in_tree = vec![false; comp.link_edges.len()];
+    let mut bfs = VecDeque::new();
+    visited[0] = true;
+    bfs.push_back(0usize);
+    while let Some(u) = bfs.pop_front() {
+        for &(v, e_idx, forward) in &adj[u] {
+            if !visited[v] {
+                visited[v] = true;
+                in_tree[e_idx] = true;
+                let (_, _, link_idx) = comp.link_edges[e_idx];
+                parent[v] = Some((u, link_idx, forward));
+                depth[v] = depth[u] + 1;
+                bfs.push_back(v);
+            }
+        }
+    }
+
+    let tree_path = |mut u: usize, mut v: usize| -> Vec<(usize, bool, usize)> {
+        let mut up_u: Vec<(usize, bool, usize)> = Vec::new();
+        let mut up_v: Vec<(usize, bool, usize)> = Vec::new();
+        while depth[u] > depth[v] {
+            if let Some((p, link_idx, fwd)) = parent[u] {
+                up_u.push((link_idx, !fwd, p));
+                u = p;
+            } else {
+                break;
+            }
+        }
+        while depth[v] > depth[u] {
+            if let Some((p, link_idx, fwd)) = parent[v] {
+                up_v.push((link_idx, fwd, v));
+                v = p;
+            } else {
+                break;
+            }
+        }
+        while u != v {
+            let (Some((pu, lu, fu)), Some((pv, lv, fv))) = (parent[u], parent[v]) else {
+                break;
+            };
+            up_u.push((lu, !fu, pu));
+            up_v.push((lv, fv, v));
+            u = pu;
+            v = pv;
+        }
+        up_v.reverse();
+        up_u.extend(up_v);
+        up_u
+    };
+
+    // Check A: duplicate canonical mesh edges in the same component (measures exact
+    // physical displacement between the leftmost sub-interval and every other sub-interval
+    // on the same canonical edge, preventing transitive chaining across intermediate cuts).
+    let mut by_edge: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (node_idx, &edge) in comp.sub_edges.iter().enumerate() {
+        by_edge.entry(edge).or_default().push(node_idx);
+    }
+    for (edge, nodes) in by_edge {
+        if nodes.len() < 2 {
+            continue;
+        }
+        let snap_e = snap_alpha.get(&edge).copied().unwrap_or(EPS);
+        let len_e = edge_len_m.get(&edge).copied().unwrap_or(0.0);
+        let u_min = *nodes
+            .iter()
+            .min_by(|&&a, &&b| comp.sub_spans[a][0].total_cmp(&comp.sub_spans[b][0]))
+            .unwrap_or(&nodes[0]);
+        for &v in &nodes {
+            if v == u_min {
+                continue;
+            }
+            let path: Vec<(usize, bool)> = tree_path(u_min, v)
+                .into_iter()
+                .map(|(li, fwd, _)| (li, fwd))
+                .collect();
+            let shift_alpha = if let Some((dom, img)) =
+                compose_affine_path(comp.sub_spans[u_min], &path, links, eps_alpha)
+            {
+                (img[0] - dom[0]).abs().max((img[1] - dom[1]).abs())
+            } else {
+                let m_u = 0.5 * (comp.sub_spans[u_min][0] + comp.sub_spans[u_min][1]);
+                let m_v = 0.5 * (comp.sub_spans[v][0] + comp.sub_spans[v][1]);
+                (m_v - m_u).abs()
+            };
+            if shift_alpha > snap_e || (len_e > 0.0 && shift_alpha * len_e > CO_REFINE_SNAP_M) {
+                return true;
+            }
+        }
+    }
+
+    // Check B: fundamental cycles induced by non-tree edges (catches closed shifted cycles
+    // even when every canonical edge appears once, and checks displacement on every edge
+    // of the cycle as well as signed-shift diameter across multiple cycles meeting at a node).
+    let mut endpoint_bounds: Vec<([f64; 2], [f64; 2])> = vec![([0.0, 0.0], [0.0, 0.0]); n];
+    for (e_idx, &(la, lb, link_idx)) in comp.link_edges.iter().enumerate() {
+        if in_tree[e_idx] {
+            continue;
+        }
+        let mut cycle_steps = vec![(link_idx, true, lb)];
+        cycle_steps.extend(tree_path(lb, la));
+        let path_only: Vec<(usize, bool)> =
+            cycle_steps.iter().map(|&(li, fwd, _)| (li, fwd)).collect();
+        let Some((dom, ret)) =
+            compose_affine_path(comp.sub_spans[la], &path_only, links, eps_alpha)
+        else {
+            continue;
+        };
+        let mut p = dom;
+        let mut q = ret;
+        let mut node = la;
+        for &(step_link, step_fwd, next_node) in &cycle_steps {
+            let e_w = comp.sub_edges[node];
+            let snap_w = snap_alpha.get(&e_w).copied().unwrap_or(EPS);
+            let len_w = edge_len_m.get(&e_w).copied().unwrap_or(0.0);
+            let s0 = q[0] - p[0];
+            let s1 = q[1] - p[1];
+            let shift_alpha = s0.abs().max(s1.abs());
+            if shift_alpha > snap_w || (len_w > 0.0 && shift_alpha * len_w > CO_REFINE_SNAP_M) {
+                return true;
+            }
+            if len_w > 0.0 {
+                let (b0, b1) = &mut endpoint_bounds[node];
+                let sm0 = s0 * len_w;
+                let sm1 = s1 * len_w;
+                b0[0] = b0[0].min(sm0);
+                b0[1] = b0[1].max(sm0);
+                b1[0] = b1[0].min(sm1);
+                b1[1] = b1[1].max(sm1);
+                if b0[1] - b0[0] > CO_REFINE_SNAP_M || b1[1] - b1[0] > CO_REFINE_SNAP_M {
+                    return true;
+                }
+            }
+            let l = &links[step_link];
+            p = [
+                eval_link_point(l, step_fwd, p[0]),
+                eval_link_point(l, step_fwd, p[1]),
+            ];
+            q = [
+                eval_link_point(l, step_fwd, q[0]),
+                eval_link_point(l, step_fwd, q[1]),
+            ];
+            node = next_node;
+        }
+    }
+
+    false
 }
 
 /// Extracts canonical sorted seam-ID lists for every simple cycle block inside a valid
@@ -877,22 +1229,22 @@ fn point_key(
 
 fn build_initial_cuts(
     links: &[EdgeLink],
-    snap_alpha: &BTreeMap<(usize, usize), f64>,
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
 ) -> BTreeMap<(usize, usize), Vec<f64>> {
     let mut cuts: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
     for link in links {
-        let tol_a = snap_alpha.get(&link.e_a).copied().unwrap_or(EPS);
+        let tol_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
         let entry_a = cuts.entry(link.e_a).or_default();
         entry_a.push(snap_alpha_endpoint(link.alpha_a[0], tol_a));
         entry_a.push(snap_alpha_endpoint(link.alpha_a[1], tol_a));
 
-        let tol_b = snap_alpha.get(&link.e_b).copied().unwrap_or(EPS);
+        let tol_b = eps_alpha.get(&link.e_b).copied().unwrap_or(EPS);
         let entry_b = cuts.entry(link.e_b).or_default();
         entry_b.push(snap_alpha_endpoint(link.alpha_b[0], tol_b));
         entry_b.push(snap_alpha_endpoint(link.alpha_b[1], tol_b));
     }
     for (edge, edge_cuts) in &mut cuts {
-        let tol = snap_alpha.get(edge).copied().unwrap_or(EPS);
+        let tol = eps_alpha.get(edge).copied().unwrap_or(EPS);
         edge_cuts.sort_by(f64::total_cmp);
         let mut deduped: Vec<f64> = Vec::with_capacity(edge_cuts.len());
         for &c in edge_cuts.iter() {
@@ -902,7 +1254,7 @@ fn build_initial_cuts(
                     // Always keep both canonical mesh vertices 0.0 and 1.0 distinct even on
                     // sub-10 µm mesh edges so full-edge links never collapse to one point.
                     let distinct_endpoints = prev == 0.0 && c == 1.0;
-                    if distinct_endpoints || (c - prev).abs() > tol {
+                    if distinct_endpoints || c - prev > tol {
                         deduped.push(c);
                     }
                 }
@@ -932,7 +1284,6 @@ pub(crate) fn compute_extra_exclusions(
     let extracted = extract_edge_links(seams);
     let links = extracted.links;
     let eps_alpha = extracted.eps_alpha;
-    let snap_alpha = extracted.snap_alpha;
     let any_overlap = has_any_edge_overlap(&links, &eps_alpha);
     if junction_vertices.is_empty() && !any_overlap {
         return Vec::new();
@@ -942,7 +1293,7 @@ pub(crate) fn compute_extra_exclusions(
         return Vec::new();
     }
 
-    let cuts = build_initial_cuts(&links, &snap_alpha);
+    let cuts = build_initial_cuts(&links, &eps_alpha);
 
     let mut key_to_id: BTreeMap<PointKey, usize> = BTreeMap::new();
     let mut keys: Vec<PointKey> = Vec::new();
@@ -967,7 +1318,7 @@ pub(crate) fn compute_extra_exclusions(
     }
 
     for link in &links {
-        let tol_a = snap_alpha.get(&link.e_a).copied().unwrap_or(EPS);
+        let tol_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
         let [a0, a1] = link.alpha_a;
         let [b0, b1] = link.alpha_b;
         let a_lo = a0.min(a1) - tol_a;
@@ -992,8 +1343,8 @@ pub(crate) fn compute_extra_exclusions(
                 b0
             };
 
-            let p_a = point_key(link.e_a, c_j, &cuts, &snap_alpha);
-            let p_b = point_key(link.e_b, beta, &cuts, &snap_alpha);
+            let p_a = point_key(link.e_a, c_j, &cuts, &eps_alpha);
+            let p_b = point_key(link.e_b, beta, &cuts, &eps_alpha);
 
             let at_upper_joint = link.upper_is_joint && (c_j - a1).abs() <= tol_a;
             let branch_a: BranchKey = (link.seam_idx, false, link.leaf_a, at_upper_joint);
@@ -1556,6 +1907,7 @@ mod tests {
             &extracted.links,
             &extracted.eps_alpha,
             &extracted.snap_alpha,
+            &extracted.edge_len_m,
             &overlapping,
             4096,
         );
@@ -1571,13 +1923,7 @@ mod tests {
             corefined.cuts.get(&(4, 5)).map(Vec::as_slice),
             Some(&[0.0, 1.0][..])
         );
-        let comps = build_1d_components(
-            &extracted.links,
-            &extracted.eps_alpha,
-            &extracted.snap_alpha,
-            &corefined,
-            false,
-        );
+        let comps = build_1d_components(&extracted.links, &extracted.eps_alpha, &corefined, false);
         assert_eq!(comps.len(), 1);
         assert_eq!(comps[0].sub_edges, vec![(0, 1), (2, 3), (4, 5)]);
     }
