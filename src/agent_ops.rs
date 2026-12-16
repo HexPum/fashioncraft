@@ -1040,8 +1040,18 @@ fn seam_side(
             let segment = text(item, "segment")?;
             segment_index(panel, segment)?;
             let length = authoring::edge_length(polygon_of(panel)?, segment)?;
-            let from = optional(item, "from_cm")?.map_or(0., |c| c / 100. / length);
-            let to = optional(item, "to_cm")?.map_or(1., |c| c / 100. / length);
+            let cm_to_t = |c: f64| {
+                let t = (c * 10.0) / (length * 1000.0);
+                if t.abs() <= 1e-12 {
+                    0.0
+                } else if (t - 1.0).abs() <= 1e-12 {
+                    1.0
+                } else {
+                    t
+                }
+            };
+            let from = optional(item, "from_cm")?.map_or(0., cm_to_t);
+            let to = optional(item, "to_cm")?.map_or(1., cm_to_t);
             if !(0. ..1.).contains(&from) || !(0. ..=1.).contains(&to) || to - from < 0.01 {
                 return Err(format!(
                     "from_cm/to_cm must lie within {}.{segment}, which is {:.1} cm long",
@@ -3290,5 +3300,134 @@ mod tests {
             1,
             "expected 1 redundant cycle warning: {w_cycle:?}"
         );
+    }
+
+    #[test]
+    fn seam_side_single_division_accepts_exact_mm_endpoints_without_ulp_drift() {
+        // Reproducer (review L3): 0.144 m edge reports "cm": 14.4; passing from_cm 7.2, to_cm 14.4
+        // must succeed with exact [0.5, 1.0] and compile cleanly.
+        let mut t = make_v2_template(&[
+            ("p_144", 0.144, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+            ("q_072", 0.072, 0.10, DVec3::new(0.0, 1.0, 0.01)),
+        ]);
+        let pieces = describe_pieces(&t);
+        let p_144_cm = pieces.iter().find(|p| p["id"] == "p_144").unwrap()["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "edge_1")
+            .unwrap()["cm"]
+            .as_f64()
+            .unwrap();
+        assert_eq!(p_144_cm, 14.4);
+
+        let mut history = authoring::History::default();
+        let p = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({
+                "a": {"piece": "p_144", "segment": "edge_1", "from_cm": 7.2, "to_cm": 14.4},
+                "b": {"piece": "q_072", "segment": "edge_1"}
+            }),
+        )
+        .expect("0.144 m edge with from_cm 7.2, to_cm 14.4 must succeed");
+        match p.command {
+            Command::Sew { a, .. } => assert_eq!(a.range, [0.5, 1.0]),
+            other => panic!("expected Command::Sew, got {}", other.name()),
+        }
+        assert_eq!(t.seams.len(), 1);
+        assert_eq!(t.seams[0].a.range, [0.5, 1.0]);
+
+        // Sweep over every exact-mm length in 10..=100 cm with from_cm = 0 and to_cm = length.
+        let mut sweep = make_v2_template(&[
+            ("a", 0.10, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+            ("b", 0.10, 0.10, DVec3::new(0.0, 1.0, 0.01)),
+        ]);
+        for mm in 100..=1000 {
+            let length_m = mm as f64 / 1000.0;
+            let length_cm = mm as f64 / 10.0;
+            for panel in &mut sweep.panels {
+                panel.polygon.as_mut().unwrap().points = rect_poly(length_m, 0.10);
+            }
+            let full = plan(
+                &sweep,
+                "sew",
+                &json!({
+                    "a": {"piece": "a", "segment": "edge_1", "from_cm": 0.0, "to_cm": length_cm},
+                    "b": {"piece": "b", "segment": "edge_1"}
+                }),
+            )
+            .unwrap_or_else(|e| panic!("mm={mm} (length={length_cm} cm) rejected: {e}"));
+            match full.command {
+                Command::Sew { a, .. } => {
+                    assert_eq!(a.range, [0.0, 1.0], "mm={mm}: expected exact [0.0, 1.0]");
+                }
+                other => panic!("mm={mm}: expected Command::Sew, got {}", other.name()),
+            }
+
+            let half = plan(
+                &sweep,
+                "sew",
+                &json!({
+                    "a": {"piece": "a", "segment": "edge_1", "from_cm": length_cm * 0.5, "to_cm": length_cm},
+                    "b": {"piece": "b", "segment": "edge_1"}
+                }),
+            )
+            .unwrap_or_else(|e| panic!("mm={mm} half-to-end rejected: {e}"));
+            match half.command {
+                Command::Sew { a, .. } => {
+                    assert_eq!(a.range[1], 1.0, "mm={mm}: expected exact upper bound 1.0");
+                }
+                other => panic!("mm={mm}: expected Command::Sew, got {}", other.name()),
+            }
+        }
+
+        // Endpoint values within 1e-12 clamp to exact 0.0 / 1.0; values outside remain rejected.
+        for panel in &mut sweep.panels {
+            panel.polygon.as_mut().unwrap().points = rect_poly(0.144, 0.10);
+        }
+        let clamped = plan(
+            &sweep,
+            "sew",
+            &json!({
+                "a": {
+                    "piece": "a",
+                    "segment": "edge_1",
+                    "from_cm": -1e-13,
+                    "to_cm": 14.4 * (1.0 + 5e-13)
+                },
+                "b": {"piece": "b", "segment": "edge_1"}
+            }),
+        )
+        .expect("values within 1e-12 of 0/1 must clamp to [0.0, 1.0]");
+        match clamped.command {
+            Command::Sew { a, .. } => assert_eq!(a.range, [0.0, 1.0]),
+            other => panic!("expected Command::Sew, got {}", other.name()),
+        }
+
+        let too_high = plan(
+            &sweep,
+            "sew",
+            &json!({
+                "a": {"piece": "a", "segment": "edge_1", "from_cm": 0.0, "to_cm": 14.41},
+                "b": {"piece": "b", "segment": "edge_1"}
+            }),
+        )
+        .err()
+        .expect("to_cm past edge length must fail");
+        assert!(too_high.contains("must lie within"), "{too_high}");
+
+        let too_low = plan(
+            &sweep,
+            "sew",
+            &json!({
+                "a": {"piece": "a", "segment": "edge_1", "from_cm": -0.01, "to_cm": 14.4},
+                "b": {"piece": "b", "segment": "edge_1"}
+            }),
+        )
+        .err()
+        .expect("negative from_cm must fail");
+        assert!(too_low.contains("must lie within"), "{too_low}");
     }
 }

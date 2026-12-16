@@ -946,6 +946,7 @@ impl Atelier {
         sewing_curve_in(&self.project.template, &self.scene.garment, refs, reverse)
     }
     pub(super) fn begin_add_seam_layer(&mut self, edge: BoundaryRef, at: egui::Pos2) {
+        self.set_authoring_tool(Tool::Sew, false);
         self.cancel_preview();
         start_add_seam_layer(&mut self.authoring, edge, at);
     }
@@ -1351,11 +1352,15 @@ pub(super) fn natural_direction_in(
 }
 
 pub(super) fn start_add_seam_layer(authoring: &mut AuthoringUi, edge: BoundaryRef, at: egui::Pos2) {
+    authoring.begin_tool_switch(Tool::Sew, false);
+    authoring.clear_3d_modal_tools();
     authoring.tool = Tool::Sew;
     authoring.ends.clear();
     authoring.ends_t.clear();
     authoring.sewing = Default::default();
     authoring.selection.seam = None;
+    authoring.selection.seam_card = None;
+    authoring.selection.board_menu = None;
     authoring.reverse = false;
     authoring.ease = false;
     authoring.error = None;
@@ -3434,5 +3439,172 @@ mod tests {
                 matches!(step, 2 | 3),
             );
         }
+    }
+
+    #[test]
+    fn add_seam_layer_clears_3d_modal_tools_and_cards_like_tool_switch() {
+        use super::super::measure3d_ui::MeasureKind;
+
+        let edge = a4_ref("host", "edge_2", [0.0, 1.0]);
+        let at = egui::pos2(200., 160.);
+
+        // Reproducer (review L1): active 3D modal tools (eyedropper, measure3d) plus open
+        // seam_card / board_menu in both Tool::Edit and Tool::Sew must be cleared cleanly.
+        for (tool_label, start_tool) in [("Edit", Tool::Edit), ("Sew", Tool::Sew)] {
+            for modal in ["eyedropper", "measure3d", "none"] {
+                let mut a = AuthoringUi {
+                    tool: start_tool,
+                    ..Default::default()
+                };
+                match modal {
+                    "eyedropper" => a.eyedropper = true,
+                    "measure3d" => a.measure3d.kind = Some(MeasureKind::BodyTape),
+                    _ => {}
+                }
+                a.trim_placement = Some(true);
+                a.selection.seam = Some("seam_1".into());
+                a.selection.seam_card = Some(at);
+                a.selection.board_menu = Some((egui::pos2(40., 40.), 1));
+
+                // Mirror Atelier::begin_add_seam_layer: set_authoring_tool(Tool::Sew, false)
+                // enters via begin_tool_switch(Tool::Sew, false), then calls start_add_seam_layer.
+                let switched = a.begin_tool_switch(Tool::Sew, false);
+                assert_eq!(
+                    switched,
+                    start_tool != Tool::Sew || modal != "none",
+                    "tool={tool_label} modal={modal}"
+                );
+                if switched {
+                    a.tool = Tool::Sew;
+                }
+                start_add_seam_layer(&mut a, edge.clone(), at);
+
+                assert!(a.tool == Tool::Sew, "tool={tool_label} modal={modal}");
+                assert!(!a.eyedropper, "tool={tool_label} modal={modal}");
+                assert!(
+                    a.measure3d.kind.is_none(),
+                    "tool={tool_label} modal={modal}"
+                );
+                assert!(!a.has_3d_modal_tool(), "tool={tool_label} modal={modal}");
+                assert!(
+                    a.trim_placement.is_none(),
+                    "tool={tool_label} modal={modal}"
+                );
+                assert!(
+                    a.selection.seam.is_none(),
+                    "tool={tool_label} modal={modal}"
+                );
+                assert!(
+                    a.selection.seam_card.is_none(),
+                    "tool={tool_label} modal={modal}"
+                );
+                assert!(
+                    a.selection.board_menu.is_none(),
+                    "tool={tool_label} modal={modal}"
+                );
+                assert_eq!(a.sewing.card, Some(at));
+                assert_eq!(a.ends.len(), 1);
+                assert!(a4_same_ref(&a.ends[0], &edge));
+            }
+        }
+    }
+
+    #[test]
+    fn edit_tool_edge_click_preserves_ends_t_and_status_while_sew_tool_updates_them() {
+        use glam::DVec3;
+
+        let mut t = a4_sewing_template(&[
+            ("host", 0.40, 0.30, DVec3::new(0.0, 1.0, 0.0), DVec3::ZERO),
+            ("p_a", 0.40, 0.30, DVec3::new(0.40, 1.0, 0.005), DVec3::ZERO),
+        ]);
+        t.seams = vec![a4_seam_spec(
+            "seam_1",
+            a4_ref("host", "edge_1", [0.0, 1.0]),
+            a4_ref("p_a", "edge_1", [0.0, 1.0]),
+            false,
+            false,
+        )];
+        let g = t.compile().unwrap();
+        let unsewn_a = a4_ref("host", "edge_2", [0.0, 1.0]);
+        let unsewn_b = a4_ref("p_a", "edge_4", [0.0, 1.0]);
+        let sewn_e = a4_ref("host", "edge_1", [0.0, 1.0]);
+        let pos = egui::pos2(120., 120.);
+
+        // Review L2: in Tool::Edit, clicking an edge (unsewn or sewn, with or without Shift)
+        // must leave ends_t, reverse, ends, and status completely untouched.
+        for (edge, shift) in [
+            (unsewn_a.clone(), false),
+            (unsewn_a.clone(), true),
+            (sewn_e.clone(), false),
+        ] {
+            let mut a = AuthoringUi {
+                tool: Tool::Edit,
+                ends: vec![unsewn_a.clone(), unsewn_b.clone()],
+                ends_t: vec![0.3, 0.8],
+                reverse: true,
+                ..Default::default()
+            };
+            let mut status = "Prior status".to_string();
+            pick_sewing_boundary_in(
+                &t,
+                &g,
+                &g.initial_state.x,
+                &mut a,
+                &mut status,
+                i18n::Language::English,
+                edge,
+                0.75,
+                pos,
+                shift,
+            );
+            assert_eq!(a.ends_t, vec![0.3, 0.8]);
+            assert!(a.reverse);
+            assert_eq!(a.ends.len(), 2);
+            assert_eq!(status, "Prior status");
+        }
+
+        // The same clicks in Tool::Sew still update ends_t, reverse, and sewing status.
+        let mut sew_ui = AuthoringUi {
+            tool: Tool::Sew,
+            ..Default::default()
+        };
+        let mut status = "Prior status".to_string();
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut sew_ui,
+            &mut status,
+            i18n::Language::English,
+            unsewn_a,
+            0.75,
+            pos,
+            false,
+        );
+        assert_eq!(sew_ui.ends.len(), 1);
+        assert_eq!(sew_ui.ends_t, vec![0.75]);
+        assert_eq!(
+            status,
+            "First edge selected · click the second edge in either view"
+        );
+
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut sew_ui,
+            &mut status,
+            i18n::Language::English,
+            unsewn_b,
+            0.25,
+            pos,
+            false,
+        );
+        assert_eq!(sew_ui.ends.len(), 2);
+        assert_eq!(sew_ui.ends_t, vec![0.75, 0.25]);
+        assert_eq!(
+            status,
+            "Seam preview ready · click Sew beside the cursor or press Enter"
+        );
     }
 }
