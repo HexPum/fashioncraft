@@ -5107,6 +5107,7 @@ pub(super) fn chinese(text: &str) -> Option<&'static str> {
         "Nothing to delete" => "没有可删除的内容",
         "Texture (this piece only)" => "贴图（仅此裁片）",
         "Repeat and turn apply only to the selected piece" => "重复和旋转仅应用于所选裁片",
+        "+ Add layer" => "+ 添加缝合层",
         _ => return None,
     })
 }

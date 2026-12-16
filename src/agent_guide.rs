@@ -105,7 +105,8 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
          Both sides must have the same length unless ease is allowed. A seam sewn with its \
          ends crossed twists the cloth: the sew tool picks the direction from where the \
          pieces are placed unless reverse is given. Internal lines can be sewn too (a patch \
-         pocket is sewn to an internal line on the front). After simulating, scene_summary \
+         pocket is sewn to an internal line on the front). To sew an extra layer onto an \
+         already-sewn edge, pass stack: true to sew. After simulating, scene_summary \
          and check_garment give each seam's gap: under 6 mm counts as closed.\n\
          Tools: sew, seam_edit, add_detail (sews what it makes), edit SewChain / Sew for \
          anything unusual. docs/documents-and-sewing.md, docs/sewing-audit.md.",

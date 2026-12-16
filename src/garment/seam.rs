@@ -348,8 +348,10 @@ pub struct CompiledSeam {
     /// Every point of the common partition on A with the point of B sewn to it (both
     /// one-sided limits at a chain's joints): what welding the seam vertex to vertex joins.
     pub pairs: Vec<StitchGuide>,
-    /// Partition endpoint pairs eligible for 2-manifold export welding when one or more
-    /// sub-intervals carry >= 3 closed layers; `None` means all of `pairs` is eligible.
+    /// Partition endpoint pairs eligible for export welding without introducing non-manifold
+    /// edges along `>= 3`-layer stretches; `None` means all of `pairs` is eligible (matching
+    /// pre-existing `weld::weld` behavior, including its two-sided internal-line and short
+    /// multi-piece corner-edge exceptions).
     pub weld_pairs: Option<Vec<StitchGuide>>,
     pub stiffness: f64,
     pub lengths: [f64; 2],
@@ -540,8 +542,10 @@ impl CompiledSeam {
             torn,
         })
     }
-    /// Partition endpoint pairs eligible for 2-manifold export welding.
-    /// Equals `&self.pairs` when no sub-interval has >= 3 closed layers.
+    /// Partition endpoint pairs eligible for export welding without introducing non-manifold
+    /// edges along `>= 3`-layer stretches. Equals `&self.pairs` when no sub-interval has >= 3
+    /// closed layers (preserving pre-existing two-sided internal-line and short corner-edge
+    /// welding behavior).
     pub fn weld_pairs(&self) -> &[StitchGuide] {
         self.weld_pairs.as_deref().unwrap_or(&self.pairs)
     }

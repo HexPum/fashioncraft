@@ -230,6 +230,32 @@ fn piece_area(panel: &Panel) -> f64 {
     }
 }
 
+/// Normalized boundary-parameter tolerance for interval overlap checks (matching `seam::ownership`).
+const OVERLAP_EPS: f64 = 1e-12;
+
+fn same_boundary(a: &BoundaryRef, b: &BoundaryRef) -> bool {
+    a.panel == b.panel && a.edge == b.edge && (a.edge.is_some() || a.side == b.side)
+}
+
+fn ranges_overlap(a: [f64; 2], b: [f64; 2]) -> bool {
+    let (a0, a1) = (a[0].min(a[1]), a[0].max(a[1]));
+    let (b0, b1) = (b[0].min(b[1]), b[0].max(b[1]));
+    a0.max(b0) < a1.min(b1) - OVERLAP_EPS
+}
+
+/// Seams in document order that overlap `target` on the same boundary over a positive stretch.
+fn overlapping_seams_on<'a>(template: &'a GarmentTemplate, target: &BoundaryRef) -> Vec<&'a str> {
+    template
+        .seams
+        .iter()
+        .filter(|s| {
+            s.references()
+                .any(|r| same_boundary(r, target) && ranges_overlap(r.range, target.range))
+        })
+        .map(|s| s.id.as_str())
+        .collect()
+}
+
 /// The seams that use a segment of a piece.
 fn seams_on<'a>(template: &'a GarmentTemplate, panel: &str, edge: &str) -> Vec<&'a str> {
     template
@@ -284,6 +310,7 @@ pub fn describe_pieces(template: &GarmentTemplate) -> Vec<Value> {
                             "cm": authoring::edge_length(polygon, e).map(cm).unwrap_or(0.),
                             "faces": facing(polygon, i),
                             "seam": seams.first(),
+                            "seams": seams,
                         })
                     })
                     .collect(),
@@ -303,7 +330,12 @@ pub fn describe_pieces(template: &GarmentTemplate) -> Vec<Value> {
                 .flat_map(|polygon| &polygon.lines)
                 .map(|l| {
                     let samples = l.samples().unwrap_or_else(|_| l.points.clone());
-                    json!({"id": l.id, "cm": cm(line_length(&samples)), "closed": l.closed})
+                    json!({
+                        "id": l.id,
+                        "cm": cm(line_length(&samples)),
+                        "closed": l.closed,
+                        "seams": seams_on(template, &p.id, &l.id),
+                    })
                 })
                 .collect();
             let t = p.placement.translation;
@@ -341,7 +373,8 @@ pub fn describe_seams(template: &GarmentTemplate, live: Option<&Live>) -> Vec<Va
     template
         .seams
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(idx, s)| {
             let side = |b: bool| -> (Vec<String>, f64) {
                 let refs: Vec<&BoundaryRef> = s.side(b).collect();
                 (
@@ -363,6 +396,24 @@ pub fn describe_seams(template: &GarmentTemplate, live: Option<&Live>) -> Vec<Va
                 "reversed": s.reverse_b,
                 "active": !template.inactive_seams.contains(&s.id),
             });
+            let shared_with: Vec<&str> = template
+                .seams
+                .iter()
+                .enumerate()
+                .filter(|(other_idx, other)| {
+                    *other_idx != idx
+                        && other.id != s.id
+                        && s.references().any(|r1| {
+                            other.references().any(|r2| {
+                                same_boundary(r1, r2) && ranges_overlap(r1.range, r2.range)
+                            })
+                        })
+                })
+                .map(|(_, other)| other.id.as_str())
+                .collect();
+            if !shared_with.is_empty() {
+                seam["shared_with"] = json!(shared_with);
+            }
             if let Some(live) = live.filter(|l| l.simulated)
                 && let Some(compiled) = live.garment.seams.iter().find(|c| c.id == s.id)
                 && compiled.validate(live.x.len()).is_ok()
@@ -546,6 +597,7 @@ pub fn piece_detail(template: &GarmentTemplate, key: &str) -> Result<Value, Stri
                 "points": l.points.iter().map(|q| [cm(q.x), cm(q.y)]).collect::<Vec<_>>(),
                 "closed": l.closed,
                 "group": l.group,
+                "seams": seams_on(template, &p.id, &l.id),
             })
         })
         .collect();
@@ -971,6 +1023,7 @@ fn seam_side(
     template: &GarmentTemplate,
     side: &Value,
     name: &str,
+    stack: bool,
 ) -> Result<Vec<BoundaryRef>, String> {
     let items: Vec<&Value> = match side {
         Value::Array(items) => items.iter().collect(),
@@ -986,30 +1039,41 @@ fn seam_side(
             let panel = find_piece(template, text(item, "piece")?)?;
             let segment = text(item, "segment")?;
             segment_index(panel, segment)?;
-            if let Some(seam) = seams_on(template, &panel.id, segment).first() {
-                return Err(format!(
-                    "{}.{segment} is already sewn in seam {seam}: remove_seam it first, or sew \
-                     only a free stretch with from_cm/to_cm",
-                    panel.id
-                ));
-            }
             let length = authoring::edge_length(polygon_of(panel)?, segment)?;
-            let from = optional(item, "from_cm")?.map_or(0., |c| c / 100. / length);
-            let to = optional(item, "to_cm")?.map_or(1., |c| c / 100. / length);
-            if !(0. ..1.).contains(&from) || !(0. ..=1.).contains(&to) || to - from < 0.01 {
+            let cm_to_t = |c: f64| {
+                let t = (c * 10.0) / (length * 1000.0);
+                if t.abs() <= 1e-12 {
+                    0.0
+                } else if (t - 1.0).abs() <= 1e-12 {
+                    1.0
+                } else {
+                    t
+                }
+            };
+            let from = optional(item, "from_cm")?.map_or(0., cm_to_t);
+            let to = optional(item, "to_cm")?.map_or(1., cm_to_t);
+            if !(0. ..1.).contains(&from) || !(0. ..=1.).contains(&to) || to - from < 0.01 - 1e-12 {
                 return Err(format!(
                     "from_cm/to_cm must lie within {}.{segment}, which is {:.1} cm long",
                     panel.id,
                     cm(length)
                 ));
             }
-            Ok(BoundaryRef {
+            let bref = BoundaryRef {
                 reversed: false,
                 panel: panel.id.clone(),
                 side: Side::Top,
                 edge: Some(segment.into()),
                 range: [from, to],
-            })
+            };
+            if !stack && let Some(seam) = overlapping_seams_on(template, &bref).first() {
+                return Err(format!(
+                    "{}.{segment} is already sewn in seam {seam}: pass stack: true to add \
+                     another layer, remove_seam it first, or sew a free stretch with from_cm/to_cm",
+                    panel.id
+                ));
+            }
+            Ok(bref)
         })
         .collect()
 }
@@ -1039,8 +1103,9 @@ fn ends_in_world(template: &GarmentTemplate, refs: &[BoundaryRef]) -> Option<[DV
 }
 
 fn sew(template: &GarmentTemplate, args: &Value) -> Result<Plan, String> {
-    let a = seam_side(template, args.get("a").ok_or("'a' is missing")?, "a")?;
-    let b = seam_side(template, args.get("b").ok_or("'b' is missing")?, "b")?;
+    let stack = args.get("stack").and_then(Value::as_bool).unwrap_or(false);
+    let a = seam_side(template, args.get("a").ok_or("'a' is missing")?, "a", stack)?;
+    let b = seam_side(template, args.get("b").ok_or("'b' is missing")?, "b", stack)?;
     let ease = args.get("ease").and_then(Value::as_bool).unwrap_or(false);
     // Unless told, sew so that the nearer ends meet, as the pieces are placed now: a seam
     // sewn the wrong way round twists the cloth.
@@ -1074,6 +1139,31 @@ fn sew(template: &GarmentTemplate, args: &Value) -> Result<Plan, String> {
         done.push_str(&format!(
             ". Warning: the sides differ by {:.1} cm without ease; the seam will pull",
             cm((la - lb).abs())
+        ));
+    }
+    let shared_notes: Vec<String> = a
+        .iter()
+        .chain(&b)
+        .filter_map(|r| {
+            let existing = overlapping_seams_on(template, r);
+            if existing.is_empty() {
+                None
+            } else {
+                let edge = r.edge.clone().unwrap_or_else(|| format!("{:?}", r.side));
+                Some(format!(
+                    "{}.{edge} (already sewn in {})",
+                    r.panel,
+                    existing.join(", ")
+                ))
+            }
+        })
+        .collect();
+    if shared_notes.len() == 1 {
+        done.push_str(&format!(". Stacked on shared edge {}", shared_notes[0]));
+    } else if shared_notes.len() > 1 {
+        done.push_str(&format!(
+            ". Stacked on shared edges {}",
+            shared_notes.join("; ")
         ));
     }
     let command = if a.len() == 1 && b.len() == 1 {
@@ -1709,5 +1799,1755 @@ mod tests {
         let g = describe_grading(&t);
         assert_eq!(g["groups"][0]["sizes"], json!(["S", "M", "L"]));
         assert_eq!(g["groups"][0]["base"], "M");
+    }
+
+    // ----- Step 4 multi-layer seams hostile tests (Constructions 1-9) -----------------------
+
+    fn rect_poly(w: f64, h: f64) -> Vec<DVec2> {
+        vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(w, 0.0),
+            DVec2::new(w, h),
+            DVec2::new(0.0, h),
+        ]
+    }
+
+    fn make_v2_template(specs: &[(&str, f64, f64, DVec3)]) -> GarmentTemplate {
+        use crate::garment::{meshing::MeshingSettings, template::Placement};
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        t.name = "hostile-a4".into();
+        t.panels.clear();
+        t.seams.clear();
+        let fabric = t.fabrics[0].id.clone();
+        for (i, &(name, w, h, pos)) in specs.iter().enumerate() {
+            let edit = authoring::apply(
+                &t,
+                Command::Polygon {
+                    points: rect_poly(w, h),
+                    tangents: vec![],
+                    meshing: MeshingSettings::default(),
+                    fabric: fabric.clone(),
+                    replace: false,
+                },
+            )
+            .unwrap();
+            t = edit.template;
+            let panel = t.panels.last_mut().unwrap();
+            panel.id = name.into();
+            panel.name = name.into();
+            panel.layout_2d = Some(DVec2::new(i as f64 * 0.6, 0.0));
+            panel.placement = Placement {
+                translation: pos,
+                rotation_degrees: DVec3::ZERO,
+            };
+        }
+        t
+    }
+
+    fn apply_agent_step(
+        template: &mut GarmentTemplate,
+        history: &mut authoring::History,
+        tool: &str,
+        args: Value,
+    ) -> Result<Plan, String> {
+        let before = template.clone();
+        let p = plan(template, tool, &args)?;
+        let label = p.history_name.unwrap_or_else(|| p.command.name());
+        let edit = authoring::apply(template, p.command.clone())?;
+        history.record_named(before, label);
+        *template = edit.template;
+        Ok(p)
+    }
+
+    fn bref(panel: &str, edge: &str, range: [f64; 2]) -> BoundaryRef {
+        BoundaryRef {
+            panel: panel.into(),
+            side: Side::Top,
+            edge: Some(edge.into()),
+            range,
+            reversed: false,
+        }
+    }
+
+    #[test]
+    fn hostile_a4_01_sew_without_stack_reports_actual_overlapping_seam_across_sides_and_tails() {
+        use crate::garment::seam::SeamSpec;
+        let mut t = make_v2_template(&[
+            ("host", 0.40, 0.30, DVec3::new(0.0, 1.0, 0.0)),
+            ("part_lo", 0.12, 0.20, DVec3::new(0.0, 1.0, 0.01)),
+            ("part_hi_a", 0.08, 0.20, DVec3::new(0.16, 1.0, 0.01)),
+            ("part_hi_b", 0.16, 0.20, DVec3::new(0.24, 1.0, 0.01)),
+            ("probe", 0.40, 0.20, DVec3::new(0.0, 1.0, 0.02)),
+        ]);
+        t.seams.push(SeamSpec {
+            id: "seam_1".into(),
+            a: bref("host", "edge_1", [0.0, 0.30]),
+            a_tail: vec![],
+            b: bref("part_lo", "edge_1", [0.0, 1.0]),
+            b_tail: vec![],
+            reverse_b: false,
+            allow_ease: false,
+            notches: vec![],
+            stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+        });
+        t.seams.push(SeamSpec {
+            id: "seam_2".into(),
+            a: bref("probe", "edge_3", [0.0, 0.60]),
+            a_tail: vec![],
+            b: bref("part_hi_a", "edge_1", [0.0, 1.0]),
+            b_tail: vec![bref("host", "edge_1", [0.60, 1.00])],
+            reverse_b: false,
+            allow_ease: false,
+            notches: vec![],
+            stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+        });
+        t.compile().unwrap();
+
+        let cases = [
+            (
+                "1a",
+                json!({"a": {"piece": "host", "segment": "edge_1"}, "b": {"piece": "probe", "segment": "edge_1"}}),
+                "seam_1",
+                None,
+            ),
+            (
+                "1b",
+                json!({
+                    "a": {"piece": "host", "segment": "edge_1", "from_cm": 28.0, "to_cm": 38.0},
+                    "b": {"piece": "probe", "segment": "edge_1", "from_cm": 0.0, "to_cm": 10.0},
+                    "stack": false
+                }),
+                "seam_2",
+                Some("seam_1"),
+            ),
+            (
+                "1c",
+                json!({
+                    "a": {"piece": "probe", "segment": "edge_1", "from_cm": 0.0, "to_cm": 10.0},
+                    "b": {"piece": "host", "segment": "edge_1", "from_cm": 10.0, "to_cm": 20.0}
+                }),
+                "seam_1",
+                Some("seam_2"),
+            ),
+            (
+                "1d",
+                json!({
+                    "a": [
+                        {"piece": "probe", "segment": "edge_2"},
+                        {"piece": "host", "segment": "edge_1", "from_cm": 26.0, "to_cm": 36.0}
+                    ],
+                    "b": {"piece": "probe", "segment": "edge_1"},
+                    "ease": true
+                }),
+                "seam_2",
+                Some("seam_1"),
+            ),
+        ];
+
+        for (tag, args, must_name, must_not_name) in cases {
+            let msg = plan(&t, "sew", &args)
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: expected error"));
+            assert!(msg.contains("already sewn"), "{tag}: {msg}");
+            assert!(msg.contains("host.edge_1"), "{tag}: {msg}");
+            assert!(msg.contains("stack: true"), "{tag}: {msg}");
+            assert!(msg.contains("remove_seam"), "{tag}: {msg}");
+            assert!(msg.contains("from_cm/to_cm"), "{tag}: {msg}");
+            assert!(
+                msg.contains(must_name),
+                "{tag}: expected {must_name} in {msg}"
+            );
+            if let Some(forbidden) = must_not_name {
+                assert!(
+                    !msg.contains(forbidden),
+                    "{tag}: must not name {forbidden} in {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_a4_02_disjoint_and_abutting_from_cm_to_cm_allowed_with_default_stack_false() {
+        let mut t = make_v2_template(&[
+            ("host", 0.40, 0.30, DVec3::new(0.0, 1.0, 0.0)),
+            ("p_left", 0.15, 0.20, DVec3::new(0.0, 1.0, 0.01)),
+            ("p_mid", 0.10, 0.20, DVec3::new(0.15, 1.0, 0.01)),
+            ("p_right", 0.15, 0.20, DVec3::new(0.25, 1.0, 0.01)),
+        ]);
+        let mut history = authoring::History::default();
+
+        let p1 = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({"a": {"piece": "host", "segment": "edge_1", "from_cm": 0.0, "to_cm": 15.0}, "b": {"piece": "p_left", "segment": "edge_1"}}),
+        )
+        .unwrap();
+        let snap1 = serde_json::to_value(&t).unwrap();
+
+        let p2 = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({"a": {"piece": "host", "segment": "edge_1", "from_cm": 25.0, "to_cm": 40.0}, "b": {"piece": "p_right", "segment": "edge_1"}}),
+        )
+        .unwrap();
+        let snap2 = serde_json::to_value(&t).unwrap();
+
+        let err = plan(
+            &t,
+            "sew",
+            &json!({"a": {"piece": "host", "segment": "edge_1", "from_cm": 14.98, "to_cm": 24.98}, "b": {"piece": "p_mid", "segment": "edge_1"}, "stack": false}),
+        )
+        .err()
+        .expect("0.2 mm overlap without stack must fail");
+        assert!(err.contains("already sewn"), "{err}");
+
+        let p3 = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({"a": {"piece": "host", "segment": "edge_1", "from_cm": 15.0, "to_cm": 25.0}, "b": {"piece": "p_mid", "segment": "edge_1"}, "stack": false}),
+        )
+        .unwrap();
+        let snap3 = serde_json::to_value(&t).unwrap();
+
+        assert_eq!(t.seams.len(), 3);
+        assert!((t.seams[0].a.range[0] - 0.0).abs() < 1e-12);
+        assert!((t.seams[0].a.range[1] - 0.375).abs() < 1e-12);
+        assert!((t.seams[1].a.range[0] - 0.625).abs() < 1e-12);
+        assert!((t.seams[1].a.range[1] - 1.0).abs() < 1e-12);
+        assert!((t.seams[2].a.range[0] - 0.375).abs() < 1e-12);
+        assert!((t.seams[2].a.range[1] - 0.625).abs() < 1e-12);
+        for done in [&p1.done, &p2.done, &p3.done] {
+            assert!(!done.contains("Stacked"), "unexpected stack note: {done}");
+        }
+        let compiled = t.compile().unwrap();
+        assert!(compiled.extra_seam_exclusions.is_empty());
+        assert!(compiled.seams.iter().all(|s| s.weld_pairs.is_none()));
+
+        // Undo Step 4 -> snap2, Undo Step 2 -> snap1, Redo -> snap2, Redo -> snap3.
+        t = history.restore(&t, false).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap2);
+        t = history.restore(&t, false).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap1);
+        t = history.restore(&t, true).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap2);
+        t = history.restore(&t, true).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap3);
+    }
+
+    #[test]
+    fn hostile_a4_03_stack_true_layer_creation_and_plan_done_attribution_with_undo_redo() {
+        let mut t = make_v2_template(&[
+            ("waistband", 0.30, 0.06, DVec3::new(0.0, 1.0, 0.0)),
+            ("skirt", 0.30, 0.24, DVec3::new(0.0, 1.0, 0.005)),
+            ("pleat_l", 0.15, 0.24, DVec3::new(0.0, 1.0, -0.005)),
+            ("pleat_r", 0.15, 0.24, DVec3::new(0.15, 1.0, -0.005)),
+            ("lining_l", 0.15, 0.24, DVec3::new(0.0, 1.0, 0.010)),
+            ("lining_r", 0.15, 0.24, DVec3::new(0.15, 1.0, 0.010)),
+        ]);
+        let mut history = authoring::History::default();
+
+        // Step 1: free-edge control with stack: true.
+        let p1 = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({"a": {"piece": "waistband", "segment": "edge_3"}, "b": {"piece": "skirt", "segment": "edge_1"}, "stack": true}),
+        )
+        .unwrap();
+        let s1 = t.seams[0].id.clone();
+        assert!(!p1.done.contains("Stacked"), "{}", p1.done);
+        assert!(!p1.done.contains("already sewn"), "{}", p1.done);
+
+        // Step 2: 3rd layer on left half [0..15 cm].
+        let p2 = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({"a": {"piece": "waistband", "segment": "edge_3", "from_cm": 0.0, "to_cm": 15.0}, "b": {"piece": "pleat_l", "segment": "edge_1"}, "reverse": false, "stack": true}),
+        )
+        .unwrap();
+        let s2 = t.seams[1].id.clone();
+        assert!(p2.done.contains("Stacked"), "{}", p2.done);
+        assert!(p2.done.contains("waistband.edge_3"), "{}", p2.done);
+        assert!(p2.done.contains(&s1), "{}", p2.done);
+
+        // Step 3: 3rd layer on right half [15..30 cm] (overlaps s1, touches s2 without overlapping).
+        let p3 = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({"a": {"piece": "waistband", "segment": "edge_3", "from_cm": 15.0, "to_cm": 30.0}, "b": {"piece": "pleat_r", "segment": "edge_1"}, "reverse": false, "stack": true}),
+        )
+        .unwrap();
+        let s3 = t.seams[2].id.clone();
+        assert!(p3.done.contains("waistband.edge_3"), "{}", p3.done);
+        assert!(p3.done.contains(&s1), "{}", p3.done);
+        assert!(
+            !p3.done.contains(&s2),
+            "disjoint touching sibling {s2} must not be named: {}",
+            p3.done
+        );
+
+        // Step 4: 4th layer 1:2 M:N chain across [0..30 cm] overlapping s1, s2, s3.
+        let p4 = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({
+                "a": {"piece": "waistband", "segment": "edge_3"},
+                "b": [
+                    {"piece": "lining_l", "segment": "edge_1"},
+                    {"piece": "lining_r", "segment": "edge_1"}
+                ],
+                "reverse": false,
+                "stack": true
+            }),
+        )
+        .unwrap();
+        let s4 = t.seams[3].id.clone();
+        assert!(matches!(p4.command, Command::SewChain { seam: None, .. }));
+        assert!(p4.done.contains("waistband.edge_3"), "{}", p4.done);
+        for sid in [&s1, &s2, &s3] {
+            assert_eq!(
+                p4.done.matches(sid.as_str()).count(),
+                1,
+                "expected {sid} once in {}",
+                p4.done
+            );
+        }
+
+        // Step 5: dual-shared sides (pleat_l.edge_1 in s2 AND lining_l.edge_1 in s4).
+        let p5 = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({"a": {"piece": "pleat_l", "segment": "edge_1"}, "b": {"piece": "lining_l", "segment": "edge_1"}, "reverse": false, "stack": true}),
+        )
+        .unwrap();
+        assert!(p5.done.contains("pleat_l.edge_1"), "{}", p5.done);
+        assert!(p5.done.contains(&s2), "{}", p5.done);
+        assert!(p5.done.contains("lining_l.edge_1"), "{}", p5.done);
+        assert!(p5.done.contains(&s4), "{}", p5.done);
+        assert_eq!(t.compile().unwrap().warnings.len(), 1);
+
+        let snap5 = serde_json::to_value(&t).unwrap();
+
+        // Step 6: Undo all 5 steps, then Redo all 5 steps.
+        for _ in 0..5 {
+            t = history.restore(&t, false).unwrap().template;
+        }
+        assert!(t.seams.is_empty());
+        assert!(!history.can_undo());
+        for _ in 0..5 {
+            t = history.restore(&t, true).unwrap().template;
+        }
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap5);
+    }
+
+    #[test]
+    fn hostile_a4_04_stack_true_ownership_rule_violations_leave_template_and_history_unchanged() {
+        let assert_rejected = |t: &mut GarmentTemplate,
+                               history: &mut authoring::History,
+                               args: Value,
+                               expected_substr: Option<&str>,
+                               tag: &str| {
+            let t_before = serde_json::to_value(&*t).unwrap();
+            let h_before: Vec<String> = history.done().map(str::to_owned).collect();
+            let err = apply_agent_step(t, history, "sew", args)
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: expected ownership error"));
+            assert!(!err.is_empty(), "{tag}: empty error");
+            if let Some(sub) = expected_substr {
+                assert!(
+                    err.contains(sub),
+                    "{tag}: expected substring {sub:?} in {err:?}"
+                );
+            }
+            assert_eq!(serde_json::to_value(&*t).unwrap(), t_before, "{tag}");
+            let h_after: Vec<String> = history.done().map(str::to_owned).collect();
+            assert_eq!(h_after, h_before, "{tag}");
+            assert!(t.compile().is_ok(), "{tag}");
+        };
+
+        // 4a: Rule 1 intra-seam self-overlap.
+        {
+            let mut t = make_v2_template(&[
+                ("p0", 0.30, 0.20, DVec3::new(0.0, 1.0, 0.0)),
+                ("p1", 0.30, 0.20, DVec3::new(0.0, 1.0, 0.01)),
+            ]);
+            let mut h = authoring::History::default();
+            assert_rejected(
+                &mut t,
+                &mut h,
+                json!({
+                    "a": {"piece": "p0", "segment": "edge_1", "from_cm": 0.0, "to_cm": 20.0},
+                    "b": {"piece": "p0", "segment": "edge_1", "from_cm": 10.0, "to_cm": 30.0},
+                    "stack": true, "ease": true
+                }),
+                None,
+                "4a-i",
+            );
+            assert_rejected(
+                &mut t,
+                &mut h,
+                json!({
+                    "a": [
+                        {"piece": "p0", "segment": "edge_1", "from_cm": 0.0, "to_cm": 20.0},
+                        {"piece": "p0", "segment": "edge_1", "from_cm": 10.0, "to_cm": 30.0}
+                    ],
+                    "b": {"piece": "p1", "segment": "edge_1"},
+                    "stack": true, "ease": true
+                }),
+                None,
+                "4a-ii",
+            );
+        }
+
+        // 4b: Rule 2 overlapping pair joining the same two corresponding boundaries.
+        {
+            let mut t = make_v2_template(&[
+                ("p0", 0.30, 0.30, DVec3::new(0.0, 1.0, 0.0)),
+                ("p1", 0.30, 0.30, DVec3::new(0.30, 1.0, 0.01)),
+            ]);
+            let mut h = authoring::History::default();
+            apply_agent_step(
+                &mut t,
+                &mut h,
+                "sew",
+                json!({
+                    "a": {"piece": "p0", "segment": "edge_2", "from_cm": 0.0, "to_cm": 20.0},
+                    "b": {"piece": "p1", "segment": "edge_4", "from_cm": 0.0, "to_cm": 20.0},
+                    "stack": true
+                }),
+            )
+            .unwrap();
+            assert_rejected(
+                &mut t,
+                &mut h,
+                json!({
+                    "a": {"piece": "p0", "segment": "edge_2", "from_cm": 0.0, "to_cm": 20.0},
+                    "b": {"piece": "p1", "segment": "edge_4", "from_cm": 0.0, "to_cm": 20.0},
+                    "stack": true
+                }),
+                None,
+                "4b-i",
+            );
+            assert_rejected(
+                &mut t,
+                &mut h,
+                json!({
+                    "a": {"piece": "p1", "segment": "edge_4", "from_cm": 0.0, "to_cm": 20.0},
+                    "b": {"piece": "p0", "segment": "edge_2", "from_cm": 0.0, "to_cm": 20.0},
+                    "stack": true
+                }),
+                None,
+                "4b-ii",
+            );
+            assert_rejected(
+                &mut t,
+                &mut h,
+                json!({
+                    "a": {"piece": "p0", "segment": "edge_2", "from_cm": 18.0, "to_cm": 30.0},
+                    "b": {"piece": "p1", "segment": "edge_4", "from_cm": 20.0, "to_cm": 30.0},
+                    "stack": true, "ease": true
+                }),
+                None,
+                "4b-iii",
+            );
+        }
+
+        // 4c: Rule 3a — 8-layer star passes, 9th layer rejected.
+        {
+            let mut specs = vec![("h".to_string(), 0.30, 0.12, DVec3::new(0.0, 1.0, 0.0))];
+            for k in 1..=8 {
+                specs.push((
+                    format!("p{k}"),
+                    0.30,
+                    0.12,
+                    DVec3::new(0.0, 1.0, k as f64 * 0.005),
+                ));
+            }
+            let refs: Vec<(&str, f64, f64, DVec3)> = specs
+                .iter()
+                .map(|(n, w, h, p)| (n.as_str(), *w, *h, *p))
+                .collect();
+            let mut t = make_v2_template(&refs);
+            let mut h = authoring::History::default();
+            for k in 1..=7 {
+                apply_agent_step(
+                    &mut t,
+                    &mut h,
+                    "sew",
+                    json!({"a": {"piece": "h", "segment": "edge_1"}, "b": {"piece": format!("p{k}"), "segment": "edge_1"}, "stack": true}),
+                )
+                .unwrap();
+            }
+            assert_eq!(t.seams.len(), 7);
+            assert!(t.compile().is_ok());
+            assert!(crate::garment::seam::audit::report(&t).unwrap().valid);
+            assert_eq!(h.done().count(), 7);
+            assert_rejected(
+                &mut t,
+                &mut h,
+                json!({"a": {"piece": "h", "segment": "edge_1"}, "b": {"piece": "p8", "segment": "edge_1"}, "stack": true}),
+                Some("8 layers"),
+                "4c-9th-star",
+            );
+        }
+
+        // 4d: Rule 3b — 8-layer transitive chain passes, 9th rejected (<= 2 seams per boundary).
+        {
+            let mut specs = Vec::new();
+            for k in 1..=9 {
+                specs.push((
+                    format!("l{k}"),
+                    0.30,
+                    0.12,
+                    DVec3::new(0.0, 1.0, k as f64 * 0.005),
+                ));
+            }
+            let refs: Vec<(&str, f64, f64, DVec3)> = specs
+                .iter()
+                .map(|(n, w, h, p)| (n.as_str(), *w, *h, *p))
+                .collect();
+            let mut t = make_v2_template(&refs);
+            let mut h = authoring::History::default();
+            for k in 1..=7 {
+                apply_agent_step(
+                    &mut t,
+                    &mut h,
+                    "sew",
+                    json!({
+                        "a": {"piece": format!("l{k}"), "segment": "edge_1"},
+                        "b": {"piece": format!("l{}", k + 1), "segment": "edge_1"},
+                        "stack": true
+                    }),
+                )
+                .unwrap();
+            }
+            assert_eq!(t.seams.len(), 7);
+            assert!(t.compile().is_ok());
+            assert!(crate::garment::seam::audit::report(&t).unwrap().valid);
+            assert_eq!(h.done().count(), 7);
+            assert_rejected(
+                &mut t,
+                &mut h,
+                json!({"a": {"piece": "l8", "segment": "edge_1"}, "b": {"piece": "l9", "segment": "edge_1"}, "stack": true}),
+                Some("8 layers"),
+                "4d-9th-chain",
+            );
+        }
+
+        // 4e: Rule 4 — shifted transitive self-cycle (both 4 cm shift on default mesh
+        // and 1 cm shift within a single mesh edge hitting the exact Rule 4 message).
+        {
+            let mut t = make_v2_template(&[
+                ("c1", 0.40, 0.15, DVec3::new(0.0, 1.0, 0.0)),
+                ("c2", 0.40, 0.15, DVec3::new(0.0, 1.0, 0.005)),
+                ("c3", 0.40, 0.15, DVec3::new(0.0, 1.0, 0.010)),
+            ]);
+            let mut h = authoring::History::default();
+            apply_agent_step(
+                &mut t,
+                &mut h,
+                "sew",
+                json!({
+                    "a": {"piece": "c1", "segment": "edge_1", "from_cm": 0.0, "to_cm": 36.0},
+                    "b": {"piece": "c2", "segment": "edge_1", "from_cm": 4.0, "to_cm": 40.0},
+                    "stack": true
+                }),
+            )
+            .unwrap();
+            apply_agent_step(
+                &mut t,
+                &mut h,
+                "sew",
+                json!({
+                    "a": {"piece": "c2", "segment": "edge_1", "from_cm": 4.0, "to_cm": 40.0},
+                    "b": {"piece": "c3", "segment": "edge_1", "from_cm": 4.0, "to_cm": 40.0},
+                    "stack": true
+                }),
+            )
+            .unwrap();
+            assert_rejected(
+                &mut t,
+                &mut h,
+                json!({
+                    "a": {"piece": "c3", "segment": "edge_1", "from_cm": 4.0, "to_cm": 40.0},
+                    "b": {"piece": "c1", "segment": "edge_1", "from_cm": 4.0, "to_cm": 40.0},
+                    "stack": true
+                }),
+                None,
+                "4e-shifted-cycle-4cm",
+            );
+
+            let mut t_fine = make_v2_template(&[
+                ("c1", 0.40, 0.15, DVec3::new(0.0, 1.0, 0.0)),
+                ("c2", 0.40, 0.15, DVec3::new(0.0, 1.0, 0.005)),
+                ("c3", 0.40, 0.15, DVec3::new(0.0, 1.0, 0.010)),
+            ]);
+            let mut h_fine = authoring::History::default();
+            apply_agent_step(
+                &mut t_fine,
+                &mut h_fine,
+                "sew",
+                json!({
+                    "a": {"piece": "c1", "segment": "edge_1", "from_cm": 0.0, "to_cm": 39.0},
+                    "b": {"piece": "c2", "segment": "edge_1", "from_cm": 1.0, "to_cm": 40.0},
+                    "stack": true
+                }),
+            )
+            .unwrap();
+            apply_agent_step(
+                &mut t_fine,
+                &mut h_fine,
+                "sew",
+                json!({
+                    "a": {"piece": "c2", "segment": "edge_1", "from_cm": 1.0, "to_cm": 40.0},
+                    "b": {"piece": "c3", "segment": "edge_1", "from_cm": 1.0, "to_cm": 40.0},
+                    "stack": true
+                }),
+            )
+            .unwrap();
+            assert_rejected(
+                &mut t_fine,
+                &mut h_fine,
+                json!({
+                    "a": {"piece": "c3", "segment": "edge_1", "from_cm": 1.0, "to_cm": 40.0},
+                    "b": {"piece": "c1", "segment": "edge_1", "from_cm": 1.0, "to_cm": 40.0},
+                    "stack": true
+                }),
+                Some("Transitive seam cycle shifts a boundary onto itself"),
+                "4e-shifted-cycle-1cm",
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_a4_05_seam_edit_single_layer_isolation_auxiliary_maps_and_undo_redo() {
+        use crate::garment::seam::SeamSpec;
+        use crate::garment::template::{SeamFold, SeamZipper};
+        let mut t = make_v2_template(&[
+            ("host", 0.30, 0.20, DVec3::new(0.0, 1.0, 0.0)),
+            ("p_a", 0.30, 0.20, DVec3::new(0.0, 1.0, 0.005)),
+            ("p_b", 0.34, 0.20, DVec3::new(0.0, 1.0, 0.010)),
+            ("p_c", 0.18, 0.20, DVec3::new(0.06, 1.0, 0.015)),
+        ]);
+        t.seams = vec![
+            SeamSpec {
+                id: "s_a".into(),
+                a: bref("host", "edge_1", [0.0, 1.0]),
+                a_tail: vec![],
+                b: bref("p_a", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![[0.5, 0.5]],
+                stiffness: 42_000.0,
+            },
+            SeamSpec {
+                id: "s_b".into(),
+                a: bref("host", "edge_1", [0.0, 1.0]),
+                a_tail: vec![],
+                b: bref("p_b", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: true,
+                notches: vec![[0.25, 0.30]],
+                stiffness: 38_000.0,
+            },
+            SeamSpec {
+                id: "s_c".into(),
+                a: bref("host", "edge_1", [0.2, 0.8]),
+                a_tail: vec![],
+                b: bref("p_c", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+        ];
+        t.seam_folds.insert(
+            "s_a".into(),
+            SeamFold {
+                angle: 110.0,
+                strength: 12.0,
+            },
+        );
+        t.seam_strengths.insert("s_a".into(), 350.0);
+        t.seam_zippers.insert(
+            "s_b".into(),
+            SeamZipper {
+                closed: 0.75,
+                width_m: 0.012,
+            },
+        );
+        t.seam_tears.insert("s_c".into(), vec![[0.4, 0.6]]);
+        t.compile().unwrap();
+
+        let mut history = authoring::History::default();
+
+        // Step 1: toggle allow_ease / forbid_ease on s_a inside 3-seam stack.
+        apply_agent_step(
+            &mut t,
+            &mut history,
+            "seam_edit",
+            json!({"seam": "s_a", "operation": "allow_ease"}),
+        )
+        .unwrap();
+        assert!(t.seams.iter().find(|s| s.id == "s_a").unwrap().allow_ease);
+        apply_agent_step(
+            &mut t,
+            &mut history,
+            "seam_edit",
+            json!({"seam": "s_a", "operation": "forbid_ease"}),
+        )
+        .unwrap();
+        let sa = t.seams.iter().find(|s| s.id == "s_a").unwrap();
+        assert!(!sa.allow_ease);
+        assert_eq!(sa.notches, vec![[0.5, 0.5]]);
+        assert_eq!(sa.stiffness, 42_000.0);
+        assert_eq!(t.seam_folds["s_a"].angle, 110.0);
+        assert_eq!(t.seam_folds["s_a"].strength, 12.0);
+        assert_eq!(t.seam_strengths["s_a"], 350.0);
+        assert_eq!(t.seam_zippers["s_b"].closed, 0.75);
+        assert_eq!(t.seam_tears["s_c"], vec![[0.4, 0.6]]);
+
+        let snap_before_remove = serde_json::to_value(&t).unwrap();
+
+        // Step 2: remove only middle layer s_b.
+        apply_agent_step(
+            &mut t,
+            &mut history,
+            "seam_edit",
+            json!({"seam": "s_b", "operation": "remove"}),
+        )
+        .unwrap();
+        let ids_after_sb: Vec<&str> = t.seams.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids_after_sb.len(), 2);
+        assert!(ids_after_sb.contains(&"s_a") && ids_after_sb.contains(&"s_c"));
+        assert!(!ids_after_sb.contains(&"s_b"));
+        assert_eq!(t.seam_folds["s_a"].angle, 110.0);
+        assert_eq!(t.seam_strengths["s_a"], 350.0);
+        assert_eq!(t.seam_tears["s_c"], vec![[0.4, 0.6]]);
+        let snap_after_sb = serde_json::to_value(&t).unwrap();
+
+        // Step 3: remove s_c -> 2-layer garment.
+        apply_agent_step(
+            &mut t,
+            &mut history,
+            "seam_edit",
+            json!({"seam": "s_c", "operation": "remove"}),
+        )
+        .unwrap();
+        assert_eq!(t.seams.len(), 1);
+        assert_eq!(t.seams[0].id, "s_a");
+        assert!(t.compile().unwrap().seams[0].weld_pairs.is_none());
+        assert!(describe_seams(&t, None)[0].get("shared_with").is_none());
+        let snap_after_sc = serde_json::to_value(&t).unwrap();
+
+        // Step 4: Undo twice, Redo twice.
+        t = history.restore(&t, false).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap_after_sb);
+        t = history.restore(&t, false).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap_before_remove);
+        let sb = t.seams.iter().find(|s| s.id == "s_b").unwrap();
+        assert_eq!(sb.notches, vec![[0.25, 0.30]]);
+        assert_eq!(sb.stiffness, 38_000.0);
+        assert_eq!(t.seam_zippers["s_b"].closed, 0.75);
+
+        t = history.restore(&t, true).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap_after_sb);
+        t = history.restore(&t, true).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap_after_sc);
+    }
+
+    #[test]
+    fn hostile_a4_06_agent_tool_schemas_and_guide_contract() {
+        let tools = crate::agent::tools();
+        let sew_tool = tools.iter().find(|t| t.name == "sew").unwrap();
+        assert_eq!(
+            sew_tool.input_schema["properties"]["stack"],
+            json!({"type": "boolean"})
+        );
+        assert_eq!(sew_tool.input_schema["additionalProperties"], json!(false));
+        assert_eq!(sew_tool.input_schema["required"], json!(["a", "b"]));
+
+        let seam_edit_tool = tools.iter().find(|t| t.name == "seam_edit").unwrap();
+        let desc = seam_edit_tool.description.to_lowercase();
+        assert!(
+            desc.contains("only") && desc.contains("layer"),
+            "seam_edit description must clarify single-layer removal: {}",
+            seam_edit_tool.description
+        );
+
+        let guide = crate::agent_guide::guide("sewing");
+        assert!(
+            guide.contains("stack: true"),
+            "sewing guide must document stack: true: {guide}"
+        );
+    }
+
+    #[test]
+    fn hostile_a4_07_describe_pieces_and_piece_detail_seams_arrays_outer_and_internal_lines() {
+        use crate::garment::seam::SeamSpec;
+        let mut t = make_v2_template(&[
+            ("front", 0.40, 0.50, DVec3::new(0.0, 1.0, 0.0)),
+            ("yoke_a", 0.20, 0.15, DVec3::new(0.0, 1.0, 0.01)),
+            ("yoke_b", 0.20, 0.15, DVec3::new(0.20, 1.0, 0.01)),
+            ("pocket", 0.16, 0.16, DVec3::new(0.12, 0.75, 0.01)),
+            ("flap", 0.16, 0.06, DVec3::new(0.12, 0.75, 0.02)),
+        ]);
+        // Add three internal lines to front: line_free, shape_free, line_welt.
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "front".into(),
+                points: vec![DVec2::new(0.05, 0.10), DVec2::new(0.20, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0]
+            .polygon
+            .as_mut()
+            .unwrap()
+            .lines
+            .last_mut()
+            .unwrap()
+            .id = "line_free".into();
+
+        t = authoring::apply(
+            &t,
+            Command::InternalPolygon {
+                panel: "front".into(),
+                points: vec![
+                    DVec2::new(0.06, 0.35),
+                    DVec2::new(0.14, 0.35),
+                    DVec2::new(0.14, 0.43),
+                    DVec2::new(0.06, 0.43),
+                ],
+                tangents: vec![DVec2::ZERO; 4],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0]
+            .polygon
+            .as_mut()
+            .unwrap()
+            .lines
+            .last_mut()
+            .unwrap()
+            .id = "shape_free".into();
+
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "front".into(),
+                points: vec![DVec2::new(0.12, 0.25), DVec2::new(0.28, 0.25)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0]
+            .polygon
+            .as_mut()
+            .unwrap()
+            .lines
+            .last_mut()
+            .unwrap()
+            .id = "line_welt".into();
+
+        t.seams = vec![
+            SeamSpec {
+                id: "s_top_1".into(),
+                a: bref("front", "edge_1", [0.0, 1.0]),
+                a_tail: vec![],
+                b: bref("yoke_a", "edge_1", [0.0, 1.0]),
+                b_tail: vec![bref("yoke_b", "edge_1", [0.0, 1.0])],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_top_chain".into(),
+                a: bref("pocket", "edge_1", [0.0, 1.0]),
+                a_tail: vec![bref("front", "edge_1", [0.0, 1.0])],
+                b: bref("yoke_a", "edge_3", [0.0, 1.0]),
+                b_tail: vec![bref("yoke_b", "edge_3", [0.0, 1.0])],
+                reverse_b: false,
+                allow_ease: true,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_fold".into(),
+                a: bref("front", "edge_2", [0.0, 0.5]),
+                a_tail: vec![],
+                b: bref("front", "edge_2", [0.5, 1.0]),
+                b_tail: vec![],
+                reverse_b: true,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_trim".into(),
+                a: bref("front", "edge_2", [0.0, 0.32]),
+                a_tail: vec![],
+                b: bref("flap", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_hem".into(),
+                a: bref("front", "edge_3", [0.0, 0.4]),
+                a_tail: vec![],
+                b: bref("pocket", "edge_3", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_welt_bag".into(),
+                a: bref("front", "line_welt", [0.0, 1.0]),
+                a_tail: vec![],
+                b: bref("pocket", "edge_2", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_welt_flap".into(),
+                a: bref("flap", "edge_3", [0.0, 1.0]),
+                a_tail: vec![],
+                b: bref("front", "line_welt", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+        ];
+        t.compile().unwrap();
+
+        let pieces = describe_pieces(&t);
+        let front = pieces.iter().find(|p| p["id"] == "front").unwrap();
+        let seg = |list: &Value, id: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == id)
+                .unwrap()
+                .clone()
+        };
+
+        let e1 = seg(&front["segments"], "edge_1");
+        assert_eq!(e1["seam"], json!("s_top_1"));
+        assert_eq!(e1["seams"], json!(["s_top_1", "s_top_chain"]));
+
+        let e2 = seg(&front["segments"], "edge_2");
+        assert_eq!(e2["seam"], json!("s_fold"));
+        assert_eq!(e2["seams"], json!(["s_fold", "s_trim"]));
+
+        let e3 = seg(&front["segments"], "edge_3");
+        assert_eq!(e3["seam"], json!("s_hem"));
+        assert_eq!(e3["seams"], json!(["s_hem"]));
+
+        let e4 = seg(&front["segments"], "edge_4");
+        assert_eq!(e4["seam"], Value::Null);
+        assert_eq!(e4["seams"], json!([]));
+
+        let lf = seg(&front["internal_lines"], "line_free");
+        assert_eq!(lf["seams"], json!([]));
+        assert_eq!(lf["closed"], json!(false));
+
+        let sf = seg(&front["internal_lines"], "shape_free");
+        assert_eq!(sf["seams"], json!([]));
+        assert_eq!(sf["closed"], json!(true));
+
+        let lw = seg(&front["internal_lines"], "line_welt");
+        assert_eq!(lw["seams"], json!(["s_welt_bag", "s_welt_flap"]));
+
+        let detail = piece_detail(&t, "front").unwrap();
+        assert_eq!(
+            seg(&detail["segments"], "edge_1")["seams"],
+            json!(["s_top_1", "s_top_chain"])
+        );
+        assert_eq!(
+            seg(&detail["segments"], "edge_2")["seams"],
+            json!(["s_fold", "s_trim"])
+        );
+        assert_eq!(
+            seg(&detail["segments"], "edge_3")["seams"],
+            json!(["s_hem"])
+        );
+        assert_eq!(seg(&detail["segments"], "edge_4")["seams"], json!([]));
+
+        let dlf = seg(&detail["internal_lines"], "line_free");
+        assert_eq!(dlf["seams"], json!([]));
+        assert!(
+            dlf.get("points").is_some()
+                && dlf.get("cm").is_some()
+                && dlf.get("closed").is_some()
+                && dlf.get("group").is_some()
+        );
+
+        let dsf = seg(&detail["internal_lines"], "shape_free");
+        assert_eq!(dsf["seams"], json!([]));
+        assert_eq!(dsf["closed"], json!(true));
+
+        let dlw = seg(&detail["internal_lines"], "line_welt");
+        assert_eq!(dlw["seams"], json!(["s_welt_bag", "s_welt_flap"]));
+        assert!(dlw.get("points").is_some() && dlw.get("cm").is_some());
+    }
+
+    #[test]
+    fn hostile_a4_08_describe_seams_shared_with_interval_overlap_exactness_and_live_state() {
+        use crate::garment::seam::SeamSpec;
+        let mut t = make_v2_template(&[
+            ("wb", 0.40, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+            ("skirt", 0.40, 0.20, DVec3::new(0.0, 1.0, 0.005)),
+            ("pleat_l", 0.16, 0.20, DVec3::new(0.04, 1.0, 0.010)),
+            ("pleat_m", 0.12, 0.20, DVec3::new(0.16, 1.0, 0.015)),
+            ("loop_r", 0.08, 0.20, DVec3::new(0.28, 1.0, 0.020)),
+            ("hem_a", 0.20, 0.10, DVec3::new(0.0, 0.8, 0.005)),
+            ("hem_b", 0.20, 0.10, DVec3::new(0.20, 0.8, 0.005)),
+            ("yoke_l", 0.15, 0.10, DVec3::new(0.0, 1.2, 0.0)),
+            ("yoke_r", 0.15, 0.10, DVec3::new(0.15, 1.2, 0.0)),
+            ("collar_a", 0.30, 0.06, DVec3::new(0.0, 1.2, 0.005)),
+            ("collar_b", 0.30, 0.06, DVec3::new(0.0, 1.2, 0.010)),
+        ]);
+        let mk =
+            |id: &str, a: BoundaryRef, a_tail: Vec<BoundaryRef>, b: BoundaryRef, ease: bool| {
+                SeamSpec {
+                    id: id.into(),
+                    a,
+                    a_tail,
+                    b,
+                    b_tail: vec![],
+                    reverse_b: false,
+                    allow_ease: ease,
+                    notches: vec![],
+                    stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+                }
+            };
+        t.seams = vec![
+            mk(
+                "s_full",
+                bref("wb", "edge_1", [0.0, 1.0]),
+                vec![],
+                bref("skirt", "edge_1", [0.0, 1.0]),
+                false,
+            ),
+            mk(
+                "s_left",
+                bref("wb", "edge_1", [0.1, 0.5]),
+                vec![],
+                bref("pleat_l", "edge_1", [0.0, 1.0]),
+                false,
+            ),
+            mk(
+                "s_mid",
+                bref("wb", "edge_1", [0.4, 0.7]),
+                vec![],
+                bref("pleat_m", "edge_1", [0.0, 1.0]),
+                false,
+            ),
+            mk(
+                "s_right",
+                bref("wb", "edge_1", [0.7, 0.9]),
+                vec![],
+                bref("loop_r", "edge_1", [0.0, 1.0]),
+                false,
+            ),
+            mk(
+                "s_abut_a",
+                bref("wb", "edge_3", [0.0, 0.5]),
+                vec![],
+                bref("hem_a", "edge_1", [0.0, 1.0]),
+                false,
+            ),
+            mk(
+                "s_abut_b",
+                bref("wb", "edge_3", [0.5 - 5e-13, 1.0]),
+                vec![],
+                bref("hem_b", "edge_1", [0.0, 1.0]),
+                true,
+            ),
+            mk(
+                "s_ch_active",
+                bref("yoke_l", "edge_1", [0.0, 1.0]),
+                vec![bref("yoke_r", "edge_1", [0.0, 1.0])],
+                bref("collar_a", "edge_3", [0.0, 1.0]),
+                false,
+            ),
+            mk(
+                "s_ch_inactive",
+                bref("yoke_l", "edge_1", [0.0, 1.0]),
+                vec![bref("yoke_r", "edge_1", [0.0, 1.0])],
+                bref("collar_b", "edge_3", [0.0, 1.0]),
+                false,
+            ),
+        ];
+        t.inactive_seams.insert("s_ch_inactive".into());
+        let garment = t.compile().unwrap();
+        let live = Live {
+            garment: &garment,
+            x: &garment.initial_state.x,
+            simulated: true,
+        };
+
+        for (is_live, list) in [
+            (false, describe_seams(&t, None)),
+            (true, describe_seams(&t, Some(&live))),
+        ] {
+            let by_id = |id: &str| list.iter().find(|v| v["id"] == id).unwrap().clone();
+            assert_eq!(
+                by_id("s_full")["shared_with"],
+                json!(["s_left", "s_mid", "s_right"])
+            );
+            assert_eq!(by_id("s_left")["shared_with"], json!(["s_full", "s_mid"]));
+            assert_eq!(by_id("s_mid")["shared_with"], json!(["s_full", "s_left"]));
+            assert_eq!(by_id("s_right")["shared_with"], json!(["s_full"]));
+            assert!(by_id("s_abut_a").get("shared_with").is_none());
+            assert!(by_id("s_abut_b").get("shared_with").is_none());
+            assert_eq!(
+                by_id("s_ch_active")["shared_with"],
+                json!(["s_ch_inactive"])
+            );
+            let ch_in = by_id("s_ch_inactive");
+            assert_eq!(ch_in["shared_with"], json!(["s_ch_active"]));
+            assert_eq!(ch_in["active"], json!(false));
+            for entry in &list {
+                let id = entry["id"].as_str().unwrap();
+                if let Some(arr) = entry.get("shared_with").and_then(Value::as_array) {
+                    assert!(
+                        arr.iter().all(|v| v.as_str() != Some(id)),
+                        "self in shared_with"
+                    );
+                }
+            }
+            if is_live {
+                for active_id in [
+                    "s_full",
+                    "s_left",
+                    "s_mid",
+                    "s_right",
+                    "s_abut_a",
+                    "s_abut_b",
+                    "s_ch_active",
+                ] {
+                    let s = by_id(active_id);
+                    assert!(s.get("gap_mm").is_some(), "{active_id} missing gap_mm");
+                    assert!(s.get("closed").is_some(), "{active_id} missing closed");
+                }
+                assert!(ch_in.get("gap_mm").is_none());
+                assert!(ch_in.get("closed").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_a4_09_two_layer_describe_seams_scene_summary_byte_identity_and_star_vs_cycle_warnings()
+     {
+        use crate::agent_headless::{HeadlessOptions, HeadlessSession};
+        use crate::fitting::FittingProject;
+        use crate::garment::domain::Hole;
+        use crate::garment::seam::SeamSpec;
+
+        let expected_keys: Vec<&str> = vec![
+            "a",
+            "a_cm",
+            "active",
+            "b",
+            "b_cm",
+            "difference_cm",
+            "ease_allowed",
+            "id",
+            "reversed",
+        ];
+        let assert_clean_2layer = |tag: &str, t: &GarmentTemplate| {
+            let seams = describe_seams(t, None);
+            assert!(!seams.is_empty(), "{tag}: expected seams");
+            for s in &seams {
+                let obj = s.as_object().unwrap();
+                assert!(
+                    obj.get("shared_with").is_none(),
+                    "{tag}: unexpected shared_with in {s}"
+                );
+                let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                keys.sort();
+                assert_eq!(keys, expected_keys, "{tag}: unexpected key set");
+            }
+        };
+
+        // 1. t_shirt
+        let t_shirt = shirt();
+        assert_clean_2layer("t_shirt", &t_shirt);
+
+        // 2. t_v1 legacy rectangles (edge: None on both Side::Right and Side::Left)
+        let mut t_v1 = GarmentTemplate::two_panel_demo();
+        let pa = t_v1.panels[0].id.clone();
+        let pb = t_v1.panels[1].id.clone();
+        t_v1.seams = vec![
+            SeamSpec {
+                id: "seam_r".into(),
+                a: BoundaryRef {
+                    panel: pa.clone(),
+                    side: Side::Right,
+                    edge: None,
+                    range: [0.0, 1.0],
+                    reversed: false,
+                },
+                a_tail: vec![],
+                b: BoundaryRef {
+                    panel: pb.clone(),
+                    side: Side::Left,
+                    edge: None,
+                    range: [0.0, 1.0],
+                    reversed: false,
+                },
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "seam_l".into(),
+                a: BoundaryRef {
+                    panel: pa,
+                    side: Side::Left,
+                    edge: None,
+                    range: [0.0, 1.0],
+                    reversed: false,
+                },
+                a_tail: vec![],
+                b: BoundaryRef {
+                    panel: pb,
+                    side: Side::Right,
+                    edge: None,
+                    range: [0.0, 1.0],
+                    reversed: false,
+                },
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+        ];
+        assert_clean_2layer("t_v1", &t_v1);
+
+        // 3. t_partial (abutting [0, 0.5] + [0.5, 1.0], 2:1 M:N chain, 1-seam internal line)
+        let mut t_partial = make_v2_template(&[
+            ("h", 0.40, 0.40, DVec3::new(0.0, 1.0, 0.0)),
+            ("a1", 0.20, 0.20, DVec3::new(0.0, 1.0, 0.01)),
+            ("a2", 0.20, 0.20, DVec3::new(0.20, 1.0, 0.01)),
+            ("ch", 0.40, 0.20, DVec3::new(0.0, 0.7, 0.01)),
+            ("pk", 0.16, 0.16, DVec3::new(0.12, 0.85, 0.01)),
+        ]);
+        t_partial = authoring::apply(
+            &t_partial,
+            Command::InternalLine {
+                panel: "h".into(),
+                points: vec![DVec2::new(0.12, 0.20), DVec2::new(0.28, 0.20)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        let line_id = t_partial.panels[0].polygon.as_ref().unwrap().lines[0]
+            .id
+            .clone();
+        t_partial.seams = vec![
+            SeamSpec {
+                id: "s_lo".into(),
+                a: bref("h", "edge_1", [0.0, 0.5]),
+                a_tail: vec![],
+                b: bref("a1", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_hi".into(),
+                a: bref("h", "edge_1", [0.5, 1.0]),
+                a_tail: vec![],
+                b: bref("a2", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_mn".into(),
+                a: bref("a1", "edge_3", [0.0, 1.0]),
+                a_tail: vec![bref("a2", "edge_3", [0.0, 1.0])],
+                b: bref("ch", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_il".into(),
+                a: bref("h", &line_id, [0.0, 1.0]),
+                a_tail: vec![],
+                b: bref("pk", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+        ];
+        t_partial.compile().unwrap();
+        assert_clean_2layer("t_partial", &t_partial);
+
+        // 4. t_hole
+        let mut t_hole = make_v2_template(&[
+            ("h", 0.40, 0.40, DVec3::new(0.0, 1.0, 0.0)),
+            ("p1", 0.15, 0.10, DVec3::new(0.10, 1.0, 0.01)),
+            ("p2", 0.15, 0.10, DVec3::new(0.10, 1.0, 0.02)),
+        ]);
+        t_hole.panels[0].polygon.as_mut().unwrap().holes.push(Hole {
+            points: vec![
+                DVec2::new(0.10, 0.15),
+                DVec2::new(0.10, 0.25),
+                DVec2::new(0.25, 0.25),
+                DVec2::new(0.25, 0.15),
+            ],
+            edges: vec![
+                "hole_left".into(),
+                "hole_bottom".into(),
+                "hole_right".into(),
+                "hole_top".into(),
+            ],
+        });
+        t_hole.seams = vec![
+            SeamSpec {
+                id: "sh_bot".into(),
+                a: bref("h", "hole_bottom", [0.0, 1.0]),
+                a_tail: vec![],
+                b: bref("p1", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "sh_top".into(),
+                a: bref("h", "hole_top", [0.0, 1.0]),
+                a_tail: vec![],
+                b: bref("p2", "edge_1", [0.0, 1.0]),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            },
+        ];
+        t_hole.compile().unwrap();
+        assert_clean_2layer("t_hole", &t_hole);
+
+        // 5. Headless scene_summary byte-identity on 2-layer garment + add/remove & undo round-trip.
+        let mut t_base = make_v2_template(&[
+            ("host", 0.30, 0.20, DVec3::new(0.0, 1.0, 0.35)),
+            ("a", 0.30, 0.20, DVec3::new(0.0, 1.0, 0.355)),
+            ("b", 0.30, 0.20, DVec3::new(0.0, 1.0, 0.360)),
+        ]);
+        t_base.seams.push(SeamSpec {
+            id: "seam_1".into(),
+            a: bref("host", "edge_1", [0.0, 1.0]),
+            a_tail: vec![],
+            b: bref("a", "edge_1", [0.0, 1.0]),
+            b_tail: vec![],
+            reverse_b: false,
+            allow_ease: false,
+            notches: vec![],
+            stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+        });
+        let avatar = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/makehuman/mannequin.obj");
+        let make_session = |tpl: GarmentTemplate| {
+            let mut proj = FittingProject::empty(avatar.clone());
+            proj.template = tpl;
+            HeadlessSession::new(proj, HeadlessOptions::default()).unwrap()
+        };
+        let sess_2layer = make_session(t_base.clone());
+        let summary_2layer = sess_2layer.scene_summary();
+        let bytes_2layer = serde_json::to_string(&summary_2layer).unwrap();
+        assert!(!bytes_2layer.contains("shared_with"));
+        assert_eq!(
+            serde_json::to_string(&summary_2layer["seams"]).unwrap(),
+            serde_json::to_string(&describe_seams(&t_base, Some(&sess_2layer.live()))).unwrap()
+        );
+
+        // Run 1: add 3rd layer with stack: true, then remove via seam_edit.
+        let mut sess_rm = make_session(t_base.clone());
+        let sew_res = sess_rm.call_tool(
+            "sew",
+            &json!({"a": {"piece": "host", "segment": "edge_1"}, "b": {"piece": "b", "segment": "edge_1"}, "stack": true}),
+        );
+        assert!(!sew_res.is_error, "{:?}", sew_res.content);
+        let summary_stacked = sess_rm.scene_summary();
+        let stacked_seams = summary_stacked["seams"].as_array().unwrap();
+        assert_eq!(stacked_seams.len(), 2);
+        let added_id = stacked_seams[1]["id"].as_str().unwrap().to_owned();
+        assert_eq!(stacked_seams[0]["shared_with"], json!([added_id]));
+        assert_eq!(stacked_seams[1]["shared_with"], json!(["seam_1"]));
+        let rm_res = sess_rm.call_tool(
+            "seam_edit",
+            &json!({"seam": added_id, "operation": "remove"}),
+        );
+        assert!(!rm_res.is_error, "{:?}", rm_res.content);
+        let bytes_after_rm =
+            serde_json::to_string(&make_session(sess_rm.project.template.clone()).scene_summary())
+                .unwrap();
+        assert_eq!(bytes_after_rm, bytes_2layer);
+
+        // Run 2: add 3rd layer with stack: true, then undo.
+        let mut sess_undo = make_session(t_base.clone());
+        let sew_res2 = sess_undo.call_tool(
+            "sew",
+            &json!({"a": {"piece": "host", "segment": "edge_1"}, "b": {"piece": "b", "segment": "edge_1"}, "stack": true}),
+        );
+        assert!(!sew_res2.is_error, "{:?}", sew_res2.content);
+        sess_undo.undo(false).unwrap();
+        let bytes_after_undo = serde_json::to_string(
+            &make_session(sess_undo.project.template.clone()).scene_summary(),
+        )
+        .unwrap();
+        assert_eq!(bytes_after_undo, bytes_2layer);
+
+        // 6. warnings() on 3-layer star vs 3-layer cycle.
+        let mut t_star = t_base.clone();
+        t_star.seams.push(SeamSpec {
+            id: "seam_2".into(),
+            a: bref("host", "edge_1", [0.0, 1.0]),
+            a_tail: vec![],
+            b: bref("b", "edge_1", [0.0, 1.0]),
+            b_tail: vec![],
+            reverse_b: false,
+            allow_ease: false,
+            notches: vec![],
+            stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+        });
+        let g_star = t_star.compile().unwrap();
+        let w_star = warnings(
+            &t_star,
+            Some(&Live {
+                garment: &g_star,
+                x: &g_star.initial_state.x,
+                simulated: false,
+            }),
+        );
+        assert!(
+            w_star.is_empty(),
+            "3-layer star must emit 0 warnings: {w_star:?}"
+        );
+
+        let mut t_cycle = t_star.clone();
+        t_cycle.seams.push(SeamSpec {
+            id: "seam_3".into(),
+            a: bref("a", "edge_1", [0.0, 1.0]),
+            a_tail: vec![],
+            b: bref("b", "edge_1", [0.0, 1.0]),
+            b_tail: vec![],
+            reverse_b: false,
+            allow_ease: false,
+            notches: vec![],
+            stiffness: crate::garment::seam::DEFAULT_SEAM_STIFFNESS,
+        });
+        let g_cycle = t_cycle.compile().unwrap();
+        let w_cycle = warnings(
+            &t_cycle,
+            Some(&Live {
+                garment: &g_cycle,
+                x: &g_cycle.initial_state.x,
+                simulated: false,
+            }),
+        );
+        let cycle_warns: Vec<&String> = w_cycle
+            .iter()
+            .filter(|w| w.contains("Redundant seam cycle"))
+            .collect();
+        assert_eq!(
+            cycle_warns.len(),
+            1,
+            "expected 1 redundant cycle warning: {w_cycle:?}"
+        );
+    }
+
+    #[test]
+    fn seam_side_single_division_accepts_exact_mm_endpoints_without_ulp_drift() {
+        // Reproducer (review L3): 0.144 m edge reports "cm": 14.4; passing from_cm 7.2, to_cm 14.4
+        // must succeed with exact [0.5, 1.0] and compile cleanly.
+        let mut t = make_v2_template(&[
+            ("p_144", 0.144, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+            ("q_072", 0.072, 0.10, DVec3::new(0.0, 1.0, 0.01)),
+        ]);
+        let pieces = describe_pieces(&t);
+        let p_144_cm = pieces.iter().find(|p| p["id"] == "p_144").unwrap()["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "edge_1")
+            .unwrap()["cm"]
+            .as_f64()
+            .unwrap();
+        assert_eq!(p_144_cm, 14.4);
+
+        let mut history = authoring::History::default();
+        let p = apply_agent_step(
+            &mut t,
+            &mut history,
+            "sew",
+            json!({
+                "a": {"piece": "p_144", "segment": "edge_1", "from_cm": 7.2, "to_cm": 14.4},
+                "b": {"piece": "q_072", "segment": "edge_1"}
+            }),
+        )
+        .expect("0.144 m edge with from_cm 7.2, to_cm 14.4 must succeed");
+        match p.command {
+            Command::Sew { a, .. } => assert_eq!(a.range, [0.5, 1.0]),
+            other => panic!("expected Command::Sew, got {}", other.name()),
+        }
+        assert_eq!(t.seams.len(), 1);
+        assert_eq!(t.seams[0].a.range, [0.5, 1.0]);
+
+        // Sweep over every exact-mm length in 10..=100 cm with from_cm = 0 and to_cm = length.
+        let mut sweep = make_v2_template(&[
+            ("a", 0.10, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+            ("b", 0.10, 0.10, DVec3::new(0.0, 1.0, 0.01)),
+        ]);
+        for mm in 100..=1000 {
+            let length_m = mm as f64 / 1000.0;
+            let length_cm = mm as f64 / 10.0;
+            for panel in &mut sweep.panels {
+                panel.polygon.as_mut().unwrap().points = rect_poly(length_m, 0.10);
+            }
+            let full = plan(
+                &sweep,
+                "sew",
+                &json!({
+                    "a": {"piece": "a", "segment": "edge_1", "from_cm": 0.0, "to_cm": length_cm},
+                    "b": {"piece": "b", "segment": "edge_1"}
+                }),
+            )
+            .unwrap_or_else(|e| panic!("mm={mm} (length={length_cm} cm) rejected: {e}"));
+            match full.command {
+                Command::Sew { a, .. } => {
+                    assert_eq!(a.range, [0.0, 1.0], "mm={mm}: expected exact [0.0, 1.0]");
+                }
+                other => panic!("mm={mm}: expected Command::Sew, got {}", other.name()),
+            }
+
+            let half = plan(
+                &sweep,
+                "sew",
+                &json!({
+                    "a": {"piece": "a", "segment": "edge_1", "from_cm": length_cm * 0.5, "to_cm": length_cm},
+                    "b": {"piece": "b", "segment": "edge_1"}
+                }),
+            )
+            .unwrap_or_else(|e| panic!("mm={mm} half-to-end rejected: {e}"));
+            match half.command {
+                Command::Sew { a, .. } => {
+                    assert_eq!(a.range[1], 1.0, "mm={mm}: expected exact upper bound 1.0");
+                }
+                other => panic!("mm={mm}: expected Command::Sew, got {}", other.name()),
+            }
+        }
+
+        // Endpoint values within 1e-12 clamp to exact 0.0 / 1.0; values outside remain rejected.
+        for panel in &mut sweep.panels {
+            panel.polygon.as_mut().unwrap().points = rect_poly(0.144, 0.10);
+        }
+        let clamped = plan(
+            &sweep,
+            "sew",
+            &json!({
+                "a": {
+                    "piece": "a",
+                    "segment": "edge_1",
+                    "from_cm": -1e-13,
+                    "to_cm": 14.4 * (1.0 + 5e-13)
+                },
+                "b": {"piece": "b", "segment": "edge_1"}
+            }),
+        )
+        .expect("values within 1e-12 of 0/1 must clamp to [0.0, 1.0]");
+        match clamped.command {
+            Command::Sew { a, .. } => assert_eq!(a.range, [0.0, 1.0]),
+            other => panic!("expected Command::Sew, got {}", other.name()),
+        }
+
+        let too_high = plan(
+            &sweep,
+            "sew",
+            &json!({
+                "a": {"piece": "a", "segment": "edge_1", "from_cm": 0.0, "to_cm": 14.41},
+                "b": {"piece": "b", "segment": "edge_1"}
+            }),
+        )
+        .err()
+        .expect("to_cm past edge length must fail");
+        assert!(too_high.contains("must lie within"), "{too_high}");
+
+        let too_low = plan(
+            &sweep,
+            "sew",
+            &json!({
+                "a": {"piece": "a", "segment": "edge_1", "from_cm": -0.01, "to_cm": 14.4},
+                "b": {"piece": "b", "segment": "edge_1"}
+            }),
+        )
+        .err()
+        .expect("negative from_cm must fail");
+        assert!(too_low.contains("must lie within"), "{too_low}");
+    }
+
+    #[test]
+    fn seam_side_minimum_span_slack_accepts_exact_one_percent_and_rejects_smaller() {
+        // Review L1 reproducers: exact 1% decimal spans (e.g. [20%, 21%] where binary64
+        // 0.21 - 0.20 = 0.009999999999999981 < 0.01) must succeed and compile cleanly.
+        for (edge_m, from_cm, to_cm) in [(0.40, 8.0, 8.4), (0.10, 2.0, 2.1), (0.10, 5.6, 5.7)] {
+            let span_m = (to_cm - from_cm) / 100.0;
+            let mut t = make_v2_template(&[
+                ("host", edge_m, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+                ("tab", span_m, 0.10, DVec3::new(0.0, 1.0, 0.01)),
+            ]);
+            let mut history = authoring::History::default();
+            let p = apply_agent_step(
+                &mut t,
+                &mut history,
+                "sew",
+                json!({
+                    "a": {"piece": "host", "segment": "edge_1", "from_cm": from_cm, "to_cm": to_cm},
+                    "b": {"piece": "tab", "segment": "edge_1"}
+                }),
+            )
+            .unwrap_or_else(|e| {
+                panic!("edge={edge_m} m, {from_cm}..{to_cm} cm exact 1% span must succeed: {e}")
+            });
+            let expected_from = from_cm / (edge_m * 100.0);
+            let expected_to = to_cm / (edge_m * 100.0);
+            match p.command {
+                Command::Sew { a, .. } => {
+                    assert!(
+                        (a.range[0] - expected_from).abs() <= 1e-12
+                            && (a.range[1] - expected_to).abs() <= 1e-12
+                            && ((a.range[1] - a.range[0]) - 0.01).abs() <= 1e-12,
+                        "edge={edge_m} m, {from_cm}..{to_cm} cm: unexpected range {:?}",
+                        a.range
+                    );
+                }
+                other => panic!("expected Command::Sew, got {}", other.name()),
+            }
+            assert_eq!(t.seams.len(), 1);
+        }
+
+        // Sweep 100..=1000 mm in 1 mm steps across all 100 exact-1% intervals [p%, (p+1)%]:
+        // every exact-1% span must be accepted, and every span strictly below 1% by more than
+        // 1e-12 must still be rejected.
+        let mut sweep = make_v2_template(&[
+            ("a", 0.10, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+            ("b", 0.10, 0.10, DVec3::new(0.0, 1.0, 0.01)),
+        ]);
+        for mm in 100..=1000 {
+            let length_m = mm as f64 / 1000.0;
+            let length_cm = mm as f64 / 10.0;
+            sweep.panels[0].polygon.as_mut().unwrap().points = rect_poly(length_m, 0.10);
+            for p in 0..100usize {
+                let t0 = p as f64 / 100.0;
+                let t1 = (p + 1) as f64 / 100.0;
+
+                // Exact rational decimal cm for [p%, (p+1)%].
+                let dec_from = (mm * p) as f64 / 1000.0;
+                let dec_to = (mm * (p + 1)) as f64 / 1000.0;
+                let side_dec = json!({
+                    "piece": "a", "segment": "edge_1",
+                    "from_cm": dec_from, "to_cm": dec_to
+                });
+                let refs = seam_side(&sweep, &side_dec, "a", false).unwrap_or_else(|e| {
+                    panic!("mm={mm}, p={p}% ({dec_from}..{dec_to} cm) rejected: {e}")
+                });
+                assert_eq!(refs.len(), 1);
+                assert!(
+                    (refs[0].range[0] - t0).abs() <= 1e-12
+                        && (refs[0].range[1] - t1).abs() <= 1e-12,
+                    "mm={mm}, p={p}%: range {:?} drifted from [{t0}, {t1}]",
+                    refs[0].range
+                );
+
+                // Product-form exact 1% cm.
+                let side_prod = json!({
+                    "piece": "a", "segment": "edge_1",
+                    "from_cm": length_cm * t0, "to_cm": length_cm * t1
+                });
+                seam_side(&sweep, &side_prod, "a", false).unwrap_or_else(|e| {
+                    panic!("mm={mm}, p={p}% product-form 1% span rejected: {e}")
+                });
+
+                // Truly below 1% by more than 1e-12 (just past the slack threshold).
+                let below_to_cm = length_cm * (t0 + (0.01 - 2e-12));
+                let side_below = json!({
+                    "piece": "a", "segment": "edge_1",
+                    "from_cm": dec_from, "to_cm": below_to_cm
+                });
+                let err = seam_side(&sweep, &side_below, "a", false)
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("mm={mm}, p={p}% span (0.01 - 2e-12) must be rejected")
+                    });
+                assert!(err.contains("must lie within"), "mm={mm}, p={p}%: {err}");
+            }
+
+            // Additional sub-1% checks per length: 1.01e-12 below 1%, 0.99%, 0.5%, zero, reversed.
+            for (label, from_cm, to_cm) in [
+                (
+                    "tight_below",
+                    length_cm * 0.20,
+                    length_cm * (0.21 - 1.01e-12),
+                ),
+                ("sub_099", length_cm * 0.20, length_cm * 0.2099),
+                ("sub_050", length_cm * 0.50, length_cm * 0.505),
+                ("zero_width", length_cm * 0.25, length_cm * 0.25),
+                ("reversed", length_cm * 0.30, length_cm * 0.20),
+            ] {
+                let side = json!({
+                    "piece": "a", "segment": "edge_1",
+                    "from_cm": from_cm, "to_cm": to_cm
+                });
+                let err = seam_side(&sweep, &side, "a", false)
+                    .err()
+                    .unwrap_or_else(|| panic!("mm={mm}, {label} must be rejected"));
+                assert!(err.contains("must lie within"), "mm={mm}, {label}: {err}");
+            }
+        }
     }
 }

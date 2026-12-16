@@ -19,31 +19,29 @@ pub(super) fn seam_color(
     super::board_display::seam_tone(index, paper)
 }
 
+pub(super) fn display_boundary_in(
+    template: &fashioncraft::garment::GarmentTemplate,
+    garment: &fashioncraft::garment::CompiledGarment,
+    edge: &BoundaryRef,
+    reverse: bool,
+) -> Option<BoundaryCurve> {
+    let i = template.panels.iter().position(|p| p.id == edge.panel)?;
+    let panel = &garment.panels[i];
+    let ids = if let Some(name) = &edge.edge {
+        panel.boundaries.get(name)?.clone()
+    } else {
+        template.panels[i].boundary_vertices(edge.side, panel.vertices.start)
+    };
+    BoundaryCurve::new(&garment.mesh, ids, edge.range, reverse ^ edge.reversed).ok()
+}
+
 impl Atelier {
     pub(super) fn display_boundary(
         &self,
         edge: &BoundaryRef,
         reverse: bool,
     ) -> Option<BoundaryCurve> {
-        let i = self
-            .project
-            .template
-            .panels
-            .iter()
-            .position(|p| p.id == edge.panel)?;
-        let panel = &self.scene.garment.panels[i];
-        let ids = if let Some(name) = &edge.edge {
-            panel.boundaries.get(name)?.clone()
-        } else {
-            self.project.template.panels[i].boundary_vertices(edge.side, panel.vertices.start)
-        };
-        BoundaryCurve::new(
-            &self.scene.garment.mesh,
-            ids,
-            edge.range,
-            reverse ^ edge.reversed,
-        )
-        .ok()
+        display_boundary_in(&self.project.template, &self.scene.garment, edge, reverse)
     }
     pub(super) fn paint_seam_links(&self, painter: &egui::Painter, rect: egui::Rect, in_3d: bool) {
         if self.authoring.replace {

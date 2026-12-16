@@ -2418,28 +2418,6 @@ impl Atelier {
         }
         edge.or(body)
     }
-    pub(super) fn select_boundary(&mut self, edge: BoundaryRef) {
-        self.cancel_preview();
-        self.authoring.selection.panels.clear();
-        self.authoring.selected = Some(edge.panel.clone());
-        self.authoring.edge = Some(edge.clone());
-        self.authoring.anchor = None;
-        self.authoring.board.selection.clear();
-        self.authoring.board.selection_panel = None;
-        self.authoring.board.point_groups.clear();
-        if self.authoring.tool == Tool::Sew {
-            if self.authoring.sewing.chain_mode {
-                self.authoring.sewing.sides[self.authoring.sewing.active].push(edge);
-                return;
-            }
-            if self.authoring.ends.len() == 2 {
-                self.authoring.ends.clear();
-            }
-            if !self.authoring.ends.iter().any(|e| same_edge(e, &edge)) {
-                self.authoring.ends.push(edge);
-            }
-        }
-    }
     pub(super) fn edge_properties(&mut self, ui: &mut egui::Ui) {
         let ui_lang = self.prefs.language;
         let Some(edge) = self.authoring.edge.clone() else {
@@ -3895,7 +3873,8 @@ impl Atelier {
                 reference.range = [0., 1.];
                 reference.reversed = false;
                 let t = self.boundary_parameter(&reference, rect, pos, false);
-                self.pick_sewing_boundary(reference, t, pos);
+                let shift_held = response.ctx.input(|i| i.modifiers.shift);
+                self.pick_sewing_boundary(reference, t, pos, shift_held);
             } else if let Some(hit) = self.board_hit(rect, pos) {
                 let panel = &self.project.template.panels[hit.index];
                 let id = panel.id.clone();
@@ -3929,7 +3908,8 @@ impl Atelier {
                             range: [0., 1.],
                         };
                         let t = self.boundary_parameter(&reference, rect, pos, false);
-                        self.pick_sewing_boundary(reference, t, pos);
+                        let shift_held = response.ctx.input(|i| i.modifiers.shift);
+                        self.pick_sewing_boundary(reference, t, pos, shift_held);
                     }
                 } else {
                     self.cancel_preview();
@@ -5780,19 +5760,66 @@ pub(super) fn point_exists_in(
         .is_some_and(|poly| k < poly.points.len())
 }
 
-fn seam_at_boundary(
+pub(super) fn select_boundary_in(authoring: &mut AuthoringUi, edge: BoundaryRef) {
+    authoring.selection.panels.clear();
+    authoring.selected = Some(edge.panel.clone());
+    authoring.edge = Some(edge.clone());
+    authoring.anchor = None;
+    authoring.board.selection.clear();
+    authoring.board.selection_panel = None;
+    authoring.board.point_groups.clear();
+    if authoring.tool == Tool::Sew {
+        if authoring.sewing.chain_mode {
+            authoring.sewing.sides[authoring.sewing.active].push(edge);
+            return;
+        }
+        if authoring.ends.len() == 2 {
+            authoring.ends.clear();
+        }
+        if !authoring.ends.iter().any(|e| same_edge(e, &edge)) {
+            authoring.ends.push(edge);
+        }
+    }
+}
+
+pub(super) fn seams_at_boundary(
     template: &fashioncraft::garment::GarmentTemplate,
     edge: &BoundaryRef,
     t: f64,
-) -> Option<String> {
+) -> Vec<String> {
     template
         .seams
         .iter()
-        .find(|s| {
+        .filter(|s| {
             s.references()
                 .any(|r| same_edge(r, edge) && t >= r.range[0] && t <= r.range[1])
         })
         .map(|s| s.id.clone())
+        .collect()
+}
+
+pub(super) fn unique_seam_at_boundary(
+    template: &fashioncraft::garment::GarmentTemplate,
+    edge: &BoundaryRef,
+    t: f64,
+) -> Option<String> {
+    let mut matches = seams_at_boundary(template, edge, t);
+    (matches.len() == 1).then(|| matches.swap_remove(0))
+}
+
+fn context_menu_seam_at_boundary(
+    template: &fashioncraft::garment::GarmentTemplate,
+    current_seam: Option<&str>,
+    edge: &BoundaryRef,
+    t: f64,
+) -> Option<String> {
+    let matches = seams_at_boundary(template, edge, t);
+    if let Some(id) = current_seam
+        && matches.iter().any(|m| m == id)
+    {
+        return Some(id.to_owned());
+    }
+    (matches.len() == 1).then(|| matches[0].clone())
 }
 
 pub(super) fn board_angle_in(
@@ -5953,7 +5980,12 @@ pub(super) fn apply_board_context_menu_hit(
             edge: Some(name),
             range: [0., 1.],
         };
-        let seam = seam_at_boundary(template, &reference, t);
+        let seam = context_menu_seam_at_boundary(
+            template,
+            authoring.selection.seam.as_deref(),
+            &reference,
+            t,
+        );
         authoring.select_boundary_without_sewing_draft(reference, seam);
         return true;
     }
@@ -5976,7 +6008,12 @@ pub(super) fn apply_board_context_menu_hit(
             .iter()
             .any(|s| s.references().any(|r| same_edge(&reference, r)))
         {
-            let seam = seam_at_boundary(template, &reference, t);
+            let seam = context_menu_seam_at_boundary(
+                template,
+                authoring.selection.seam.as_deref(),
+                &reference,
+                t,
+            );
             authoring.select_boundary_without_sewing_draft(reference, seam);
             return true;
         }
@@ -6023,7 +6060,7 @@ pub(super) fn focus_edit_drag_for_part(
                     edge: Some(name.clone()),
                     range: [0., 1.],
                 };
-                let seam = seam_at_boundary(template, &reference, t);
+                let seam = unique_seam_at_boundary(template, &reference, t);
                 authoring.select_boundary_without_sewing_draft(reference, seam);
                 authoring.selection.board_menu = None;
             }
@@ -8432,5 +8469,1137 @@ mod tests {
             matches!(&res, DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemovePanels { panels } if panels == &[panel_a])),
             "Delete after Rotation drag on panel_a must delete panel_a, not stale seam {seam_id}; got {res:?}"
         );
+    }
+
+    // ----- Step 4 multi-layer seams hostile tests (Constructions 10-13, 15-16) --------------
+
+    fn a4_board_template(specs: &[(&str, f64, f64)]) -> fashioncraft::garment::GarmentTemplate {
+        use fashioncraft::authoring::{self, Command};
+        use fashioncraft::garment::{GarmentTemplate, meshing::MeshingSettings};
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        t.panels.clear();
+        t.seams.clear();
+        let fabric = t.fabrics[0].id.clone();
+        for (i, &(name, w, h)) in specs.iter().enumerate() {
+            let edit = authoring::apply(
+                &t,
+                Command::Polygon {
+                    points: vec![
+                        DVec2::new(0.0, 0.0),
+                        DVec2::new(w, 0.0),
+                        DVec2::new(w, h),
+                        DVec2::new(0.0, h),
+                    ],
+                    tangents: vec![],
+                    meshing: MeshingSettings::default(),
+                    fabric: fabric.clone(),
+                    replace: false,
+                },
+            )
+            .unwrap();
+            t = edit.template;
+            let p = t.panels.last_mut().unwrap();
+            p.id = name.into();
+            p.name = name.into();
+            p.layout_2d = Some(DVec2::new(i as f64 * 0.6, 0.0));
+        }
+        t
+    }
+
+    fn a4_same_ref(a: &BoundaryRef, b: &BoundaryRef) -> bool {
+        a.panel == b.panel
+            && a.side == b.side
+            && a.edge == b.edge
+            && a.reversed == b.reversed
+            && (a.range[0] - b.range[0]).abs() < 1e-12
+            && (a.range[1] - b.range[1]).abs() < 1e-12
+    }
+
+    fn a4_assert_blocked(res: super::super::selection::DeleteResolution, expected: &str) {
+        match res {
+            super::super::selection::DeleteResolution::Blocked(msg) => {
+                assert_eq!(msg, expected);
+            }
+            other => panic!("expected Blocked({expected:?}), got {other:?}"),
+        }
+    }
+
+    fn a4_bref(panel: &str, edge: &str, range: [f64; 2]) -> BoundaryRef {
+        BoundaryRef {
+            panel: panel.into(),
+            side: Side::Top,
+            edge: Some(edge.into()),
+            range,
+            reversed: false,
+        }
+    }
+
+    fn a4_seam(
+        id: &str,
+        a: BoundaryRef,
+        b: BoundaryRef,
+        b_tail: Vec<BoundaryRef>,
+        ease: bool,
+    ) -> fashioncraft::garment::seam::SeamSpec {
+        fashioncraft::garment::seam::SeamSpec {
+            id: id.into(),
+            a,
+            a_tail: vec![],
+            b,
+            b_tail,
+            reverse_b: false,
+            allow_ease: ease,
+            notches: vec![],
+            stiffness: fashioncraft::garment::seam::DEFAULT_SEAM_STIFFNESS,
+        }
+    }
+
+    #[test]
+    fn hostile_a4_10_seams_at_boundary_and_unique_seam_exactness() {
+        use fashioncraft::authoring::{self, Command};
+        use fashioncraft::garment::{GarmentTemplate, domain::Hole};
+
+        let mut t = a4_board_template(&[
+            ("host", 0.40, 0.40),
+            ("p1", 0.40, 0.20),
+            ("p2", 0.20, 0.20),
+            ("p3", 0.20, 0.20),
+            ("p4", 0.16, 0.16),
+            ("p5", 0.16, 0.16),
+        ]);
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "host".into(),
+                points: vec![DVec2::new(0.05, 0.10), DVec2::new(0.35, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0].polygon.as_mut().unwrap().lines[0].id = "line_1".into();
+        t.panels[0].polygon.as_mut().unwrap().holes.push(Hole {
+            points: vec![
+                DVec2::new(0.10, 0.20),
+                DVec2::new(0.10, 0.30),
+                DVec2::new(0.30, 0.30),
+                DVec2::new(0.30, 0.20),
+            ],
+            edges: vec![
+                "hole_left".into(),
+                "hole_bottom".into(),
+                "hole_right".into(),
+                "hole_top".into(),
+            ],
+        });
+        // Add legacy v1 panel with polygon: None.
+        let mut rect_v1 = GarmentTemplate::two_panel_demo().panels[0].clone();
+        rect_v1.id = "rect_v1".into();
+        rect_v1.name = "rect_v1".into();
+        t.panels.push(rect_v1);
+
+        let v1_ref = |side: Side| BoundaryRef {
+            panel: "rect_v1".into(),
+            side,
+            edge: None,
+            range: [0.0, 1.0],
+            reversed: false,
+        };
+        t.seams = vec![
+            a4_seam(
+                "s_base",
+                a4_bref("host", "edge_1", [0.0, 1.0]),
+                a4_bref("p1", "edge_1", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "s_mid",
+                a4_bref("host", "edge_1", [0.25, 0.75]),
+                a4_bref("p2", "edge_1", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "s_tail",
+                a4_bref("p1", "edge_3", [0.0, 1.0]),
+                a4_bref("p3", "edge_1", [0.0, 1.0]),
+                vec![a4_bref("host", "edge_1", [0.50, 1.0])],
+                false,
+            ),
+            a4_seam(
+                "s_l1",
+                a4_bref("host", "line_1", [0.0, 0.40]),
+                a4_bref("p4", "edge_1", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "s_l2",
+                a4_bref("host", "line_1", [0.60, 1.00]),
+                a4_bref("p5", "edge_1", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "s_h1",
+                a4_bref("host", "hole_top", [0.0, 1.0]),
+                a4_bref("p2", "edge_3", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "s_h2",
+                a4_bref("host", "hole_top", [0.30, 0.70]),
+                a4_bref("p3", "edge_3", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "s_v1_a",
+                v1_ref(Side::Right),
+                a4_bref("p4", "edge_2", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "s_v1_b",
+                v1_ref(Side::Right),
+                a4_bref("p5", "edge_2", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "s_v1_left",
+                v1_ref(Side::Left),
+                a4_bref("p4", "edge_4", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+        ];
+
+        let e1 = a4_bref("host", "edge_1", [0.0, 1.0]);
+        assert_eq!(seams_at_boundary(&t, &e1, 0.10), vec!["s_base"]);
+        assert_eq!(
+            unique_seam_at_boundary(&t, &e1, 0.10).as_deref(),
+            Some("s_base")
+        );
+        assert_eq!(seams_at_boundary(&t, &e1, 0.25), vec!["s_base", "s_mid"]);
+        assert_eq!(unique_seam_at_boundary(&t, &e1, 0.25), None);
+        assert_eq!(seams_at_boundary(&t, &e1, 0.40), vec!["s_base", "s_mid"]);
+        assert_eq!(unique_seam_at_boundary(&t, &e1, 0.40), None);
+        assert_eq!(
+            seams_at_boundary(&t, &e1, 0.75),
+            vec!["s_base", "s_mid", "s_tail"]
+        );
+        assert_eq!(unique_seam_at_boundary(&t, &e1, 0.75), None);
+        assert_eq!(seams_at_boundary(&t, &e1, 0.90), vec!["s_base", "s_tail"]);
+        assert_eq!(unique_seam_at_boundary(&t, &e1, 0.90), None);
+
+        let l1 = a4_bref("host", "line_1", [0.0, 1.0]);
+        assert_eq!(seams_at_boundary(&t, &l1, 0.20), vec!["s_l1"]);
+        assert_eq!(
+            unique_seam_at_boundary(&t, &l1, 0.20).as_deref(),
+            Some("s_l1")
+        );
+        assert!(seams_at_boundary(&t, &l1, 0.50).is_empty());
+        assert_eq!(unique_seam_at_boundary(&t, &l1, 0.50), None);
+        assert_eq!(seams_at_boundary(&t, &l1, 0.80), vec!["s_l2"]);
+        assert_eq!(
+            unique_seam_at_boundary(&t, &l1, 0.80).as_deref(),
+            Some("s_l2")
+        );
+
+        let ht = a4_bref("host", "hole_top", [0.0, 1.0]);
+        assert_eq!(
+            unique_seam_at_boundary(&t, &ht, 0.15).as_deref(),
+            Some("s_h1")
+        );
+        assert_eq!(seams_at_boundary(&t, &ht, 0.50), vec!["s_h1", "s_h2"]);
+        assert_eq!(unique_seam_at_boundary(&t, &ht, 0.50), None);
+
+        let vr = v1_ref(Side::Right);
+        assert_eq!(seams_at_boundary(&t, &vr, 0.5), vec!["s_v1_a", "s_v1_b"]);
+        assert_eq!(unique_seam_at_boundary(&t, &vr, 0.5), None);
+        let vl = v1_ref(Side::Left);
+        assert_eq!(seams_at_boundary(&t, &vl, 0.5), vec!["s_v1_left"]);
+        assert_eq!(
+            unique_seam_at_boundary(&t, &vl, 0.5).as_deref(),
+            Some("s_v1_left")
+        );
+    }
+
+    #[test]
+    fn hostile_a4_11_left_click_stacked_edge_never_selects_first_seam_and_blocks_delete_en_es_zh() {
+        use super::super::selection::{
+            delete_selection_for, resolve_delete_for, resolve_menu_delete_for,
+        };
+        use super::super::sewing_ui::pick_sewing_boundary_in;
+        use fashioncraft::authoring::{self, Command};
+
+        let mut t = a4_board_template(&[
+            ("host", 0.40, 0.40),
+            ("partner_a", 0.40, 0.40),
+            ("partner_b", 0.40, 0.40),
+        ]);
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "host".into(),
+                points: vec![DVec2::new(0.10, 0.20), DVec2::new(0.30, 0.20)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0].polygon.as_mut().unwrap().lines[0].id = "line_0".into();
+
+        t.seams = vec![
+            a4_seam(
+                "seam_a",
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                a4_bref("partner_a", "edge_4", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_b",
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                a4_bref("partner_b", "edge_4", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_la",
+                a4_bref("host", "line_0", [0.0, 1.0]),
+                a4_bref("partner_a", "edge_1", [0.0, 0.5]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_lb",
+                a4_bref("host", "line_0", [0.0, 1.0]),
+                a4_bref("partner_b", "edge_1", [0.0, 0.5]),
+                vec![],
+                false,
+            ),
+        ];
+        let garment = t.compile().unwrap();
+        let rect = canvas(800., 600.);
+
+        let edge_targets = [
+            (
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                DVec2::new(0.40, 0.20),
+            ),
+            (
+                a4_bref("host", "line_0", [0.0, 1.0]),
+                DVec2::new(0.20, 0.20),
+            ),
+        ];
+        for (edge, uv_mid) in edge_targets {
+            for tool in [Tool::Edit, Tool::Sew] {
+                let mut authoring = AuthoringUi {
+                    tool,
+                    anchor: Some(("host".into(), 0)),
+                    ..Default::default()
+                };
+                authoring.selection.seam = Some("seam_a".into());
+                authoring.selection.panels =
+                    ["host".into(), "partner_a".into()].into_iter().collect();
+                let screen_mid = authoring.board.screen(rect, uv_mid);
+                let param = board_boundary_parameter(
+                    &t,
+                    &garment,
+                    &authoring.board,
+                    &edge,
+                    rect,
+                    screen_mid,
+                );
+                assert!((param - 0.5).abs() < 0.05, "got t={param}");
+
+                let mut status = String::new();
+                pick_sewing_boundary_in(
+                    &t,
+                    &garment,
+                    &garment.initial_state.x,
+                    &mut authoring,
+                    &mut status,
+                    i18n::Language::English,
+                    edge.clone(),
+                    param,
+                    screen_mid,
+                    false,
+                );
+
+                assert_eq!(authoring.selected.as_deref(), Some("host"));
+                assert!(
+                    authoring
+                        .edge
+                        .as_ref()
+                        .is_some_and(|e| a4_same_ref(e, &edge))
+                );
+                assert!(authoring.anchor.is_none());
+                assert_eq!(authoring.selection.seam, None);
+                assert_eq!(authoring.selection.seam_card, Some(screen_mid));
+                assert!(authoring.ends.is_empty());
+
+                let sel = delete_selection_for(&t, &authoring, true, true);
+                assert!(authoring::delete_command(&t, &sel).is_none());
+
+                let expected_en = "Select one seam in the seam list to delete it";
+                let expected_es = i18n::tr(i18n::Language::Spanish, expected_en);
+                let expected_zh = i18n::tr(i18n::Language::Chinese, expected_en);
+                assert_ne!(expected_es, expected_en);
+                assert_ne!(expected_zh, expected_en);
+                assert_ne!(expected_zh, expected_es);
+
+                for (lang, expected) in [
+                    (i18n::Language::English, expected_en),
+                    (i18n::Language::Spanish, expected_es),
+                    (i18n::Language::Chinese, expected_zh),
+                ] {
+                    a4_assert_blocked(
+                        resolve_delete_for(&t, &authoring, true, true, lang),
+                        expected,
+                    );
+                    a4_assert_blocked(resolve_menu_delete_for(&t, &authoring, lang), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_a4_12_context_menu_stacked_edge_and_internal_line_selection_safety() {
+        use super::super::selection::prepare_board_context_menu;
+        use fashioncraft::authoring::{self, Command};
+
+        let mut t = a4_board_template(&[
+            ("host", 0.40, 0.40),
+            ("p_a", 0.40, 0.40),
+            ("p_b", 0.40, 0.40),
+            ("p_short", 0.12, 0.20),
+        ]);
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "host".into(),
+                points: vec![DVec2::new(0.10, 0.20), DVec2::new(0.30, 0.20)],
+                tangents: vec![DVec2::new(0.0, 0.04), DVec2::new(0.0, -0.04)],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0].polygon.as_mut().unwrap().lines[0].id = "line_0".into();
+
+        t.seams = vec![
+            a4_seam(
+                "seam_a",
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                a4_bref("p_a", "edge_4", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_b",
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                a4_bref("p_b", "edge_4", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_short",
+                a4_bref("host", "edge_2", [0.0, 0.30]),
+                a4_bref("p_short", "edge_1", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_l1",
+                a4_bref("host", "line_0", [0.0, 1.0]),
+                a4_bref("p_a", "edge_1", [0.0, 0.5]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "seam_l2",
+                a4_bref("host", "line_0", [0.0, 1.0]),
+                a4_bref("p_b", "edge_1", [0.0, 0.5]),
+                vec![],
+                true,
+            ),
+        ];
+        t.compile().unwrap();
+
+        let at = egui::pos2(120., 120.);
+        let host_edge_2 = a4_bref("host", "edge_2", [0.0, 1.0]);
+        let host_line_0 = a4_bref("host", "line_0", [0.0, 1.0]);
+
+        // 12a: unselected right-click on stacked outer edge & internal line parts.
+        for (part, expected_edge) in [
+            (Part::Edge(1), &host_edge_2),
+            (Part::Path("line_0".into()), &host_line_0),
+            (Part::LineAnchor(0, 0), &host_line_0),
+            (Part::LineHandle(0, 0), &host_line_0),
+        ] {
+            let mut authoring = AuthoringUi::default();
+            assert!(apply_board_context_menu_hit(
+                &t,
+                &mut authoring,
+                0,
+                &part,
+                0.5,
+                at,
+                false
+            ));
+            assert!(
+                authoring
+                    .edge
+                    .as_ref()
+                    .is_some_and(|e| a4_same_ref(e, expected_edge))
+            );
+            assert_eq!(authoring.selection.seam, None);
+
+            for lang in [
+                i18n::Language::English,
+                i18n::Language::Spanish,
+                i18n::Language::Chinese,
+            ] {
+                authoring.selection.board_menu = Some((at, 1));
+                let mut status = String::new();
+                let prepared = prepare_board_context_menu(&t, &mut authoring, &mut status, lang);
+                assert!(prepared.is_none());
+                assert!(authoring.selection.board_menu.is_none());
+                assert_eq!(
+                    status,
+                    i18n::tr(lang, "Select one seam in the seam list to delete it")
+                );
+            }
+        }
+
+        // 12b: explicitly chosen seam_b preserved on right-click at t = 0.80.
+        {
+            let mut authoring = AuthoringUi {
+                edge: Some(host_edge_2.clone()),
+                ..Default::default()
+            };
+            authoring.selection.seam = Some("seam_b".into());
+            assert!(apply_board_context_menu_hit(
+                &t,
+                &mut authoring,
+                0,
+                &Part::Edge(1),
+                0.80,
+                at,
+                false
+            ));
+            assert_eq!(authoring.selection.seam.as_deref(), Some("seam_b"));
+            authoring.selection.board_menu = Some((at, 1));
+            let mut status = String::new();
+            let cmd = prepare_board_context_menu(
+                &t,
+                &mut authoring,
+                &mut status,
+                i18n::Language::English,
+            );
+            assert!(matches!(
+                cmd.as_deref(),
+                Some(Command::RemoveSeam { seam }) if seam == "seam_b"
+            ));
+        }
+
+        // 12c: stale chosen layer NOT in matches at t = 0.80 must be cleared.
+        for stale in ["seam_short", "seam_l1"] {
+            let mut authoring = AuthoringUi {
+                edge: Some(host_edge_2.clone()),
+                ..Default::default()
+            };
+            authoring.selection.seam = Some(stale.into());
+            assert!(apply_board_context_menu_hit(
+                &t,
+                &mut authoring,
+                0,
+                &Part::Edge(1),
+                0.80,
+                at,
+                false
+            ));
+            assert_eq!(authoring.selection.seam, None);
+            authoring.selection.board_menu = Some((at, 1));
+            let mut status = String::new();
+            assert!(
+                prepare_board_context_menu(
+                    &t,
+                    &mut authoring,
+                    &mut status,
+                    i18n::Language::English
+                )
+                .is_none()
+            );
+        }
+
+        // 12d: right-click on stacked edge/line in Tool::Sew mid-draft preserves ends & ends_t.
+        let unsewn_edge = a4_bref("host", "edge_4", [0.0, 1.0]);
+        for part in [Part::Edge(1), Part::Path("line_0".into())] {
+            let mut authoring = AuthoringUi {
+                tool: Tool::Sew,
+                ends: vec![unsewn_edge.clone()],
+                ends_t: vec![0.3],
+                ..Default::default()
+            };
+            assert!(apply_board_context_menu_hit(
+                &t,
+                &mut authoring,
+                0,
+                &part,
+                0.5,
+                at,
+                false
+            ));
+            assert_eq!(authoring.ends.len(), 1);
+            assert!(a4_same_ref(&authoring.ends[0], &unsewn_edge));
+            assert_eq!(authoring.ends_t, vec![0.3]);
+            assert_eq!(authoring.selection.seam, None);
+        }
+    }
+
+    #[test]
+    fn hostile_a4_13_focus_edit_drag_stacked_internal_line_vs_selected_and_single_control() {
+        use super::super::selection::{DeleteResolution, resolve_delete_for};
+        use fashioncraft::authoring::{self, Command};
+
+        let mut t = a4_board_template(&[
+            ("front", 0.40, 0.40),
+            ("p_a", 0.20, 0.20),
+            ("p_b", 0.20, 0.20),
+        ]);
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "front".into(),
+                points: vec![DVec2::new(0.08, 0.12), DVec2::new(0.28, 0.12)],
+                tangents: vec![DVec2::new(0.0, 0.04), DVec2::new(0.0, -0.04)],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0].polygon.as_mut().unwrap().lines[0].id = "line_single".into();
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "front".into(),
+                points: vec![DVec2::new(0.08, 0.28), DVec2::new(0.28, 0.28)],
+                tangents: vec![DVec2::new(0.0, 0.04), DVec2::new(0.0, -0.04)],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0].polygon.as_mut().unwrap().lines[1].id = "line_stacked".into();
+
+        t.seams = vec![
+            a4_seam(
+                "s_single",
+                a4_bref("front", "line_single", [0.0, 1.0]),
+                a4_bref("p_a", "edge_1", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "s_stack_a",
+                a4_bref("front", "line_stacked", [0.0, 1.0]),
+                a4_bref("p_a", "edge_3", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "s_stack_b",
+                a4_bref("front", "line_stacked", [0.0, 1.0]),
+                a4_bref("p_b", "edge_1", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+        ];
+        let garment = t.compile().unwrap();
+        let rect = canvas(800., 600.);
+        let line_single_ref = a4_bref("front", "line_single", [0.0, 1.0]);
+        let line_stacked_ref = a4_bref("front", "line_stacked", [0.0, 1.0]);
+
+        // 13a: dragging unselected line_stacked clears stale s_single & leaves selection.seam = None.
+        let mut authoring = AuthoringUi {
+            tool: Tool::Edit,
+            selected: Some("front".into()),
+            edge: Some(line_single_ref.clone()),
+            ..Default::default()
+        };
+        authoring.selection.seam = Some("s_single".into());
+        let drag_pos = authoring.board.screen(rect, DVec2::new(0.18, 0.28));
+        simulate_edit_press(
+            &t,
+            &garment,
+            rect,
+            &mut authoring,
+            0,
+            &Part::Path("line_stacked".into()),
+            Some(drag_pos),
+        );
+        assert!(
+            authoring
+                .edge
+                .as_ref()
+                .is_some_and(|e| a4_same_ref(e, &line_stacked_ref))
+        );
+        assert_eq!(authoring.selection.seam, None);
+        a4_assert_blocked(
+            resolve_delete_for(&t, &authoring, true, true, i18n::Language::English),
+            "Select one seam in the seam list to delete it",
+        );
+
+        // 13b: dragging already-selected line_stacked (Path / LineAnchor / LineHandle) preserves s_stack_b.
+        for part in [
+            Part::Path("line_stacked".into()),
+            Part::LineAnchor(1, 0),
+            Part::LineHandle(1, 0),
+        ] {
+            let mut a = AuthoringUi {
+                tool: Tool::Edit,
+                selected: Some("front".into()),
+                edge: Some(line_stacked_ref.clone()),
+                ..Default::default()
+            };
+            a.selection.seam = Some("s_stack_b".into());
+            a.selection.seam_card = Some(egui::pos2(10., 10.));
+            a.selection.board_menu = Some((egui::pos2(10., 10.), 1));
+            focus_edit_drag_for_part(&t, &mut a, 0, &part, 0.5);
+            assert_eq!(a.selection.seam.as_deref(), Some("s_stack_b"));
+            if !matches!(part, Part::Path(_)) {
+                assert!(a.selection.seam_card.is_none());
+                assert!(a.selection.board_menu.is_none());
+            }
+            let del = resolve_delete_for(&t, &a, true, true, i18n::Language::English);
+            assert!(matches!(
+                &del,
+                DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == "s_stack_b")
+            ));
+        }
+
+        // 13c: 1-seam control line_single selects s_single.
+        let mut a = AuthoringUi {
+            tool: Tool::Edit,
+            selected: Some("front".into()),
+            edge: Some(a4_bref("front", "edge_4", [0.0, 1.0])),
+            ..Default::default()
+        };
+        focus_edit_drag_for_part(&t, &mut a, 0, &Part::Path("line_single".into()), 0.5);
+        assert_eq!(a.selection.seam.as_deref(), Some("s_single"));
+        let del = resolve_delete_for(&t, &a, true, true, i18n::Language::English);
+        assert!(matches!(
+            &del,
+            DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == "s_single")
+        ));
+    }
+
+    #[test]
+    fn hostile_a4_15_explicit_layer_selection_deletes_only_chosen_layer_reblocks_and_undoes() {
+        use super::super::agent_tools::apply_agent_select;
+        use super::super::selection::{DeleteResolution, resolve_delete_for};
+        use super::super::sewing_ui::pick_sewing_boundary_in;
+        use fashioncraft::authoring::{self, Command, History};
+        use serde_json::json;
+
+        let mut t = a4_board_template(&[
+            ("host", 0.40, 0.40),
+            ("p_a", 0.40, 0.40),
+            ("p_b", 0.40, 0.40),
+            ("p_c", 0.40, 0.40),
+        ]);
+        t.seams = vec![
+            a4_seam(
+                "seam_a",
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                a4_bref("p_a", "edge_4", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_b",
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                a4_bref("p_b", "edge_4", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_c",
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                a4_bref("p_c", "edge_4", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+        ];
+        let garment = t.compile().unwrap();
+        let snap3 = serde_json::to_value(&t).unwrap();
+        let mut history = History::default();
+        let mut authoring = AuthoringUi::default();
+        let mut status = String::new();
+        let host_e2 = a4_bref("host", "edge_2", [0.0, 1.0]);
+
+        // 1. Click stacked edge -> Blocked, history untouched.
+        pick_sewing_boundary_in(
+            &t,
+            &garment,
+            &garment.initial_state.x,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            host_e2.clone(),
+            0.5,
+            egui::pos2(100., 100.),
+            false,
+        );
+        assert_eq!(authoring.selection.seam, None);
+        a4_assert_blocked(
+            resolve_delete_for(&t, &authoring, true, true, i18n::Language::English),
+            "Select one seam in the seam list to delete it",
+        );
+        assert!(!history.can_undo());
+
+        // 2. Select seam_b in sewing_card -> Delete removes ONLY seam_b.
+        authoring.selection.seam = Some("seam_b".into());
+        let cmd_b = match resolve_delete_for(&t, &authoring, true, true, i18n::Language::English) {
+            DeleteResolution::Command(cmd) => *cmd,
+            other => panic!("expected RemoveSeam(seam_b), got {other:?}"),
+        };
+        assert!(matches!(&cmd_b, Command::RemoveSeam { seam } if seam == "seam_b"));
+        history.record(t.clone());
+        t = authoring::apply(&t, cmd_b).unwrap().template;
+        authoring.selection.seam = None;
+        authoring.selection.seam_card = None;
+        assert_eq!(
+            t.seams.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["seam_a", "seam_c"]
+        );
+        let snap2 = serde_json::to_value(&t).unwrap();
+
+        // 3. Immediate second Delete without picking between remaining 2 layers -> Blocked.
+        a4_assert_blocked(
+            resolve_delete_for(&t, &authoring, true, true, i18n::Language::English),
+            "Select one seam in the seam list to delete it",
+        );
+
+        // 4. Select seam_c via select_seam_in (from host AND from side-B p_c) AND via apply_agent_select.
+        for selected_panel in ["host", "p_c"] {
+            let mut a = AuthoringUi {
+                selected: Some(selected_panel.into()),
+                ..Default::default()
+            };
+            a.select_seam_in(&t, "seam_c".into());
+            let del = resolve_delete_for(&t, &a, true, true, i18n::Language::English);
+            assert!(matches!(
+                &del,
+                DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == "seam_c")
+            ));
+        }
+        let mut a_agent = AuthoringUi::default();
+        apply_agent_select(&t, &mut a_agent, &json!({"seam": "seam_c"})).unwrap();
+        let cmd_c = match resolve_delete_for(&t, &a_agent, true, true, i18n::Language::English) {
+            DeleteResolution::Command(cmd) => *cmd,
+            other => panic!("expected RemoveSeam(seam_c), got {other:?}"),
+        };
+        assert!(matches!(&cmd_c, Command::RemoveSeam { seam } if seam == "seam_c"));
+        history.record(t.clone());
+        t = authoring::apply(&t, cmd_c).unwrap().template;
+        authoring.selection.seam = None;
+        assert_eq!(
+            t.seams.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["seam_a"]
+        );
+        let snap1 = serde_json::to_value(&t).unwrap();
+
+        // 5. Undo twice & Redo twice.
+        t = history.restore(&t, false).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap2);
+        t = history.restore(&t, false).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap3);
+        t = history.restore(&t, true).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap2);
+        t = history.restore(&t, true).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap1);
+    }
+
+    #[test]
+    fn hostile_a4_16_disjoint_partial_and_hybrid_partially_stacked_edges() {
+        use super::super::selection::{DeleteResolution, resolve_delete_for};
+        use super::super::sewing_ui::pick_sewing_boundary_in;
+        use fashioncraft::authoring::{self, Command};
+
+        // 16a: Disjoint partial seams [0, 0.45] / [0.55, 1.0] on outer edge & internal line.
+        let mut t = a4_board_template(&[
+            ("host", 0.40, 0.40),
+            ("p_lo", 0.18, 0.20),
+            ("p_hi", 0.18, 0.20),
+            ("p_full", 0.40, 0.20),
+            ("p_loop", 0.04, 0.10),
+        ]);
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "host".into(),
+                points: vec![DVec2::new(0.05, 0.20), DVec2::new(0.35, 0.20)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0].polygon.as_mut().unwrap().lines[0].id = "line_0".into();
+
+        t.seams = vec![
+            a4_seam(
+                "seam_lo",
+                a4_bref("host", "edge_2", [0.0, 0.45]),
+                a4_bref("p_lo", "edge_1", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_hi",
+                a4_bref("host", "edge_2", [0.55, 1.0]),
+                a4_bref("p_hi", "edge_1", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "line_lo",
+                a4_bref("host", "line_0", [0.0, 0.45]),
+                a4_bref("p_lo", "edge_3", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            a4_seam(
+                "line_hi",
+                a4_bref("host", "line_0", [0.55, 1.0]),
+                a4_bref("p_hi", "edge_3", [0.0, 1.0]),
+                vec![],
+                true,
+            ),
+            // 16b: hybrid partially stacked edge host.edge_1
+            a4_seam(
+                "seam_full",
+                a4_bref("host", "edge_1", [0.0, 1.0]),
+                a4_bref("p_full", "edge_1", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+            a4_seam(
+                "seam_loop",
+                a4_bref("host", "edge_1", [0.45, 0.55]),
+                a4_bref("p_loop", "edge_1", [0.0, 1.0]),
+                vec![],
+                false,
+            ),
+        ];
+        let garment = t.compile().unwrap();
+        let pos = egui::pos2(100., 100.);
+
+        // Outer edge & internal line 16a checks at t=0.20 and t=0.80.
+        for (edge, part, lo_id, hi_id) in [
+            (
+                a4_bref("host", "edge_2", [0.0, 1.0]),
+                Part::Edge(1),
+                "seam_lo",
+                "seam_hi",
+            ),
+            (
+                a4_bref("host", "line_0", [0.0, 1.0]),
+                Part::Path("line_0".into()),
+                "line_lo",
+                "line_hi",
+            ),
+        ] {
+            for (param, expected_id) in [(0.20, lo_id), (0.80, hi_id)] {
+                for tool in [Tool::Edit, Tool::Sew] {
+                    let mut a = AuthoringUi {
+                        tool,
+                        ..Default::default()
+                    };
+                    let mut status = String::new();
+                    pick_sewing_boundary_in(
+                        &t,
+                        &garment,
+                        &garment.initial_state.x,
+                        &mut a,
+                        &mut status,
+                        i18n::Language::English,
+                        edge.clone(),
+                        param,
+                        pos,
+                        false,
+                    );
+                    assert_eq!(a.selection.seam.as_deref(), Some(expected_id));
+                    let del = resolve_delete_for(&t, &a, true, true, i18n::Language::English);
+                    assert!(matches!(
+                        &del,
+                        DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == expected_id)
+                    ));
+                }
+                let mut a_ctx = AuthoringUi::default();
+                assert!(apply_board_context_menu_hit(
+                    &t, &mut a_ctx, 0, &part, param, pos, false
+                ));
+                assert_eq!(a_ctx.selection.seam.as_deref(), Some(expected_id));
+                if matches!(part, Part::Path(_)) {
+                    let mut a_drag = AuthoringUi::default();
+                    focus_edit_drag_for_part(&t, &mut a_drag, 0, &part, param);
+                    assert_eq!(a_drag.selection.seam.as_deref(), Some(expected_id));
+                }
+            }
+        }
+
+        // Unsewn gap at t = 0.50 on host.edge_2: Tool::Sew drafts, Tool::Edit blocks Delete.
+        let host_e2 = a4_bref("host", "edge_2", [0.0, 1.0]);
+        assert!(seams_at_boundary(&t, &host_e2, 0.50).is_empty());
+        let mut a_sew_gap = AuthoringUi {
+            tool: Tool::Sew,
+            ..Default::default()
+        };
+        let mut status = String::new();
+        pick_sewing_boundary_in(
+            &t,
+            &garment,
+            &garment.initial_state.x,
+            &mut a_sew_gap,
+            &mut status,
+            i18n::Language::English,
+            host_e2.clone(),
+            0.50,
+            pos,
+            false,
+        );
+        assert_eq!(a_sew_gap.selection.seam, None);
+        assert_eq!(a_sew_gap.ends.len(), 1);
+        assert!(a4_same_ref(&a_sew_gap.ends[0], &host_e2));
+
+        let mut a_edit_gap = AuthoringUi {
+            tool: Tool::Edit,
+            ..Default::default()
+        };
+        pick_sewing_boundary_in(
+            &t,
+            &garment,
+            &garment.initial_state.x,
+            &mut a_edit_gap,
+            &mut status,
+            i18n::Language::English,
+            host_e2.clone(),
+            0.50,
+            pos,
+            false,
+        );
+        a4_assert_blocked(
+            resolve_delete_for(&t, &a_edit_gap, true, true, i18n::Language::English),
+            "Select one seam in the seam list to delete it",
+        );
+
+        // Abutting [0, 0.5] / [0.5, 1.0] variant at junction t = 0.50 -> Blocked, 0.25/0.75 -> unique.
+        let mut t_abut = t.clone();
+        t_abut.seams[0].a.range = [0.0, 0.5];
+        t_abut.seams[1].a.range = [0.5, 1.0];
+        assert_eq!(
+            seams_at_boundary(&t_abut, &host_e2, 0.50),
+            vec!["seam_lo", "seam_hi"]
+        );
+        assert_eq!(unique_seam_at_boundary(&t_abut, &host_e2, 0.50), None);
+        let mut a_abut = AuthoringUi {
+            tool: Tool::Edit,
+            ..Default::default()
+        };
+        pick_sewing_boundary_in(
+            &t_abut,
+            &garment,
+            &garment.initial_state.x,
+            &mut a_abut,
+            &mut status,
+            i18n::Language::English,
+            host_e2.clone(),
+            0.50,
+            pos,
+            false,
+        );
+        assert_eq!(a_abut.selection.seam, None);
+        a4_assert_blocked(
+            resolve_delete_for(&t_abut, &a_abut, true, true, i18n::Language::English),
+            "Select one seam in the seam list to delete it",
+        );
+        assert_eq!(
+            unique_seam_at_boundary(&t_abut, &host_e2, 0.25).as_deref(),
+            Some("seam_lo")
+        );
+        assert_eq!(
+            unique_seam_at_boundary(&t_abut, &host_e2, 0.75).as_deref(),
+            Some("seam_hi")
+        );
+
+        // 16b: Hybrid [0, 1] + [0.45, 0.55] on host.edge_1.
+        let host_e1 = a4_bref("host", "edge_1", [0.0, 1.0]);
+        let mut a_hyb = AuthoringUi {
+            tool: Tool::Edit,
+            ..Default::default()
+        };
+        pick_sewing_boundary_in(
+            &t,
+            &garment,
+            &garment.initial_state.x,
+            &mut a_hyb,
+            &mut status,
+            i18n::Language::English,
+            host_e1.clone(),
+            0.20,
+            pos,
+            false,
+        );
+        assert_eq!(a_hyb.selection.seam.as_deref(), Some("seam_full"));
+        assert!(matches!(
+            resolve_delete_for(&t, &a_hyb, true, true, i18n::Language::English),
+            DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == "seam_full")
+        ));
+        let mut a_hyb_ctx = AuthoringUi::default();
+        assert!(apply_board_context_menu_hit(
+            &t,
+            &mut a_hyb_ctx,
+            0,
+            &Part::Edge(0),
+            0.20,
+            pos,
+            false
+        ));
+        assert_eq!(a_hyb_ctx.selection.seam.as_deref(), Some("seam_full"));
+
+        pick_sewing_boundary_in(
+            &t,
+            &garment,
+            &garment.initial_state.x,
+            &mut a_hyb,
+            &mut status,
+            i18n::Language::English,
+            host_e1,
+            0.50,
+            pos,
+            false,
+        );
+        assert_eq!(a_hyb.selection.seam, None);
+        a4_assert_blocked(
+            resolve_delete_for(&t, &a_hyb, true, true, i18n::Language::English),
+            "Select one seam in the seam list to delete it",
+        );
+        let mut a_hyb_ctx2 = AuthoringUi::default();
+        assert!(apply_board_context_menu_hit(
+            &t,
+            &mut a_hyb_ctx2,
+            0,
+            &Part::Edge(0),
+            0.50,
+            pos,
+            false
+        ));
+        assert_eq!(a_hyb_ctx2.selection.seam, None);
     }
 }
