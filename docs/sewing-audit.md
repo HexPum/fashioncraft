@@ -139,11 +139,13 @@ unshifted seam cycles over distinct boundaries on non-sliver stretches (applying
 the same `> 10 µm` / full-edge non-sliver filter as Rule 3 so sub-10 µm
 transition-point overlaps do not emit false cycle advisories) are allowed and
 emit one deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings`
-(omitted from JSON when empty) without flipping `valid`. Step 2 computes Part (b)
-1D multi-layer contact exclusions, unified 0D+1D `PointKey` union-find exclusions
-(`CompiledGarment::extra_seam_exclusions`), per-seam sub-interval
+(omitted from JSON when empty) without flipping `valid`. Multi-layer contact
+exclusions are exposed through `CompiledGarment::contact_exclusions()` (chaining
+direct seam exclusions with `CompiledGarment::extra_seam_exclusions` from Part (b)
+1D co-refinement and the unified 0D+1D `PointKey` union-find, with
+`junction_vertices` empty until Front 2 lands), alongside per-seam sub-interval
 `CompiledSeam.weld_pairs` (skipping closed `>= 3`-layer stretches and isolated
-torn endpoints on multi-layer seams while keeping 2-layer seams at `None`), and
+torn endpoints on multi-layer seams while keeping 2-layer seams at `None`) and
 active closed-cycle warnings on `CompiledGarment.warnings`. `src/weld.rs`
 consumes `CompiledSeam::weld_pairs()` so 2-layer stretches weld cleanly while
 `>= 3`-layer stretches stay unwelded and add no non-manifold edges (non-manifold
@@ -152,7 +154,14 @@ remain unchanged: a sewn internal line gives a two-sided edge with 3–4 inciden
 faces, and multi-piece corners with very short unsewn mesh edges can give edges
 with 3–4 incident faces), and `garment::spec_json_import` separates positive-area
 coplanar overlaps within multi-layer stacks in `Panel.placement.translation`
-(`ImportOptions.separate_coplanar_stacks_m`, default `0.004` m).
+(`ImportOptions.separate_coplanar_stacks_m`, default `0.004` m, `0.0` disables,
+leaving `Mesh.uv` and non-multi-layer imports untouched). Agent `sew` keeps
+`stack: false` by default (requiring `stack: true` to overlap an existing seam),
+the desktop UI leaves `selection.seam` unset on stacked boundaries so `Delete`
+blocks instead of silently deleting the first seam (with `+ Add layer` and
+`Shift+click` in `Tool::Sew` for adding layers; extended 2D visuals remain
+deferred), and `.fcraft` stays `format_version: 1` / `min_reader_version: 1`
+with stale-cache invalidation when a layer is added or removed.
 
 ## Implementation and validation
 

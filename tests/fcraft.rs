@@ -1708,3 +1708,418 @@ fn the_archive_holds_no_host_name() {
         }
     }
 }
+
+fn synthetic_three_layer_project(dir: &Path, with_third_layer: bool) -> FittingProject {
+    use fashioncraft::{
+        authoring::{self, Command},
+        garment::{
+            meshing::MeshingSettings,
+            seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
+            template::Placement,
+        },
+    };
+    use glam::{DVec2, DVec3};
+
+    let mut t = GarmentTemplate::two_panel_demo();
+    t.version = 2;
+    t.name = "synthetic-three-layer".into();
+    t.panels.clear();
+    t.seams.clear();
+    let fabric = t.fabrics[0].id.clone();
+
+    let specs = [
+        ("waistband", 0.30, 0.08, DVec3::new(-0.15, 1.35, 0.25)),
+        ("skirt", 0.30, 0.16, DVec3::new(-0.15, 1.26, 0.26)),
+        ("pleat", 0.15, 0.12, DVec3::new(-0.09, 1.26, 0.27)),
+    ];
+    for (i, (name, w, h, pos)) in specs.into_iter().enumerate() {
+        let edit = authoring::apply(
+            &t,
+            Command::Polygon {
+                points: vec![
+                    DVec2::new(0.0, 0.0),
+                    DVec2::new(w, 0.0),
+                    DVec2::new(w, h),
+                    DVec2::new(0.0, h),
+                ],
+                tangents: vec![],
+                meshing: MeshingSettings {
+                    target_edge_m: 0.05,
+                    ..MeshingSettings::default()
+                },
+                fabric: fabric.clone(),
+                replace: false,
+            },
+        )
+        .unwrap();
+        t = edit.template;
+        let panel = t.panels.last_mut().unwrap();
+        panel.id = name.into();
+        panel.name = name.into();
+        panel.layout_2d = Some(DVec2::new(i as f64 * 0.45, 0.0));
+        panel.placement = Placement {
+            translation: pos,
+            rotation_degrees: DVec3::ZERO,
+        };
+    }
+
+    let bref = |panel: &str, edge: &str, range: [f64; 2]| BoundaryRef {
+        panel: panel.into(),
+        side: Side::Top,
+        edge: Some(edge.into()),
+        range,
+        reversed: false,
+    };
+
+    t.seams.push(SeamSpec {
+        id: "seam_skirt".into(),
+        a: bref("waistband", "edge_3", [0.0, 1.0]),
+        a_tail: vec![],
+        b: bref("skirt", "edge_1", [0.0, 1.0]),
+        b_tail: vec![],
+        reverse_b: true,
+        allow_ease: false,
+        notches: vec![],
+        stiffness: DEFAULT_SEAM_STIFFNESS,
+    });
+    if with_third_layer {
+        t.seams.push(SeamSpec {
+            id: "seam_pleat".into(),
+            a: bref("waistband", "edge_3", [0.2, 0.7]),
+            a_tail: vec![],
+            b: bref("pleat", "edge_1", [0.0, 1.0]),
+            b_tail: vec![],
+            reverse_b: true,
+            allow_ease: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+        });
+    }
+
+    let mut p = FittingProject::basic(
+        fashioncraft::garment::presets::GarmentKind::Tshirt,
+        0,
+        avatar_in(dir),
+    );
+    p.template = t;
+    p
+}
+
+#[test]
+fn multilayer_three_layer_fcraft_round_trips_and_invalidates_stale_cache() {
+    use fashioncraft::vbd::{VbdSettings, VbdSolver};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut p3 = synthetic_three_layer_project(dir.path(), true);
+
+    // Compile the 3-layer project, confirm multi-layer exclusions/weld_pairs, and step CPU VBD
+    // to produce a genuine draped state cache.
+    let scene3 = p3.compile().unwrap();
+    assert!(
+        !scene3.garment.extra_seam_exclusions.is_empty(),
+        "3-layer stack must produce compiler-owned extra seam exclusions"
+    );
+    assert!(
+        scene3.garment.seams[0].weld_pairs.is_some(),
+        "partial 3rd layer must produce sub-interval weld_pairs on host seam"
+    );
+    let expected_sig_3 = fitting::mesh_signature(&p3.template, &scene3.garment).unwrap();
+
+    let settings = VbdSettings {
+        iterations: 8,
+        ..VbdSettings::default()
+    };
+    let mut solver = VbdSolver::new(
+        scene3.garment.clone(),
+        Some(&scene3.collider.surface),
+        &scene3.state,
+    )
+    .unwrap();
+    let mut draped3 = scene3.state.clone();
+    for _ in 0..2 {
+        solver.step(&mut draped3, &settings, None).unwrap();
+    }
+    p3.state = Some(draped3.clone());
+    p3.simulation = Some(settings.clone());
+
+    // Save 3-layer .fcraft archive and inspect manifest, project.json, and cache layout.
+    let file3 = dir.path().join("three-layer.fcraft");
+    p3.save(&file3).unwrap();
+    assert_no_legacy_bytes(&file3);
+    let bytes3 = fs::read(&file3).unwrap();
+    assert_eq!(&bytes3[30..38], b"mimetype");
+    assert_eq!(&bytes3[38..70], fcraft::MIMETYPE.as_bytes());
+
+    let raw3 = entries(&bytes3);
+    let manifest3: serde_json::Value =
+        serde_json::from_slice(&raw3.iter().find(|(n, _)| n == "manifest.json").unwrap().1)
+            .unwrap();
+    assert_eq!(manifest3["format"], "fashioncraft-project");
+    assert_eq!(manifest3["format_version"], 1);
+    assert_eq!(manifest3["min_reader_version"], 1);
+
+    let project_json3: serde_json::Value =
+        serde_json::from_slice(&raw3.iter().find(|(n, _)| n == "project.json").unwrap().1).unwrap();
+    assert!(project_json3["state"].is_null());
+    assert!(project_json3["mesh_signature"].is_null());
+    assert_eq!(project_json3["template"]["format"], TEMPLATE_FORMAT);
+    assert_eq!(project_json3["template"]["version"], 2);
+    assert_eq!(
+        project_json3["template"]["seams"].as_array().unwrap().len(),
+        2
+    );
+
+    let state_json3: serde_json::Value = serde_json::from_slice(
+        &raw3
+            .iter()
+            .find(|(n, _)| n == "cache/state.json")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(state_json3["mesh_signature"], expected_sig_3);
+    let triangles_entry = &raw3
+        .iter()
+        .find(|(n, _)| n == "cache/triangles.u32")
+        .unwrap()
+        .1;
+    assert_eq!(
+        triangles_entry.len(),
+        scene3.garment.mesh.triangles.len() * 3 * 4
+    );
+
+    // Reload and verify exact project.json round-trip, mesh_signature match, and bit-identical
+    // retained drape cache plus identical multi-layer exclusions/weld_pairs.
+    let (loaded3, warnings3) = load_with_warnings(&file3).unwrap();
+    assert!(warnings3.is_empty(), "{warnings3:?}");
+    assert_eq!(comparable(p3.clone()), comparable(loaded3.clone()));
+    assert_eq!(
+        loaded3.mesh_signature.as_deref(),
+        Some(expected_sig_3.as_str())
+    );
+    let bits = |v: &[glam::DVec3]| -> Vec<u64> {
+        v.iter()
+            .flat_map(|q| q.to_array())
+            .map(f64::to_bits)
+            .collect()
+    };
+    let loaded_state3 = loaded3.state.as_ref().expect("cached 3-layer state kept");
+    assert_eq!(loaded_state3.time.to_bits(), draped3.time.to_bits());
+    assert_eq!(bits(&loaded_state3.x), bits(&draped3.x));
+    assert_eq!(bits(&loaded_state3.v), bits(&draped3.v));
+
+    let recompiled3 = loaded3.compile().unwrap();
+    assert_eq!(bits(&recompiled3.state.x), bits(&draped3.x));
+    assert_eq!(
+        recompiled3.garment.contact_exclusions().collect::<Vec<_>>(),
+        scene3.garment.contact_exclusions().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        recompiled3.garment.extra_seam_exclusions,
+        scene3.garment.extra_seam_exclusions
+    );
+    assert_eq!(
+        recompiled3.garment.seams[0].weld_pairs,
+        scene3.garment.seams[0].weld_pairs
+    );
+
+    // Re-saving the reloaded 3-layer project produces byte-identical .fcraft bytes, and loose JSON
+    // conversion keeps the exact same project and cached drape.
+    let again3 = dir.path().join("three-layer-again.fcraft");
+    loaded3.save(&again3).unwrap();
+    assert_eq!(fs::read(&again3).unwrap(), bytes3);
+
+    let loose3 = dir.path().join("three-layer.json");
+    loaded3.save(&loose3).unwrap();
+    let back_loose = load(&loose3).unwrap();
+    assert_eq!(comparable(back_loose.clone()), comparable(p3.clone()));
+    assert_eq!(
+        bits(&back_loose.compile().unwrap().state.x),
+        bits(&draped3.x)
+    );
+
+    let expected_warning = "The saved drape was dropped (it was made for a different pattern or mesh); simulate again.";
+
+    // Case A: removing the 3rd layer from project.json invalidates the 3-layer cache with the
+    // agreed non-fatal warning while still opening and compiling cleanly as a 2-layer garment.
+    let mut removed_layer = raw3.clone();
+    edit_json(&mut removed_layer, "project.json", |v| {
+        let seams = v["template"]["seams"].as_array_mut().unwrap();
+        seams.retain(|s| s["id"] != "seam_pleat");
+    });
+    rehash(&mut removed_layer);
+    let opened_removed = open_bytes(dir.path(), &build(&removed_layer)).unwrap();
+    assert!(
+        opened_removed.project.state.is_none(),
+        "removing 3rd layer must invalidate stale 3-layer cache"
+    );
+    assert_eq!(opened_removed.warnings, vec![expected_warning]);
+    let scene_after_remove = opened_removed.project.compile().unwrap();
+    assert!(scene_after_remove.garment.extra_seam_exclusions.is_empty());
+    let sig_2 = fitting::mesh_signature(
+        &opened_removed.project.template,
+        &scene_after_remove.garment,
+    )
+    .unwrap();
+    assert_ne!(sig_2, expected_sig_3);
+
+    // Case B: adding the 3rd layer to a 2-layer project.json invalidates the 2-layer cache with
+    // the same agreed warning and compiles cleanly as a 3-layer garment.
+    let mut p2 = synthetic_three_layer_project(dir.path(), false);
+    let scene2 = p2.compile().unwrap();
+    assert!(scene2.garment.extra_seam_exclusions.is_empty());
+    let mut solver2 = VbdSolver::new(
+        scene2.garment.clone(),
+        Some(&scene2.collider.surface),
+        &scene2.state,
+    )
+    .unwrap();
+    let mut draped2 = scene2.state.clone();
+    solver2.step(&mut draped2, &settings, None).unwrap();
+    p2.state = Some(draped2);
+    let file2 = dir.path().join("two-layer.fcraft");
+    p2.save(&file2).unwrap();
+    let (loaded2, warnings2) = load_with_warnings(&file2).unwrap();
+    assert!(warnings2.is_empty(), "{warnings2:?}");
+    assert!(loaded2.state.is_some());
+
+    let third_seam_json = project_json3["template"]["seams"][1].clone();
+    let mut added_layer = entries(&fs::read(&file2).unwrap());
+    edit_json(&mut added_layer, "project.json", |v| {
+        v["template"]["seams"]
+            .as_array_mut()
+            .unwrap()
+            .push(third_seam_json);
+    });
+    rehash(&mut added_layer);
+    let opened_added = open_bytes(dir.path(), &build(&added_layer)).unwrap();
+    assert!(
+        opened_added.project.state.is_none(),
+        "adding 3rd layer must invalidate stale 2-layer cache"
+    );
+    assert_eq!(opened_added.warnings, vec![expected_warning]);
+    let scene_after_add = opened_added.project.compile().unwrap();
+    assert!(!scene_after_add.garment.extra_seam_exclusions.is_empty());
+}
+
+#[test]
+fn two_layer_projects_keep_identical_fcraft_bytes_and_format_v1() {
+    use fashioncraft::authoring::{self, Command, History};
+
+    let dir = tempfile::tempdir().unwrap();
+    let avatar = avatar_in(dir.path());
+
+    // 1. Existing two-layer examples save deterministically as format_version 1 /
+    //    min_reader_version 1 with zero extra_seam_exclusions and identical re-saved bytes.
+    let mut two_layer_templates: Vec<(String, GarmentTemplate)> =
+        vec![("two-panel-demo".into(), GarmentTemplate::two_panel_demo())];
+    for name in [
+        "two-panel",
+        "local-ease",
+        "tshirt",
+        "dress",
+        "curved-panels",
+        "partial-chain",
+    ] {
+        let path = manifest_dir()
+            .join("examples/templates")
+            .join(format!("{name}.json"));
+        let template: GarmentTemplate =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        two_layer_templates.push((name.into(), template));
+    }
+
+    for (name, template) in two_layer_templates {
+        let mut p = FittingProject::basic(
+            fashioncraft::garment::presets::GarmentKind::Tshirt,
+            0,
+            avatar.clone(),
+        );
+        p.template = template;
+        let scene = p.compile().unwrap();
+        assert!(
+            scene.garment.extra_seam_exclusions.is_empty(),
+            "{name}: 2-layer template must have no extra seam exclusions"
+        );
+        assert!(
+            scene.garment.seams.iter().all(|s| s.weld_pairs.is_none()),
+            "{name}: 2-layer template must keep weld_pairs == None"
+        );
+        p.state = Some(scene.state);
+
+        let f1 = dir.path().join(format!("{name}-1.fcraft"));
+        let f2 = dir.path().join(format!("{name}-2.fcraft"));
+        p.save(&f1).unwrap();
+        let b1 = fs::read(&f1).unwrap();
+        let raw = entries(&b1);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&raw.iter().find(|(n, _)| n == "manifest.json").unwrap().1)
+                .unwrap();
+        assert_eq!(manifest["format_version"], 1, "{name}");
+        assert_eq!(manifest["min_reader_version"], 1, "{name}");
+
+        let (reopened, warnings) = load_with_warnings(&f1).unwrap();
+        assert!(warnings.is_empty(), "{name}: {warnings:?}");
+        reopened.save(&f2).unwrap();
+        assert_eq!(
+            fs::read(&f2).unwrap(),
+            b1,
+            "{name}: reopened 2-layer .fcraft must re-save to identical bytes"
+        );
+    }
+
+    // 2. Adding a 3rd layer and removing/undoing it restores byte-identical 2-layer .fcraft bytes.
+    let mut base = synthetic_three_layer_project(dir.path(), false);
+    let base_scene = base.compile().unwrap();
+    base.state = Some(base_scene.state.clone());
+    let f_before = dir.path().join("before-third.fcraft");
+    base.save(&f_before).unwrap();
+    let bytes_before = fs::read(&f_before).unwrap();
+
+    let mut history = History::default();
+    let third_seam = synthetic_three_layer_project(dir.path(), true)
+        .template
+        .seams
+        .pop()
+        .unwrap();
+    history.record(base.template.clone());
+    let added = authoring::apply(
+        &base.template,
+        Command::Sew {
+            a: third_seam.a,
+            b: third_seam.b,
+            reverse: third_seam.reverse_b,
+            ease: third_seam.allow_ease,
+        },
+    )
+    .unwrap();
+    let added_seam_id = added.template.seams.last().unwrap().id.clone();
+    assert!(
+        !added.garment.extra_seam_exclusions.is_empty(),
+        "3rd layer must activate multi-layer compilation"
+    );
+
+    // Explicit RemoveSeam path.
+    let removed = authoring::apply(
+        &added.template,
+        Command::RemoveSeam {
+            seam: added_seam_id,
+        },
+    )
+    .unwrap();
+    let mut after_remove = base.clone();
+    after_remove.template = removed.template;
+    after_remove.state = Some(base_scene.state.clone());
+    let f_remove = dir.path().join("after-remove.fcraft");
+    after_remove.save(&f_remove).unwrap();
+    assert_eq!(fs::read(&f_remove).unwrap(), bytes_before);
+
+    // History undo path.
+    let undone = history.restore(&added.template, false).unwrap();
+    let mut after_undo = base.clone();
+    after_undo.template = undone.template;
+    after_undo.state = Some(base_scene.state);
+    let f_undo = dir.path().join("after-undo.fcraft");
+    after_undo.save(&f_undo).unwrap();
+    assert_eq!(fs::read(&f_undo).unwrap(), bytes_before);
+}
