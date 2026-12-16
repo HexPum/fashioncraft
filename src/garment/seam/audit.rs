@@ -335,11 +335,9 @@ fn audit_against_garment(
             let lengths = [a.length, b.length];
             item.lengths_m = Some(lengths);
             item.difference_m = Some(lengths[1] - lengths[0]);
-            if let Err(e) = CompiledSeam::compile_until_ref(spec, &a, &b, 1., &[]) {
+            if is_active && let Err(e) = CompiledSeam::compile_until_ref(spec, &a, &b, 1., &[]) {
                 item.errors.push(diagnostic("invalid_correspondence", e));
-                if is_active {
-                    active_compile_would_fail = true;
-                }
+                active_compile_would_fail = true;
             }
             // Inspect the same correspondence even when explicit easing is
             // missing. This local copy never changes the authored seam policy.

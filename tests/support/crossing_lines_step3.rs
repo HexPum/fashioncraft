@@ -7436,3 +7436,590 @@ fn b3c_quad_arrangement_canonical_under_line_order_and_reversal() {
         assert_eq!(baseline.junction_vertices, other.junction_vertices);
     }
 }
+
+// =========================================================================
+// Step 3 second correction regressions (review-v029-b3c.md):
+// Blocking 1 (Probe C 360-angle sweep), Medium 2 (Probe A1 underflow +
+// Probe B 1e-15 reflex-dent sweep), Medium 3 (audit parity for suppressed,
+// unzipped, and deactivated seams after OGC retry).
+// =========================================================================
+
+#[test]
+fn b3d_blocking1_probe_c_360_angle_sweep_splits_encroached_boundary() {
+    let mat = Material::default();
+    let ms = MeshingSettings::default(); // min_angle_degrees = 25.0
+    let mut bad_angles: Vec<String> = Vec::new();
+    let mut worst_min_angle = f64::INFINITY;
+
+    for deg_idx in 0..360usize {
+        let theta = (0.5 + 0.24 * (deg_idx as f64)).to_radians();
+        let (s, c) = theta.sin_cos();
+        let dir = DVec2::new(c, s);
+        let in_n = DVec2::new(-s, c);
+        let a = DVec2::ZERO;
+        let b = dir * 0.023;
+        let p2 = dir * 0.30;
+        let p3 = p2 + in_n * 0.30;
+        let p4 = a + in_n * 0.30;
+        let mid = 0.5 * (a + b);
+        let r = 0.5 * 0.023;
+        let phi = 16.0_f64.to_radians();
+        let ulp_steps = (deg_idx % 7) as i32 - 2;
+        let r_adj = r * (1.0 + (ulp_steps as f64) * f64::EPSILON);
+        let p_pt = mid + (dir * phi.cos() + in_n * phi.sin()) * r_adj;
+        let q_top = p_pt + in_n * 0.05;
+        let l_hit = a + in_n * (q_top - a).dot(in_n);
+
+        let poly = PolygonPattern {
+            points: vec![a, b, p2, p3, p4],
+            edges: vec!["ab".into(), "b2".into(), "r".into(), "t".into(), "l".into()],
+            subdivisions: 0,
+            meshing: Some(ms.clone()),
+            curves: BTreeMap::new(),
+            holes: vec![],
+            lines: vec![
+                InternalLine {
+                    id: "stub".into(),
+                    points: vec![p_pt, q_top],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+                InternalLine {
+                    id: "tie".into(),
+                    points: vec![l_hit, q_top],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+            ],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+
+        assert_eq!(poly.domain_validation_kind().unwrap(), "arranged");
+        let built = poly
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("Probe C deg_idx={deg_idx} failed: {e}"));
+        let q = fashioncraft::garment::meshing::quality(&built.mesh.triangles, &ms);
+        worst_min_angle = worst_min_angle.min(q.min_metric_angle_degrees);
+        if q.min_metric_angle_degrees < 24.9 {
+            bad_angles.push(format!(
+                "deg_idx={deg_idx} (ulp={ulp_steps}): min_angle={:.4} deg, ab_len={}",
+                q.min_metric_angle_degrees,
+                built.boundaries["ab"].len()
+            ));
+        }
+        assert!(
+            q.max_metric_triangle_area <= 3.0_f64.sqrt() / 4.0 * (1.0 + 1e-6),
+            "Probe C deg_idx={deg_idx} exceeded max metric area: {}",
+            q.max_metric_triangle_area
+        );
+        if matches!(deg_idx, 37 | 121 | 135 | 156 | 205) {
+            assert!(
+                built.boundaries["ab"].len() > 2,
+                "Probe C deg_idx={deg_idx}: encroached boundary 'ab' must be split (got len {})",
+                built.boundaries["ab"].len()
+            );
+            let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+            let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+            OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+                .unwrap_or_else(|e| panic!("Probe C deg_idx={deg_idx} OGC failed: {e}"));
+        }
+    }
+
+    assert!(
+        bad_angles.is_empty(),
+        "Probe C 360-angle sweep left sub-25° triangles inside cloth (worst={worst_min_angle:.4}°):\n{}",
+        bad_angles.join("\n")
+    );
+}
+
+#[test]
+fn b3d_medium2_probe_a1_underflow_and_probe_b_1e15_dent_sweep() {
+    let mat = Material::default();
+    let ms = MeshingSettings::default();
+
+    // 1. Probe A1-e-30: midpoint of `stem` has raw x = 1.0e-43 in metric space (< MIN_ALLOWED_VALUE).
+    // With underflow mitigation, `stem` must split cleanly instead of silently leaving a 9.09° triangle.
+    {
+        let poly = PolygonPattern {
+            points: vec![
+                DVec2::new(-0.15, 0.0),
+                DVec2::new(0.15, 0.0),
+                DVec2::new(0.15, 0.15),
+                DVec2::new(-0.15, 0.15),
+            ],
+            edges: vec!["bottom".into(), "right".into(), "top".into(), "left".into()],
+            subdivisions: 0,
+            meshing: Some(ms.clone()),
+            curves: BTreeMap::new(),
+            holes: vec![],
+            lines: vec![
+                InternalLine {
+                    id: "stem".into(),
+                    points: vec![
+                        DVec2::new(-2.5e-30, 0.05),
+                        DVec2::new(2.5e-30 + 5e-45, 0.075),
+                    ],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+                InternalLine {
+                    id: "base".into(),
+                    points: vec![DVec2::new(-0.10, 0.05), DVec2::new(-2.5e-30, 0.05)],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+                InternalLine {
+                    id: "stub".into(),
+                    points: vec![DVec2::new(0.002, 0.0625), DVec2::new(0.10, 0.0625)],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+            ],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+        assert_eq!(poly.domain_validation_kind().unwrap(), "arranged");
+        let built = poly
+            .build(&mat)
+            .expect("Probe A1-e-30 must recover via underflow mitigation and build cleanly");
+        assert!(
+            built.boundaries["stem"].len() > 2,
+            "Probe A1-e-30 encroached `stem` must be split (got len {})",
+            built.boundaries["stem"].len()
+        );
+        let q = fashioncraft::garment::meshing::quality(&built.mesh.triangles, &ms);
+        assert!(
+            q.min_metric_angle_degrees >= 24.9,
+            "Probe A1-e-30 left sub-25° triangle inside cloth: {:.4}°",
+            q.min_metric_angle_degrees
+        );
+        assert!(
+            q.max_metric_triangle_area <= 3.0_f64.sqrt() / 4.0 * (1.0 + 1e-6),
+            "Probe A1-e-30 exceeded max metric area: {}",
+            q.max_metric_triangle_area
+        );
+        let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+        let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+        OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+            .expect("Probe A1-e-30 OGC validation must succeed");
+    }
+
+    // 2. Probe A1-e-44: sub-MIN_ALLOWED_VALUE input vertices return a clean meshing error.
+    {
+        let poly = PolygonPattern {
+            points: vec![
+                DVec2::new(-0.15, 0.0),
+                DVec2::new(0.15, 0.0),
+                DVec2::new(0.15, 0.15),
+                DVec2::new(-0.15, 0.15),
+            ],
+            edges: vec!["bottom".into(), "right".into(), "top".into(), "left".into()],
+            subdivisions: 0,
+            meshing: Some(ms.clone()),
+            curves: BTreeMap::new(),
+            holes: vec![],
+            lines: vec![
+                InternalLine {
+                    id: "stem".into(),
+                    points: vec![DVec2::new(-2.5e-44, 0.05), DVec2::new(2.5e-44, 0.075)],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+                InternalLine {
+                    id: "base".into(),
+                    points: vec![DVec2::new(-0.10, 0.05), DVec2::new(-2.5e-44, 0.05)],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+            ],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+        assert!(
+            poly.build(&mat).is_err(),
+            "Probe A1-e-44 must return a clean error rather than panicking"
+        );
+    }
+
+    // 3. Probe B: 40-angle reflex-dent `1e-15..5e-15` sweep without acute corners.
+    for idx in 0..40usize {
+        let theta = (1.3 + 4.37 * (idx as f64)).to_radians();
+        let (s, c) = theta.sin_cos();
+        let dir = DVec2::new(c, s);
+        let in_n = DVec2::new(-s, c);
+        let dent = (1.0 + (idx % 5) as f64) * 1e-15;
+        let a = DVec2::ZERO;
+        let d_pt = dir * 0.15 + in_n * dent; // shallow inward reflex dent (~1e-15..5e-15 m)
+        let b = dir * 0.30;
+        let p2 = b + in_n * 0.30;
+        let p3 = a + in_n * 0.30;
+
+        let mid_l = a + in_n * 0.15;
+        let mid_r = b + in_n * 0.15;
+        let encroacher_a = dir * 0.15 + in_n * 0.004;
+        let encroacher_b = dir * 0.15 + in_n * 0.15;
+
+        let poly = PolygonPattern {
+            points: vec![a, d_pt, b, p2, p3],
+            edges: vec![
+                "bot_l".into(),
+                "bot_r".into(),
+                "right".into(),
+                "top".into(),
+                "left".into(),
+            ],
+            subdivisions: 0,
+            meshing: Some(ms.clone()),
+            curves: BTreeMap::new(),
+            holes: vec![],
+            lines: vec![
+                InternalLine {
+                    id: "horiz".into(),
+                    points: vec![mid_l, mid_r],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+                InternalLine {
+                    id: "encroach".into(),
+                    points: vec![encroacher_a, encroacher_b],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                },
+            ],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+        assert_eq!(poly.domain_validation_kind().unwrap(), "arranged");
+        let built = poly
+            .build(&mat)
+            .unwrap_or_else(|e| panic!("Probe B idx={idx} (dent={dent:.1e}) failed: {e}"));
+        let q = fashioncraft::garment::meshing::quality(&built.mesh.triangles, &ms);
+        assert!(
+            q.min_metric_angle_degrees >= 24.9,
+            "Probe B idx={idx} (dent={dent:.1e}) dropped below 25°: {:.4}°",
+            q.min_metric_angle_degrees
+        );
+        assert!(
+            q.max_metric_triangle_area <= 3.0_f64.sqrt() / 4.0 * (1.0 + 1e-6),
+            "Probe B idx={idx} exceeded max metric area: {}",
+            q.max_metric_triangle_area
+        );
+        let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+        let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+        OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+            .unwrap_or_else(|e| panic!("Probe B idx={idx} OGC failed: {e}"));
+    }
+}
+
+#[test]
+fn b3d_medium3_audit_parity_suppressed_unzipped_and_deactivated_seams() {
+    let ms = MeshingSettings {
+        target_edge_m: 0.025,
+        ..Default::default()
+    };
+
+    let build_1a = || {
+        let mut t = base_v2_template();
+        let fabric = t.fabrics[0].id.clone();
+        let mut p_rescue = rect_poly_std(0.20, 0.20, ms.clone());
+        p_rescue.lines.push(iline(
+            "l1",
+            &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+            false,
+        ));
+        p_rescue
+            .lines
+            .push(iline("l2", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+        let mut p_mate2 = rect_poly_std(0.20, 0.20, ms.clone());
+        p_mate2
+            .lines
+            .push(iline("mate2", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+        t.panels.push(poly_panel(
+            "p_rescue",
+            &fabric,
+            0.20,
+            0.20,
+            p_rescue,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.panels.push(poly_panel(
+            "p_mate2",
+            &fabric,
+            0.20,
+            0.20,
+            p_mate2,
+            DVec3::new(0.25, 0.0, 0.0),
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.seams.push(SeamSpec {
+            id: "s_l2".into(),
+            a: edge_ref("p_rescue", "l2", [0.0, 1.0], false),
+            b: edge_ref("p_mate2", "mate2", [0.0, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            stiffness: 10_000.0,
+            allow_ease: false,
+            notches: vec![],
+        });
+        t
+    };
+
+    // Baseline active 1A: Pass-2 retry (`jv == 0`), equal lengths (`0.0499995` m each).
+    let active_1a = build_1a();
+    let active_compiled = active_1a.compile().expect("active 1A compiles via Pass 2");
+    assert!(active_compiled.junction_vertices.is_empty());
+    let active_report = audit::report(&active_1a).expect("active 1A audit Ok");
+    assert!(active_report.valid);
+    let legacy_l2_len = active_report.seams[0].lengths_m.unwrap()[0];
+
+    // 1. Reproducer 1A with SeamZipper { closed: 0.0 } -> compile keeps Pass 1 (`jv == 1`),
+    // audit must also return valid == true on Pass 1 without triggering Pass-2 retry differently.
+    {
+        let mut t = build_1a();
+        t.seam_zippers.insert(
+            "s_l2".into(),
+            SeamZipper {
+                closed: 0.0,
+                width_m: 0.01,
+            },
+        );
+        let compiled = t.compile().expect("1A closed=0.0 compiles on Pass 1");
+        assert_eq!(compiled.junction_vertices.len(), 1);
+        let report = audit::report(&t).expect("1A closed=0.0 audit Ok");
+        assert!(
+            report.valid,
+            "1A closed=0.0 audit.valid must match compile().is_ok(): {:?}",
+            report.seams
+        );
+        let pass1_l2_len = report.seams[0].lengths_m.unwrap()[0];
+        assert!(
+            (pass1_l2_len - legacy_l2_len).abs() > 1e-7,
+            "1A closed=0.0 audit must stay on Pass-1 arranged mesh (got {pass1_l2_len} vs legacy {legacy_l2_len})"
+        );
+    }
+
+    // 2. Reproducer 1A with SeamZipper { closed: 0.01 } -> active seam triggers Pass 2 (`jv == 0`).
+    {
+        let mut t = build_1a();
+        t.seam_zippers.insert(
+            "s_l2".into(),
+            SeamZipper {
+                closed: 0.01,
+                width_m: 0.01,
+            },
+        );
+        let compiled = t.compile().expect("1A closed=0.01 compiles via Pass 2");
+        assert!(compiled.junction_vertices.is_empty());
+        let report = audit::report(&t).expect("1A closed=0.01 audit Ok");
+        assert!(report.valid);
+        let got_l2_len = report.seams[0].lengths_m.unwrap()[0];
+        assert!(
+            (got_l2_len - legacy_l2_len).abs() < 1e-12,
+            "1A closed=0.01 audit must retry Pass 2 matching compile"
+        );
+    }
+
+    // 3. Reproducer 1A with s_l2 in inactive_seams -> Pass 1 (`jv == 1`) in both compile and audit.
+    {
+        let mut t = build_1a();
+        t.inactive_seams.insert("s_l2".into());
+        let compiled = t.compile().expect("1A inactive compiles on Pass 1");
+        assert_eq!(compiled.junction_vertices.len(), 1);
+        let report = audit::report(&t).expect("1A inactive audit Ok");
+        assert!(
+            report.valid,
+            "1A inactive audit.valid must match compile().is_ok(): {:?}",
+            report.seams
+        );
+        let pass1_l2_len = report.seams[0].lengths_m.unwrap()[0];
+        assert!(
+            (pass1_l2_len - legacy_l2_len).abs() > 1e-7,
+            "1A inactive audit must stay on Pass-1 arranged mesh"
+        );
+    }
+
+    // 4. Reproducer 1A with p_mate2 deactivated (sewing: true) -> Pass 1 (`jv == 1`) in both.
+    {
+        let mut geom = build_1a();
+        geom.seams.clear();
+        let geom_compiled = geom.compile().unwrap();
+        let (deact, _) = authoring::prepare_deactivate_edit(
+            &geom,
+            &geom_compiled,
+            &geom_compiled.initial_state,
+            &["p_mate2".to_string()],
+            true,
+            true,
+        )
+        .unwrap();
+        let mut t = build_1a();
+        t.deactivated_panels = deact.template.deactivated_panels;
+        let compiled = t
+            .compile()
+            .expect("1A deactivated(sewing=true) compiles on Pass 1");
+        assert_eq!(compiled.junction_vertices.len(), 1);
+        let report = audit::report(&t).expect("1A deactivated(sewing=true) audit Ok");
+        assert!(
+            report.valid,
+            "1A deactivated(sewing=true) audit.valid must match compile().is_ok(): {:?}",
+            report.seams
+        );
+        let pass1_l2_len = report.seams[0].lengths_m.unwrap()[0];
+        assert!(
+            (pass1_l2_len - legacy_l2_len).abs() > 1e-7,
+            "1A deactivated(sewing=true) audit must stay on Pass-1 arranged mesh"
+        );
+    }
+
+    // 5. Reproducer 1A with p_mate2 deactivated (sewing: false) -> seam stays active -> Pass 2 (`jv == 0`).
+    {
+        let mut geom = build_1a();
+        geom.seams.clear();
+        let geom_compiled = geom.compile().unwrap();
+        let (deact, _) = authoring::prepare_deactivate_edit(
+            &geom,
+            &geom_compiled,
+            &geom_compiled.initial_state,
+            &["p_mate2".to_string()],
+            true,
+            false,
+        )
+        .unwrap();
+        let mut t = build_1a();
+        t.deactivated_panels = deact.template.deactivated_panels;
+        let compiled = t
+            .compile()
+            .expect("1A deactivated(sewing=false) retries Pass 2");
+        assert!(compiled.junction_vertices.is_empty());
+        let report = audit::report(&t).expect("1A deactivated(sewing=false) audit Ok");
+        assert!(report.valid);
+        let got_l2_len = report.seams[0].lengths_m.unwrap()[0];
+        assert!(
+            (got_l2_len - legacy_l2_len).abs() < 1e-12,
+            "1A deactivated(sewing=false) audit must retry Pass 2 matching compile"
+        );
+    }
+
+    // 6. Reproducer 1B with SeamZipper { closed: 0.0 } on s2 -> ownership still active, so both
+    // compile and audit retry Pass 2 (`jv == 0`, valid == true).
+    // 7. Reproducer 1B with s2 in inactive_seams -> ownership suppressed, so both compile and
+    // audit stay on Pass 1 (`jv == 1`, valid == true, inactive_overlapping_ownership warning).
+    let build_1b = || {
+        let mut t = base_v2_template();
+        let fabric = t.fabrics[0].id.clone();
+        let mut p_rescue = rect_poly_std(0.20, 0.20, ms.clone());
+        p_rescue.lines.push(iline(
+            "l1",
+            &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+            false,
+        ));
+        p_rescue.lines.push(iline(
+            "l2",
+            &[(0.10, 0.1000005), (0.1000012, 0.1000005), (0.1000012, 0.15)],
+            false,
+        ));
+        let mut q_poly = rect_poly_std(
+            0.20,
+            0.20,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        q_poly.edges = vec!["bottom".into(), "right".into(), "top".into(), "left".into()];
+        t.panels.push(poly_panel(
+            "p_rescue",
+            &fabric,
+            0.20,
+            0.20,
+            p_rescue,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.panels.push(poly_panel(
+            "Q",
+            &fabric,
+            0.20,
+            0.20,
+            q_poly,
+            DVec3::new(0.25, 0.0, 0.0),
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.seams.push(SeamSpec {
+            id: "s1".into(),
+            a: edge_ref("p_rescue", "l1", [0.0, 1.0], false),
+            b: edge_ref("Q", "top", [0.0, 0.5], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            stiffness: 10_000.0,
+            allow_ease: true,
+            notches: vec![],
+        });
+        t.seams.push(SeamSpec {
+            id: "s2".into(),
+            a: edge_ref("p_rescue", "l2", [0.0, 1.0], false),
+            b: edge_ref("Q", "top", [0.5, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            stiffness: 10_000.0,
+            allow_ease: true,
+            notches: vec![],
+        });
+        t
+    };
+    {
+        let mut t = build_1b();
+        t.seam_zippers.insert(
+            "s2".into(),
+            SeamZipper {
+                closed: 0.0,
+                width_m: 0.01,
+            },
+        );
+        let compiled = t.compile().expect("1B closed=0.0 compiles via Pass 2");
+        assert!(compiled.junction_vertices.is_empty());
+        let report = audit::report(&t).expect("1B closed=0.0 audit Ok");
+        assert!(report.valid);
+    }
+    {
+        let mut t = build_1b();
+        t.inactive_seams.insert("s2".into());
+        let compiled = t.compile().expect("1B inactive s2 compiles on Pass 1");
+        assert!(!compiled.junction_vertices.is_empty());
+        let report = audit::report(&t).expect("1B inactive s2 audit Ok");
+        assert!(report.valid);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.code == "inactive_overlapping_ownership"),
+            "1B inactive s2 on Pass-1 arranged mesh must warn about inactive_overlapping_ownership"
+        );
+    }
+}

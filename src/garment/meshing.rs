@@ -713,6 +713,16 @@ fn assemble_atomic_chain(
     Ok(chain)
 }
 
+// The material-only Ruppert Delaunay refinement helpers below (`MaterialRefinementHint`,
+// `is_encroaching_edge`, `split_arrangement_constraint`, `refine_arrangement_material`) are
+// adapted from `spade` 2.15.1 (`src/delaunay_core/refinement.rs`: `RefinementHint`,
+// `is_encroaching_edge`, `resolve_encroachment`, `refine`), Copyright (c) 2017 The Spade
+// Developers, licensed under MIT OR Apache-2.0 (see `THIRD_PARTY_NOTICES.md`).
+// Adapted here for `triangulate_arrangement` to classify faces strictly by `outer` + `holes`
+// (ignoring open/closed internal lines), use an adaptive exact in-circle predicate, mitigate
+// coordinate underflow, and return explicit meshing errors instead of silently skipping splits.
+
+/// Adapted from `spade` 2.15.1 `RefinementHint` (`src/delaunay_core/refinement.rs`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MaterialRefinementHint {
     Ignore,
@@ -720,12 +730,151 @@ enum MaterialRefinementHint {
     MustRefine,
 }
 
+/// Adapted from `spade` 2.15.1 `is_encroaching_edge` (`src/delaunay_core/refinement.rs`).
 fn is_encroaching_edge(a: Point2<f64>, b: Point2<f64>, q: Point2<f64>) -> bool {
     let mid = Point2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
     let r2 = a.distance_2(b) * 0.25;
     q.distance_2(mid) < r2
 }
 
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let x = a + b;
+    let b_virt = x - a;
+    let a_virt = x - b_virt;
+    let b_err = b - b_virt;
+    let a_err = a - a_virt;
+    (a_err + b_err, x)
+}
+
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let err = a.mul_add(b, -p);
+    (err, p)
+}
+
+fn grow_expansion(e: &[f64], b: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(e.len() + 1);
+    let mut q = b;
+    for &ei in e {
+        let (h, new_q) = two_sum(q, ei);
+        if h != 0.0 {
+            out.push(h);
+        }
+        q = new_q;
+    }
+    if q != 0.0 || out.is_empty() {
+        out.push(q);
+    }
+    out
+}
+
+fn expansion_sum(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut acc = a.to_vec();
+    for &bi in b {
+        if bi != 0.0 {
+            acc = grow_expansion(&acc, bi);
+        }
+    }
+    acc
+}
+
+fn scale_expansion(e: &[f64], b: f64) -> Vec<f64> {
+    if b == 0.0 {
+        return vec![0.0];
+    }
+    let mut acc: Vec<f64> = Vec::with_capacity(e.len() * 2);
+    for &ei in e {
+        let (lo, hi) = two_prod(ei, b);
+        if lo != 0.0 {
+            acc = grow_expansion(&acc, lo);
+        }
+        if hi != 0.0 {
+            acc = grow_expansion(&acc, hi);
+        }
+    }
+    if acc.is_empty() {
+        acc.push(0.0);
+    }
+    acc
+}
+
+fn orient2d_exact_expansion(u: Point2<f64>, v: Point2<f64>, w: Point2<f64>) -> Vec<f64> {
+    let terms = [
+        two_prod(u.x, v.y),
+        two_prod(-u.y, v.x),
+        two_prod(v.x, w.y),
+        two_prod(-v.y, w.x),
+        two_prod(w.x, u.y),
+        two_prod(-w.y, u.x),
+    ];
+    let mut acc: Vec<f64> = Vec::with_capacity(12);
+    for (lo, hi) in terms {
+        if lo != 0.0 {
+            acc = grow_expansion(&acc, lo);
+        }
+        if hi != 0.0 {
+            acc = grow_expansion(&acc, hi);
+        }
+    }
+    if acc.is_empty() {
+        acc.push(0.0);
+    }
+    acc
+}
+
+fn mul_norm2_exact(e: &[f64], pt: Point2<f64>, sign: f64) -> Vec<f64> {
+    let (xlo, xhi) = two_prod(pt.x, pt.x);
+    let (ylo, yhi) = two_prod(pt.y, pt.y);
+    let mut r2: Vec<f64> = Vec::with_capacity(4);
+    for c in [xlo, xhi, ylo, yhi] {
+        if c != 0.0 {
+            r2 = grow_expansion(&r2, c * sign);
+        }
+    }
+    let mut acc: Vec<f64> = Vec::new();
+    for c in r2 {
+        let prod = scale_expansion(e, c);
+        acc = expansion_sum(&acc, &prod);
+    }
+    acc
+}
+
+/// Exact sign of the 4x4 lifted in-circle determinant for CCW `(v1, v2, v3)` using
+/// non-overlapping IEEE-754 floating-point expansions (Shewchuk 1997).
+fn in_circumcircle_ccw_exact(
+    mut v1: Point2<f64>,
+    mut v2: Point2<f64>,
+    mut v3: Point2<f64>,
+    mut p: Point2<f64>,
+) -> bool {
+    let max_abs = [v1.x, v1.y, v2.x, v2.y, v3.x, v3.y, p.x, p.y]
+        .into_iter()
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return false;
+    }
+    // Exact power-of-two scaling keeps degree-4 products strictly within normal IEEE-754 range.
+    if !(1e-30..=1e30).contains(&max_abs) {
+        let scale = (-max_abs.log2().floor()).exp2();
+        if scale > 0.0 && scale.is_finite() {
+            v1 = Point2::new(v1.x * scale, v1.y * scale);
+            v2 = Point2::new(v2.x * scale, v2.y * scale);
+            v3 = Point2::new(v3.x * scale, v3.y * scale);
+            p = Point2::new(p.x * scale, p.y * scale);
+        }
+    }
+    let t1 = mul_norm2_exact(&orient2d_exact_expansion(v2, v3, p), v1, 1.0);
+    let t2 = mul_norm2_exact(&orient2d_exact_expansion(v1, v3, p), v2, -1.0);
+    let t3 = mul_norm2_exact(&orient2d_exact_expansion(v1, v2, p), v3, 1.0);
+    let t4 = mul_norm2_exact(&orient2d_exact_expansion(v1, v2, v3), p, -1.0);
+    let sum = expansion_sum(&expansion_sum(&t1, &t2), &expansion_sum(&t3, &t4));
+    sum.last().copied().unwrap_or(0.0) > 0.0
+}
+
+/// Adaptive-precision in-circle predicate for CCW triangle `(v1, v2, v3)`: returns `true` iff `p`
+/// lies strictly inside the circumcircle of `(v1, v2, v3)`. Uses a fast `f64` filter with
+/// Shewchuk's error bound and falls back to exact expansion arithmetic near co-circularity.
 fn in_circumcircle_ccw(v1: Point2<f64>, v2: Point2<f64>, v3: Point2<f64>, p: Point2<f64>) -> bool {
     let ax = v1.x - p.x;
     let ay = v1.y - p.y;
@@ -733,22 +882,84 @@ fn in_circumcircle_ccw(v1: Point2<f64>, v2: Point2<f64>, v3: Point2<f64>, p: Poi
     let by = v2.y - p.y;
     let cx = v3.x - p.x;
     let cy = v3.y - p.y;
+    let bc = bx * cy;
+    let cb = by * cx;
+    let ca = cx * ay;
+    let ac = cy * ax;
+    let ab = ax * by;
+    let ba = ay * bx;
     let a2 = ax * ax + ay * ay;
     let b2 = bx * bx + by * by;
     let c2 = cx * cx + cy * cy;
-    let det = a2 * (bx * cy - by * cx) - b2 * (ax * cy - ay * cx) + c2 * (ax * by - ay * bx);
-    det > 0.0
+    let det = a2 * (bc - cb) + b2 * (ca - ac) + c2 * (ab - ba);
+    let permanent =
+        (bc.abs() + cb.abs()) * a2 + (ca.abs() + ac.abs()) * b2 + (ab.abs() + ba.abs()) * c2;
+    let eps = 0.5 * f64::EPSILON;
+    let errbound = (10.0 + 96.0 * eps) * eps * permanent;
+    if det.is_finite() && errbound.is_finite() && det.abs() > errbound {
+        return det > 0.0;
+    }
+    in_circumcircle_ccw_exact(v1, v2, v3, p)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitPlacement {
+    OnEdge,
+    OnFace,
+}
+
+fn classify_split_candidate(
+    cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>,
+    encroached_edge: FixedUndirectedEdgeHandle,
+    left_face: Option<FixedFaceHandle<InnerTag>>,
+    right_face: Option<FixedFaceHandle<InnerTag>>,
+    v0: FixedVertexHandle,
+    pos: Point2<f64>,
+) -> Option<SplitPlacement> {
+    if spade::validate_vertex(&pos).is_err() {
+        return None;
+    }
+    let segment = cdt.directed_edge(encroached_edge.as_directed());
+    // Require `pos` to stay strictly inside the union of the two triangles incident to `segment`
+    // (using Spade's exact adaptive orientation predicate), preventing flipped faces and
+    // guaranteeing `(v0, pos)` and `(pos, v1)` cannot intersect any constraint.
+    if !segment.is_outer_edge()
+        && (!segment.next().side_query(pos).is_on_left_side()
+            || !segment.prev().side_query(pos).is_on_left_side())
+    {
+        return None;
+    }
+    let rev = segment.rev();
+    if !rev.is_outer_edge()
+        && (!rev.next().side_query(pos).is_on_left_side()
+            || !rev.prev().side_query(pos).is_on_left_side())
+    {
+        return None;
+    }
+    match cdt.locate_with_hint(pos, v0) {
+        PositionInTriangulation::OnEdge(e) if e.as_undirected() == encroached_edge => {
+            Some(SplitPlacement::OnEdge)
+        }
+        PositionInTriangulation::OnFace(f) if Some(f) == left_face || Some(f) == right_face => {
+            Some(SplitPlacement::OnFace)
+        }
+        _ => None,
+    }
+}
+
+/// Adapted from `spade` 2.15.1 `resolve_encroachment` (`src/delaunay_core/refinement.rs`,
+/// Copyright (c) 2017 The Spade Developers, MIT OR Apache-2.0).
+/// Returns `Ok(false)` only for stale edge handles already split earlier in the loop; returns
+/// `Err(...)` instead of silently skipping if an encroached constraint edge cannot be split.
 fn split_arrangement_constraint(
     cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
     encroached_segments: &mut VecDeque<FixedUndirectedEdgeHandle>,
     skinny_faces: &mut VecDeque<FixedFaceHandle<InnerTag>>,
     constraint_edge_map: &mut BTreeMap<usize, [usize; 2]>,
     encroached_edge: FixedUndirectedEdgeHandle,
-) -> bool {
+) -> Result<bool, String> {
     if !cdt.is_constraint_edge(encroached_edge) {
-        return false;
+        return Ok(false);
     }
     let segment = cdt.directed_edge(encroached_edge.as_directed());
     let [v0_h, v1_h] = segment.vertices();
@@ -764,7 +975,10 @@ fn split_arrangement_constraint(
         _ => {
             let half_len = segment.length_2().sqrt() * 0.5;
             if half_len <= 0.0 || !half_len.is_finite() {
-                return false;
+                return Err(
+                    "Delaunay refinement failed to split encroached constraint edge: degenerate edge length"
+                        .into(),
+                );
             }
             let nearest_pow2 = half_len.log2().round().exp2();
             let other_w = 0.5 * nearest_pow2 / half_len;
@@ -776,62 +990,124 @@ fn split_arrangement_constraint(
             }
         }
     };
-    let final_pos = Point2::new(p0.x * w0 + p1.x * w1, p0.y * w0 + p1.y * w1);
-    if !final_pos.x.is_finite() || !final_pos.y.is_finite() {
-        return false;
+    let raw_pos = Point2::new(p0.x * w0 + p1.x * w1, p0.y * w0 + p1.y * w1);
+    if !raw_pos.x.is_finite() || !raw_pos.y.is_finite() {
+        return Err(
+            "Delaunay refinement failed to split encroached constraint edge: non-finite midpoint"
+                .into(),
+        );
     }
 
-    // Require `final_pos` to stay strictly inside the union of the two triangles incident to
-    // `segment` (using Spade's exact adaptive orientation predicate), preventing flipped faces
-    // and guaranteeing `(v0, final_pos)` and `(final_pos, v1)` cannot intersect any constraint.
-    if !segment.is_outer_edge()
-        && (!segment.next().side_query(final_pos).is_on_left_side()
-            || !segment.prev().side_query(final_pos).is_on_left_side())
-    {
-        return false;
-    }
-    let rev = segment.rev();
-    if !rev.is_outer_edge()
-        && (!rev.next().side_query(final_pos).is_on_left_side()
-            || !rev.prev().side_query(final_pos).is_on_left_side())
-    {
-        return false;
-    }
     let left_face = segment.face().fix().as_inner();
-    let right_face = rev.face().fix().as_inner();
-
-    let (new_v, new_edges): (FixedVertexHandle, Vec<FixedUndirectedEdgeHandle>) =
-        match cdt.locate_with_hint(final_pos, v0) {
-            PositionInTriangulation::OnEdge(e) if e.as_undirected() == encroached_edge => {
-                let Ok(v) = cdt.insert_with_hint(final_pos, v0) else {
-                    return false;
-                };
-                let mut edges = Vec::with_capacity(2);
-                if let Some(e1) = cdt.get_edge_from_neighbors(v0, v) {
-                    edges.push(e1.as_undirected().fix());
-                }
-                if let Some(e2) = cdt.get_edge_from_neighbors(v, v1) {
-                    edges.push(e2.as_undirected().fix());
-                }
-                (v, edges)
+    let right_face = segment.rev().face().fix().as_inner();
+    let primary = spade::mitigate_underflow(raw_pos);
+    let (final_pos, placement) = if let Some(loc) =
+        classify_split_candidate(cdt, encroached_edge, left_face, right_face, v0, primary)
+    {
+        (primary, loc)
+    } else {
+        // Rounding near a sliver or micro-dent can push the midpoint onto or across a neighbor
+        // edge. Try an FMA evaluation and the 8 immediate IEEE-754 1-ULP neighbors, choosing
+        // deterministically by `OnEdge` preference then distance to the exact segment `(p0, p1)`.
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        let fma_pos =
+            spade::mitigate_underflow(Point2::new(dx.mul_add(w1, p0.x), dy.mul_add(w1, p0.y)));
+        let xs = [primary.x.next_down(), primary.x, primary.x.next_up()];
+        let ys = [primary.y.next_down(), primary.y, primary.y.next_up()];
+        let mut best: Option<(Point2<f64>, SplitPlacement, f64, f64)> = None;
+        let mut consider = |cand: Point2<f64>| {
+            let cand = spade::mitigate_underflow(cand);
+            if !cand.x.is_finite() || !cand.y.is_finite() {
+                return;
             }
-            PositionInTriangulation::OnFace(f) if Some(f) == left_face || Some(f) == right_face => {
-                cdt.remove_constraint_edge(encroached_edge);
-                let Ok(v) = cdt.insert_with_hint(final_pos, v0) else {
-                    let _ = cdt.try_add_constraint(v0, v1);
-                    return false;
-                };
-                let mut edges = Vec::with_capacity(2);
-                for de in cdt.try_add_constraint(v0, v) {
-                    edges.push(de.as_undirected());
+            let Some(loc) =
+                classify_split_candidate(cdt, encroached_edge, left_face, right_face, v0, cand)
+            else {
+                return;
+            };
+            let cross = ((cand.x - p0.x) * dy - (cand.y - p0.y) * dx).abs();
+            let d2 = cand.distance_2(primary);
+            let better = match best {
+                None => true,
+                Some((_, best_loc, best_cross, best_d2)) => {
+                    let rank = |l: SplitPlacement| usize::from(l != SplitPlacement::OnEdge);
+                    (rank(loc), cross.to_bits(), d2.to_bits())
+                        < (rank(best_loc), best_cross.to_bits(), best_d2.to_bits())
                 }
-                for de in cdt.try_add_constraint(v, v1) {
-                    edges.push(de.as_undirected());
-                }
-                (v, edges)
+            };
+            if better {
+                best = Some((cand, loc, cross, d2));
             }
-            _ => return false,
         };
+        consider(fma_pos);
+        for &cx in &xs {
+            for &cy in &ys {
+                if cx.to_bits() == primary.x.to_bits() && cy.to_bits() == primary.y.to_bits() {
+                    continue;
+                }
+                consider(Point2::new(cx, cy));
+            }
+        }
+        let Some((cand, loc, _, _)) = best else {
+            return Err(
+                "Delaunay refinement failed to split encroached constraint edge: no valid split position"
+                    .into(),
+            );
+        };
+        (cand, loc)
+    };
+
+    let (new_v, new_edges): (FixedVertexHandle, Vec<FixedUndirectedEdgeHandle>) = match placement {
+        SplitPlacement::OnEdge => {
+            let v = cdt.insert_with_hint(final_pos, v0).map_err(|e| {
+                format!("Delaunay refinement failed to split encroached constraint edge: {e}")
+            })?;
+            let mut edges = Vec::with_capacity(2);
+            if let Some(e1) = cdt.get_edge_from_neighbors(v0, v) {
+                edges.push(e1.as_undirected().fix());
+            }
+            if let Some(e2) = cdt.get_edge_from_neighbors(v, v1) {
+                edges.push(e2.as_undirected().fix());
+            }
+            if edges.len() != 2 {
+                return Err(
+                    "Delaunay refinement failed to recover split constraint sub-edges".into(),
+                );
+            }
+            (v, edges)
+        }
+        SplitPlacement::OnFace => {
+            cdt.remove_constraint_edge(encroached_edge);
+            let v = match cdt.insert_with_hint(final_pos, v0) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = cdt.try_add_constraint(v0, v1);
+                    return Err(format!(
+                        "Delaunay refinement failed to split encroached constraint edge: {e}"
+                    ));
+                }
+            };
+            if !cdt.can_add_constraint(v0, v) || !cdt.can_add_constraint(v, v1) {
+                return Err(
+                    "Delaunay refinement failed to restore split constraint sub-edges".into(),
+                );
+            }
+            let mut edges = Vec::with_capacity(2);
+            for de in cdt.try_add_constraint(v0, v) {
+                edges.push(de.as_undirected());
+            }
+            for de in cdt.try_add_constraint(v, v1) {
+                edges.push(de.as_undirected());
+            }
+            if edges.len() < 2 {
+                return Err(
+                    "Delaunay refinement failed to restore split constraint sub-edges".into(),
+                );
+            }
+            (v, edges)
+        }
+    };
 
     let orig = v0_orig.or(v1_orig).unwrap_or([v0.index(), v1.index()]);
     constraint_edge_map.insert(new_v.index(), orig);
@@ -852,21 +1128,150 @@ fn split_arrangement_constraint(
     for e in new_edges {
         encroached_segments.push_back(e);
     }
-    true
+    Ok(true)
 }
 
-/// Domain-aware Ruppert Delaunay refinement for `triangulate_arrangement`: classifies triangles
-/// strictly by `material_face` (outer contour and holes only, never counting open/closed internal
-/// line constraint crossings as Spade's `exclude_outer_faces(true)` does), so empty space outside
-/// the outline (such as narrow V slits) or inside holes never drives refinement or splits boundary
-/// edges.
+/// Optional Y-slab index for `winding_number` on dense polygons (`poly.len() > 32`): buckets each
+/// segment across every horizontal slab overlapped by `[min(a.y, b.y), max(a.y, b.y)]` with a
+/// 1-slab margin, yielding winding numbers mathematically identical to scanning the full polygon.
+struct SlabPolygon<'a> {
+    poly: &'a [DVec2],
+    bb: (DVec2, DVec2),
+    slabs: Option<(f64, f64, Vec<Vec<usize>>)>,
+}
+
+impl<'a> SlabPolygon<'a> {
+    const SLAB_COUNT: usize = 64;
+
+    fn new(poly: &'a [DVec2], bb: (DVec2, DVec2)) -> Self {
+        let span = bb.1.y - bb.0.y;
+        let slabs = if poly.len() > 32 && span > 0.0 && span.is_finite() {
+            let inv_h = Self::SLAB_COUNT as f64 / span;
+            let mut buckets = vec![Vec::new(); Self::SLAB_COUNT];
+            let max_idx = (Self::SLAB_COUNT - 1) as isize;
+            for i in 0..poly.len() {
+                let a = poly[i];
+                let b = poly[(i + 1) % poly.len()];
+                let y_lo = a.y.min(b.y);
+                let y_hi = a.y.max(b.y);
+                let s_lo =
+                    (((y_lo - bb.0.y) * inv_h).floor() as isize - 1).clamp(0, max_idx) as usize;
+                let s_hi =
+                    (((y_hi - bb.0.y) * inv_h).ceil() as isize + 1).clamp(0, max_idx) as usize;
+                for bucket in &mut buckets[s_lo..=s_hi] {
+                    bucket.push(i);
+                }
+            }
+            Some((bb.0.y, inv_h, buckets))
+        } else {
+            None
+        };
+        Self { poly, bb, slabs }
+    }
+
+    fn winding_number(&self, q: DVec2) -> i32 {
+        let Some((y_min, inv_h, buckets)) = &self.slabs else {
+            return winding_number(q, self.poly);
+        };
+        let max_idx = (buckets.len() - 1) as isize;
+        let s = (((q.y - y_min) * inv_h).floor() as isize).clamp(0, max_idx) as usize;
+        let n = self.poly.len();
+        let mut w = 0;
+        for &i in &buckets[s] {
+            let a = self.poly[i];
+            let b = self.poly[(i + 1) % n];
+            if a.y <= q.y {
+                if b.y > q.y && (b - a).perp_dot(q - a) > 0.0 {
+                    w += 1;
+                }
+            } else if b.y <= q.y && (b - a).perp_dot(q - a) < 0.0 {
+                w -= 1;
+            }
+        }
+        w
+    }
+}
+
+/// Cached `material_face` classifier for `triangulate_arrangement`.
+/// Each face slot stores `(vertex_indices, is_material)`. Because refinement only inserts vertices
+/// (never moving or deleting handles), matching `vertex_indices` guarantees identical positions and
+/// an identical classification with O(1) lookup on repeat visits.
+struct MaterialFaceClassifier<'a> {
+    settings: &'a MeshingSettings,
+    outer: SlabPolygon<'a>,
+    holes: Vec<SlabPolygon<'a>>,
+    cache: Vec<([usize; 3], bool)>,
+}
+
+impl<'a> MaterialFaceClassifier<'a> {
+    fn new(
+        settings: &'a MeshingSettings,
+        outer_poly: &'a [DVec2],
+        outer_bb: (DVec2, DVec2),
+        hole_polys: &'a [(Vec<DVec2>, (DVec2, DVec2))],
+    ) -> Self {
+        let outer = SlabPolygon::new(outer_poly, outer_bb);
+        let holes = hole_polys
+            .iter()
+            .map(|(hp, hbb)| SlabPolygon::new(hp, *hbb))
+            .collect();
+        Self {
+            settings,
+            outer,
+            holes,
+            cache: Vec::new(),
+        }
+    }
+
+    fn eval_positions(&self, p: [Point2<f64>; 3]) -> bool {
+        let q = self.settings.material_point(DVec2::new(
+            (p[0].x + p[1].x + p[2].x) / 3.0,
+            (p[0].y + p[1].y + p[2].y) / 3.0,
+        ));
+        point_in_aabb(q, self.outer.bb)
+            && self.outer.winding_number(q) == 1
+            && !self
+                .holes
+                .iter()
+                .any(|hole| point_in_aabb(q, hole.bb) && hole.winding_number(q) != 0)
+    }
+
+    fn is_material(
+        &mut self,
+        face: spade::handles::FaceHandle<'_, InnerTag, Point2<f64>, (), spade::CdtEdge<()>, ()>,
+    ) -> bool {
+        let verts = face.vertices();
+        let key = verts.map(|v| v.fix().index());
+        let idx = face.fix().index();
+        if let Some(&(cached_key, cached_val)) = self.cache.get(idx)
+            && cached_key == key
+        {
+            return cached_val;
+        }
+        let val = self.eval_positions(verts.map(|v| v.position()));
+        if idx >= self.cache.len() {
+            self.cache.resize(idx + 1, ([usize::MAX; 3], false));
+        }
+        self.cache[idx] = (key, val);
+        val
+    }
+}
+
+/// Domain-aware Ruppert Delaunay refinement for `triangulate_arrangement`, adapted from `spade`
+/// 2.15.1 `refine` (`src/delaunay_core/refinement.rs`, Copyright (c) 2017 The Spade Developers,
+/// MIT OR Apache-2.0).
+/// Classifies triangles strictly by `outer` + `holes` (never counting open/closed internal line
+/// constraint crossings as Spade's `exclude_outer_faces(true)` does), so empty space outside the
+/// outline (such as narrow V slits) or inside holes never drives refinement or receives Steiner
+/// vertices, while a material face whose circumcenter falls on or across a boundary edge still
+/// runs the encroachment check so encroached boundary constraints are split.
 fn refine_arrangement_material(
     cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
-    material_face: &impl Fn([Point2<f64>; 3]) -> bool,
+    classifier: &mut MaterialFaceClassifier<'_>,
     max_area: f64,
     angle_limit: AngleLimit,
     max_additional_vertices: usize,
-) -> bool {
+) -> Result<bool, String> {
     let ratio_limit = angle_limit.radius_to_shortest_edge_limit();
     let ratio_limit_sq = ratio_limit * ratio_limit;
 
@@ -902,7 +1307,7 @@ fn refine_arrangement_material(
                 &mut skinny_faces,
                 &mut constraint_edge_map,
                 seg,
-            ) {
+            )? {
                 split_succeeded_for_revisit = true;
             }
             if forcibly_split_segments_buffer.is_empty()
@@ -925,7 +1330,7 @@ fn refine_arrangement_material(
                 let Some(face) = edge.face().as_inner() else {
                     continue;
                 };
-                if !material_face(face.vertices().map(|v| v.position())) {
+                if !classifier.is_material(face) {
                     continue;
                 }
                 if let Some(opp) = edge.opposite_position()
@@ -942,7 +1347,7 @@ fn refine_arrangement_material(
                     &mut skinny_faces,
                     &mut constraint_edge_map,
                     seg_candidate,
-                );
+                )?;
             }
             continue;
         }
@@ -950,7 +1355,7 @@ fn refine_arrangement_material(
         // Step 3: refine skinny or oversized material faces only.
         if let Some(face_fix) = skinny_faces.pop_front() {
             let face = cdt.face(face_fix);
-            if !material_face(face.vertices().map(|v| v.position())) {
+            if !classifier.is_material(face) {
                 continue;
             }
             let area = face.area();
@@ -964,7 +1369,7 @@ fn refine_arrangement_material(
                     shortest_edge = *e;
                 }
             }
-            let (circumcenter, radius2) = face.circumcircle();
+            let (raw_circumcenter, radius2) = face.circumcircle();
             let hint = if area > max_area {
                 MaterialRefinementHint::MustRefine
             } else if shortest_len2 > 0.0 && radius2 / shortest_len2 > ratio_limit_sq {
@@ -996,6 +1401,11 @@ fn refine_arrangement_material(
                 }
             }
 
+            let circumcenter = spade::mitigate_underflow(raw_circumcenter);
+            if spade::validate_vertex(&circumcenter).is_err() {
+                return Err("Delaunay refinement produced an invalid circumcenter".into());
+            }
+
             let locate_hint = face.vertices()[0].fix();
             forcibly_split_segments_buffer.clear();
             revisit_after_split = None;
@@ -1003,6 +1413,11 @@ fn refine_arrangement_material(
             legalize_edges_buffer.clear();
             visited_edges.clear();
 
+            // Even when `circumcenter` falls on an exterior edge or in a non-material face (e.g.
+            // a near-right material triangle whose `f64` circumcenter rounds across a boundary
+            // constraint), still run the cavity encroachment walk so encroached boundary segments
+            // are split; gate only the actual circumcenter insertion on `circumcenter_in_material`.
+            let circumcenter_in_material;
             match cdt.locate_with_hint(circumcenter, locate_hint) {
                 PositionInTriangulation::OnEdge(de_fix) => {
                     let edge = cdt.directed_edge(de_fix);
@@ -1011,13 +1426,10 @@ fn refine_arrangement_material(
                         revisit_after_split = Some(face_fix);
                         continue;
                     }
-                    let on_material = edge
+                    circumcenter_in_material = edge
                         .face()
                         .as_inner()
-                        .is_some_and(|f| material_face(f.vertices().map(|v| v.position())));
-                    if !on_material {
-                        continue;
-                    }
+                        .is_some_and(|f| classifier.is_material(f));
                     for e in [edge, edge.rev()] {
                         if !e.is_outer_edge() {
                             legalize_edges_buffer.push(e.next().fix());
@@ -1027,9 +1439,7 @@ fn refine_arrangement_material(
                 }
                 PositionInTriangulation::OnFace(f_under) => {
                     let under = cdt.face(f_under);
-                    if !material_face(under.vertices().map(|v| v.position())) {
-                        continue;
-                    }
+                    circumcenter_in_material = classifier.is_material(under);
                     for e in under.adjacent_edges() {
                         legalize_edges_buffer.push(e.fix());
                     }
@@ -1068,7 +1478,12 @@ fn refine_arrangement_material(
             }
 
             if !is_encroaching {
-                if let Ok(new_v) = cdt.insert_with_hint(circumcenter, locate_hint) {
+                if circumcenter_in_material {
+                    let new_v = cdt
+                        .insert_with_hint(circumcenter, locate_hint)
+                        .map_err(|e| {
+                            format!("Delaunay refinement failed to insert circumcenter: {e}")
+                        })?;
                     skinny_faces.extend(
                         cdt.vertex(new_v)
                             .out_edges()
@@ -1083,7 +1498,7 @@ fn refine_arrangement_material(
         }
     }
 
-    refinement_complete
+    Ok(refinement_complete)
 }
 
 fn triangulate_arrangement(
@@ -1240,28 +1655,18 @@ fn triangulate_arrangement(
     } else {
         3.0_f64.sqrt() / 4.0
     };
-    let material_face = |p: [Point2<f64>; 3]| {
-        let q = settings.material_point(DVec2::new(
-            (p[0].x + p[1].x + p[2].x) / 3.0,
-            (p[0].y + p[1].y + p[2].y) / 3.0,
-        ));
-        point_in_aabb(q, outer_bb)
-            && winding_number(q, &outer_poly) == 1
-            && !hole_polys
-                .iter()
-                .any(|(hp, hbb)| point_in_aabb(q, *hbb) && winding_number(q, hp) != 0)
-    };
+    let mut classifier = MaterialFaceClassifier::new(settings, &outer_poly, outer_bb, &hole_polys);
 
     let mut complete = false;
     for _ in 0..8 {
         let max_additional = settings.max_vertices.saturating_sub(cdt.num_vertices());
         let refinement_complete = refine_arrangement_material(
             &mut cdt,
-            &material_face,
+            &mut classifier,
             max_area,
             AngleLimit::from_deg(settings.min_angle_degrees),
             max_additional,
-        );
+        )?;
         if !refinement_complete {
             return Err(format!(
                 "Delaunay refinement incomplete at {} / {} vertices; increase target size or budget",
@@ -1271,10 +1676,7 @@ fn triangulate_arrangement(
         }
         let oversized: Vec<_> = cdt
             .inner_faces()
-            .filter(|f| {
-                material_face(f.vertices().map(|v| v.position()))
-                    && f.area() > max_area * (1.0 + 1e-10)
-            })
+            .filter(|f| classifier.is_material(*f) && f.area() > max_area * (1.0 + 1e-10))
             .map(|f| {
                 let p = f.vertices().map(|v| v.position());
                 Point2::new(
@@ -1291,6 +1693,7 @@ fn triangulate_arrangement(
             return Err("Delaunay area refinement exceeds vertex budget".into());
         }
         for p in oversized {
+            let p = spade::mitigate_underflow(p);
             cdt.insert(p).map_err(|e| e.to_string())?;
         }
     }
@@ -1311,7 +1714,7 @@ fn triangulate_arrangement(
     // Filter faces by post-arrangement material membership and compact vertices.
     let raw_faces: Vec<[usize; 3]> = cdt
         .inner_faces()
-        .filter(|f| material_face(f.vertices().map(|v| v.position())))
+        .filter(|f| classifier.is_material(*f))
         .map(|f| f.vertices().map(|v| v.index()))
         .collect();
     let used: BTreeSet<usize> = raw_faces.iter().flatten().copied().collect();
@@ -1684,4 +2087,79 @@ pub(crate) fn triangulate_domain_legacy(
         boundaries,
         junction_vertices: BTreeSet::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_in_circumcircle_exact_near_cocircular_and_large_offset() {
+        // Unit circle centered at (0, 0): v1=(1,0), v2=(0,1), v3=(-1,0) is CCW.
+        let v1 = Point2::new(1.0, 0.0);
+        let v2 = Point2::new(0.0, 1.0);
+        let v3 = Point2::new(-1.0, 0.0);
+        assert!(!in_circumcircle_ccw(v1, v2, v3, Point2::new(0.0, -1.0)));
+        assert!(in_circumcircle_ccw(
+            v1,
+            v2,
+            v3,
+            Point2::new(0.0, (-1.0_f64).next_up())
+        ));
+        assert!(!in_circumcircle_ccw(
+            v1,
+            v2,
+            v3,
+            Point2::new(0.0, (-1.0_f64).next_down())
+        ));
+
+        // Large-offset near-cocircular configuration where plain f64 determinant cancels out:
+        // circle centered at (1e5, 1e5) with radius 1.0.
+        let c = 1e5_f64;
+        let a = Point2::new(c + 1.0, c);
+        let b = Point2::new(c, c + 1.0);
+        let d = Point2::new(c - 1.0, c);
+        let on_circle = Point2::new(c, c - 1.0);
+        let just_inside = Point2::new(c, (c - 1.0).next_up());
+        let just_outside = Point2::new(c, (c - 1.0).next_down());
+        assert!(!in_circumcircle_ccw(a, b, d, on_circle));
+        assert!(in_circumcircle_ccw(a, b, d, just_inside));
+        assert!(!in_circumcircle_ccw(a, b, d, just_outside));
+        assert!(!in_circumcircle_ccw_exact(a, b, d, on_circle));
+        assert!(in_circumcircle_ccw_exact(a, b, d, just_inside));
+        assert!(!in_circumcircle_ccw_exact(a, b, d, just_outside));
+
+        // Extreme small coordinates (exact power-of-two rescaling path).
+        let s = 1e-40_f64;
+        let sa = Point2::new(s, 0.0);
+        let sb = Point2::new(0.0, s);
+        let sc = Point2::new(-s, 0.0);
+        assert!(!in_circumcircle_ccw(sa, sb, sc, Point2::new(0.0, -s)));
+        assert!(in_circumcircle_ccw(sa, sb, sc, Point2::new(0.0, -0.5 * s)));
+        assert!(!in_circumcircle_ccw(sa, sb, sc, Point2::new(0.0, -1.5 * s)));
+    }
+
+    #[test]
+    fn slab_polygon_winding_matches_direct_scan() {
+        let n = 500usize;
+        let poly: Vec<DVec2> = (0..n)
+            .map(|i| {
+                let t = std::f64::consts::TAU * (i as f64) / (n as f64);
+                let r = 0.25 + 0.05 * (5.0 * t).sin();
+                DVec2::new(r * t.cos(), r * t.sin())
+            })
+            .collect();
+        let bb = poly_aabb(&poly);
+        let slab = SlabPolygon::new(&poly, bb);
+        assert!(slab.slabs.is_some());
+        for ix in 0..32 {
+            for iy in 0..32 {
+                let q = DVec2::new(
+                    bb.0.x + (bb.1.x - bb.0.x) * (ix as f64 + 0.5) / 32.0,
+                    bb.0.y + (bb.1.y - bb.0.y) * (iy as f64 + 0.5) / 32.0,
+                );
+                assert_eq!(slab.winding_number(q), winding_number(q, &poly));
+            }
+        }
+    }
 }
