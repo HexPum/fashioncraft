@@ -146,8 +146,11 @@ emit one deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings`
 torn endpoints on multi-layer seams while keeping 2-layer seams at `None`), and
 active closed-cycle warnings on `CompiledGarment.warnings`. `src/weld.rs`
 consumes `CompiledSeam::weld_pairs()` so 2-layer stretches weld cleanly while
-`>= 3`-layer stretches stay 2-manifold unwelded (non-manifold $N$-way export
-welding is deferred), and `garment::spec_json_import` separates positive-area
+`>= 3`-layer stretches stay unwelded and add no non-manifold edges (non-manifold
+$N$-way export welding is deferred; two pre-existing `weld::weld` exceptions
+remain unchanged: a sewn internal line gives a two-sided edge with 3–4 incident
+faces, and multi-piece corners with very short unsewn mesh edges can give edges
+with 3–4 incident faces), and `garment::spec_json_import` separates positive-area
 coplanar overlaps within multi-layer stacks in `Panel.placement.translation`
 (`ImportOptions.separate_coplanar_stacks_m`, default `0.004` m).
 

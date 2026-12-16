@@ -467,7 +467,11 @@ mod step3_multilayer_weld {
     }
 
     /// Unified 2-manifold, orientation, vertex-link, and 2-layer completeness invariant
-    /// asserted on every welded Step 3 construction.
+    /// asserted on every outer/hole-boundary Step 3 construction. (Pre-existing `weld::weld`
+    /// exceptions outside these constructions: an internal line sewn to another piece's edge
+    /// or internal line produces a two-sided seam edge with 3–4 incident faces, and
+    /// multi-piece corners with very short unsewn mesh edges can produce edges with 3–4
+    /// incident faces; multi-layer seams add none.)
     fn assert_welded_2_manifold(
         tag: &str,
         template: &GarmentTemplate,
