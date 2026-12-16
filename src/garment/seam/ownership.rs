@@ -6,8 +6,8 @@
 use super::{
     BoundaryCurve, BoundaryRef, MAX_CUTS_PER_EDGE, MAX_LAYERS_PER_POINT,
     exclusions::{
-        ActiveSeamCurve, CO_REFINE_SNAP_M, EPS, build_1d_components, co_refine_1d,
-        component_has_shifted_self_cycle, extract_cycle_seam_sets, extract_edge_links,
+        ActiveSeamCurve, EPS, build_1d_components, co_refine_1d, component_has_shifted_self_cycle,
+        component_is_non_sliver, extract_cycle_seam_sets, extract_edge_links,
         find_overlapping_edges,
     },
     interpolate,
@@ -391,8 +391,11 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         };
         active_curves.push(ActiveSeamCurve {
             seam_idx: pos,
+            seam_id: seam.id,
             a,
             b,
+            a_keys: seam.a_keys,
+            b_keys: seam.b_keys,
             a_is_internal_line: &[],
             b_is_internal_line: &[],
             knots: &knots_per_seam[pos],
@@ -409,6 +412,7 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
     let eps_alpha = extracted.eps_alpha;
     let snap_alpha = extracted.snap_alpha;
     let edge_len_m = extracted.edge_len_m;
+    let edge_canon_key = extracted.edge_canon_key;
     let overlapping_edges = find_overlapping_edges(&links, &eps_alpha);
     if overlapping_edges.is_empty() {
         return report;
@@ -497,6 +501,7 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         &eps_alpha,
         &snap_alpha,
         &edge_len_m,
+        &edge_canon_key,
         &overlapping_edges,
         MAX_CUTS_PER_EDGE,
     );
@@ -509,7 +514,7 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         }
     }
 
-    let components = build_1d_components(&links, &eps_alpha, &corefined, false);
+    let components = build_1d_components(&links, &eps_alpha, &edge_canon_key, &corefined, false);
     let seam_ids: Vec<&str> = seams.iter().map(|s| s.id).collect();
     for comp in &components {
         // Rule 4: shifted self-cycle (exact physical round-trip displacement > 10 µm on a
@@ -532,16 +537,7 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         // do not inflate the layer count) and skip strict sub-interval slivers <= 10 µm wide
         // (such as <= 10 µm zipper transition overlaps or cycle slivers straddling mesh vertices)
         // while still enforcing the cap on full mesh edges even if an edge is < 10 µm long.
-        let is_non_sliver = comp
-            .sub_edges
-            .iter()
-            .zip(&comp.sub_spans)
-            .any(|(&edge, &[c0, c1])| {
-                let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
-                let full_edge = c0 <= eps && 1.0 - c1 <= eps;
-                let len_m = edge_len_m.get(&edge).copied().unwrap_or(0.0);
-                full_edge || (c1 - c0) * len_m > CO_REFINE_SNAP_M
-            });
+        let is_non_sliver = component_is_non_sliver(comp, &eps_alpha, &edge_len_m);
         let distinct_layers: BTreeSet<(usize, usize)> = comp.sub_edges.iter().copied().collect();
         if is_non_sliver && distinct_layers.len() > MAX_LAYERS_PER_POINT {
             for &(pos, leaf_idx, is_b) in &comp.participants {
@@ -558,9 +554,9 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         }
 
         // Valid component: detect static redundant unshifted seam cycles for audit warnings.
-        // A valid redundant cycle over distinct boundaries requires at least 3 distinct edges;
-        // parallel seams between 2 sub-edges are a Rule 2 duplicate conflict, not a valid cycle.
-        if distinct_layers.len() >= 3 {
+        // Apply the same non-sliver filter as Rule 3 so <= 10 µm transition-point overlaps
+        // (e.g. alternating zipper switch points) do not emit spurious redundant-cycle warnings.
+        if is_non_sliver && distinct_layers.len() >= 3 {
             for cycle in extract_cycle_seam_sets(comp, &seam_ids) {
                 report.redundant_cycles.insert(cycle);
             }
@@ -600,6 +596,7 @@ pub(crate) fn closed_redundant_cycles(
     let eps_alpha = extracted.eps_alpha;
     let snap_alpha = extracted.snap_alpha;
     let edge_len_m = extracted.edge_len_m;
+    let edge_canon_key = extracted.edge_canon_key;
     let overlapping_edges = find_overlapping_edges(&closed_links, &eps_alpha);
     if overlapping_edges.is_empty() {
         return BTreeSet::new();
@@ -609,14 +606,17 @@ pub(crate) fn closed_redundant_cycles(
         &eps_alpha,
         &snap_alpha,
         &edge_len_m,
+        &edge_canon_key,
         &overlapping_edges,
         MAX_CUTS_PER_EDGE,
     );
-    let components = build_1d_components(&closed_links, &eps_alpha, &corefined, true);
+    let components =
+        build_1d_components(&closed_links, &eps_alpha, &edge_canon_key, &corefined, true);
     let mut cycles = BTreeSet::new();
     for comp in &components {
+        let is_non_sliver = component_is_non_sliver(comp, &eps_alpha, &edge_len_m);
         let distinct_layers: BTreeSet<(usize, usize)> = comp.sub_edges.iter().copied().collect();
-        if distinct_layers.len() >= 3 {
+        if is_non_sliver && distinct_layers.len() >= 3 {
             for cycle in extract_cycle_seam_sets(comp, seam_ids) {
                 cycles.insert(cycle);
             }

@@ -1525,8 +1525,11 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
         out
     };
 
+    // Deactivating `partner` (sewing: true) suppresses both s0 and s1: reactivating either
+    // seam alone would succeed (0 per-seam warnings), while reactivating `partner` alone
+    // activates both together and conflicts -> 1 deactivated-panel warning naming `partner`.
     let dup_deactivated = deactivate_panel(&base_dup(), "partner");
-    assert_suppressed_warns("dup_deactivated", &dup_deactivated, &["s0", "s1"]);
+    assert_suppressed_warns("dup_deactivated", &dup_deactivated, &["partner"]);
 
     let mut dup_zipper_open = base_dup();
     dup_zipper_open.seam_zippers.insert(
@@ -1572,8 +1575,11 @@ fn ownership_inactive_deactivated_and_unzipped_tail_compile_audit_parity() {
     chain9_inactive.inactive_seams.insert("ch-7".into());
     assert_suppressed_warns("chain9_inactive", &chain9_inactive, &["ch-7"]);
 
+    // Deactivating `c8` (sewing: true) suppresses `ch-7`: both the single-seam trial
+    // (active + ch-7) and the single-piece trial (reactivating c8 activates ch-7) fail,
+    // emitting one warning naming seam `ch-7` and one warning naming panel `c8`.
     let chain9_deactivated = deactivate_panel(&build_chain9(), "c8");
-    assert_suppressed_warns("chain9_deactivated", &chain9_deactivated, &["ch-7"]);
+    assert_suppressed_warns("chain9_deactivated", &chain9_deactivated, &["ch-7", "c8"]);
 
     let mut chain9_zipper = build_chain9();
     chain9_zipper.seam_zippers.insert(
@@ -2175,15 +2181,15 @@ fn inactive_and_deactivated_duplicate_seams_routes_a_and_b_open_and_block_reacti
         );
         assert_eq!(
             audit.warnings.len(),
-            2,
-            "Route B (range={range:?}): expected one warning per suppressed conflicting seam, got {:?}",
+            1,
+            "Route B (range={range:?}): expected one deactivated-panel warning naming B, got {:?}",
             audit.warnings
         );
+        assert_eq!(audit.warnings[0].code, "inactive_overlapping_ownership");
         assert!(
-            audit
-                .warnings
-                .iter()
-                .all(|w| w.code == "inactive_overlapping_ownership")
+            audit.warnings[0].message.contains("panel B"),
+            "Route B (range={range:?}): expected warning naming panel B, got {:?}",
+            audit.warnings
         );
 
         let before_reactivate_json = serde_json::to_string(&reloaded).unwrap();
@@ -3085,4 +3091,580 @@ fn deactivated_panel_with_sewing_false_does_not_suppress_ownership_conflict() {
         "sewing: false must not emit inactive_overlapping_ownership warning: {:?}",
         audit.warnings
     );
+}
+
+#[test]
+fn co_refinement_multi_cycle_order_independence_by_construction() {
+    // Verify order independence across ALL A/B side swap combinations plus 24 deterministic
+    // random mixed permutations (panel order + seam order + A/B side flips) on the multi-cycle
+    // constructions: Figure-8 (16 um), shared-loop with ease (0.90 mm, both spanning-tree and
+    // already_present variants), and 3-loop hub (24 um). Every permutation must yield ONE
+    // identical compile/audit outcome with exact compile/audit parity.
+    let build_figure_8 = || {
+        let mut t = multi_rect_template(&[
+            ("H", 0.10, 0.10, 1, 1),
+            ("A1", 0.10, 0.10, 1, 1),
+            ("B1", 0.10, 0.10, 1, 1),
+            ("A2", 0.10, 0.10, 1, 1),
+            ("B2", 0.10, 0.10, 1, 1),
+        ]);
+        t.seams.push(make_seam(
+            "s1",
+            rect_ref("H", Side::Right, [0.0, 1.0]),
+            rect_ref("A1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s2",
+            rect_ref("A1", Side::Right, [0.0, 1.0]),
+            rect_ref("B1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s3",
+            rect_ref("B1", Side::Right, [0.0, 1.0 - 8e-5]),
+            rect_ref("H", Side::Right, [8e-5, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s4",
+            rect_ref("H", Side::Right, [0.0, 1.0]),
+            rect_ref("A2", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s5",
+            rect_ref("A2", Side::Right, [0.0, 1.0]),
+            rect_ref("B2", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s6",
+            rect_ref("B2", Side::Right, [8e-5, 1.0]),
+            rect_ref("H", Side::Right, [0.0, 1.0 - 8e-5]),
+            true,
+        ));
+        t
+    };
+
+    let build_shared_loop_900um = || {
+        let mut t = multi_rect_template(&[
+            ("E0", 0.02, 0.01, 1, 1),
+            ("E1", 0.02, 0.01, 1, 1),
+            ("E2", 0.02, 0.01, 1, 1),
+            ("L1", 0.10, 1.00, 1, 1),
+            ("L2", 0.10, 1.00, 1, 1),
+        ]);
+        t.seams.push(make_seam(
+            "c01",
+            rect_ref("E0", Side::Right, [0.0, 1.0]),
+            rect_ref("E1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c12",
+            rect_ref("E1", Side::Right, [0.0, 1.0]),
+            rect_ref("E2", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c20",
+            rect_ref("E2", Side::Right, [0.0, 1.0 - 0.0009]),
+            rect_ref("E0", Side::Right, [0.0009, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s_e0_l1",
+            rect_ref("E0", Side::Right, [0.0, 1.0]),
+            rect_ref("L1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s_l1_l2",
+            rect_ref("L1", Side::Right, [0.0, 1.0]),
+            rect_ref("L2", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s_l2_e1",
+            rect_ref("L2", Side::Right, [0.0, 1.0]),
+            rect_ref("E1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t
+    };
+
+    let build_shared_loop_already_present = || {
+        let mut t = multi_rect_template(&[
+            ("E0", 0.02, 0.01, 1, 1),
+            ("M", 0.02, 0.01, 1, 1),
+            ("E1", 0.02, 0.01, 1, 1),
+            ("E2", 0.02, 0.01, 1, 1),
+            ("L1", 0.10, 1.00, 1, 1),
+        ]);
+        t.seams.push(make_seam(
+            "s_e0_m",
+            rect_ref("E0", Side::Right, [0.0, 1.0]),
+            rect_ref("M", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s_m_e1",
+            rect_ref("M", Side::Right, [0.0, 1.0]),
+            rect_ref("E1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s_e0_l1",
+            rect_ref("E0", Side::Right, [0.0, 1.0]),
+            rect_ref("L1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s_l1_e1",
+            rect_ref("L1", Side::Right, [0.0, 1.0]),
+            rect_ref("E1", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c12",
+            rect_ref("E1", Side::Right, [0.0, 1.0]),
+            rect_ref("E2", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "c20",
+            rect_ref("E2", Side::Right, [0.0, 1.0 - 0.0009]),
+            rect_ref("E0", Side::Right, [0.0009, 1.0]),
+            true,
+        ));
+        t
+    };
+
+    let build_three_loop_24um = || {
+        let mut t = multi_rect_template(&[
+            ("H", 0.10, 0.10, 1, 1),
+            ("A1", 0.10, 0.10, 1, 1),
+            ("B1", 0.10, 0.10, 1, 1),
+            ("A2", 0.10, 0.10, 1, 1),
+            ("B2", 0.10, 0.10, 1, 1),
+            ("A3", 0.10, 0.10, 1, 1),
+            ("B3", 0.10, 0.10, 1, 1),
+        ]);
+        for i in 1..=3 {
+            let a = format!("A{i}");
+            let b = format!("B{i}");
+            t.seams.push(make_seam(
+                &format!("l{i}_1"),
+                rect_ref("H", Side::Right, [0.0, 1.0]),
+                rect_ref(&a, Side::Right, [0.0, 1.0]),
+                true,
+            ));
+            t.seams.push(make_seam(
+                &format!("l{i}_2"),
+                rect_ref(&a, Side::Right, [0.0, 1.0]),
+                rect_ref(&b, Side::Right, [0.0, 1.0]),
+                true,
+            ));
+            t.seams.push(make_seam(
+                &format!("l{i}_3"),
+                rect_ref(&b, Side::Right, [0.0, 1.0 - 8e-5]),
+                rect_ref("H", Side::Right, [8e-5, 1.0]),
+                true,
+            ));
+        }
+        t
+    };
+
+    let mut rng: u64 = 0x5EED_C0DE_A201_7777;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let cases: [(&str, GarmentTemplate); 4] = [
+        ("figure8_16um", build_figure_8()),
+        ("shared_loop_900um", build_shared_loop_900um()),
+        (
+            "shared_loop_900um_already_present",
+            build_shared_loop_already_present(),
+        ),
+        ("three_loop_24um", build_three_loop_24um()),
+    ];
+
+    for (name, base) in &cases {
+        let base_kind = classify_compile(base.compile());
+        let base_audit = audit_report(base).unwrap();
+        assert_eq!(
+            base_kind == CompileOutcomeKind::Ok,
+            base_audit.valid,
+            "{name}: baseline compile/audit parity violated"
+        );
+
+        // 1. Exhaustive A/B side swap combinations (all 2^|seams| masks).
+        let n_seams = base.seams.len();
+        let total_masks = 1usize << n_seams;
+        for mask in 0..total_masks {
+            let mut variant = base.clone();
+            for (idx, seam) in variant.seams.iter_mut().enumerate() {
+                if (mask & (1usize << idx)) != 0 {
+                    flip_seam_sides(seam);
+                }
+            }
+            let kind = classify_compile(variant.compile());
+            assert_eq!(
+                kind, base_kind,
+                "{name} (A/B mask {mask:#b}): outcome flipped from {base_kind:?} to {kind:?}"
+            );
+            let audit = audit_report(&variant).unwrap();
+            assert_eq!(
+                audit.valid, base_audit.valid,
+                "{name} (A/B mask {mask:#b}): audit.valid flipped"
+            );
+        }
+
+        // 2. 24 deterministic random mixed permutations of panels, seams, and A/B sides.
+        for trial in 0..24 {
+            let mut variant = base.clone();
+            for i in (1..variant.panels.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                variant.panels.swap(i, j);
+            }
+            for i in (1..variant.seams.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                variant.seams.swap(i, j);
+            }
+            for seam in &mut variant.seams {
+                if (next_u64() & 1) == 1 {
+                    flip_seam_sides(seam);
+                }
+            }
+            let kind = classify_compile(variant.compile());
+            assert_eq!(
+                kind, base_kind,
+                "{name} (mixed trial {trial}): outcome flipped from {base_kind:?} to {kind:?}"
+            );
+            let audit = audit_report(&variant).unwrap();
+            assert_eq!(
+                audit.valid, base_audit.valid,
+                "{name} (mixed trial {trial}): audit.valid flipped"
+            );
+        }
+    }
+}
+
+#[test]
+fn alternating_zipper_sub_micrometre_overlap_emits_zero_redundant_cycle_warnings() {
+    // M1: alternating zipper with 0.20 um rounding overlap at the switch point must compile
+    // cleanly and emit ZERO redundant_seam_cycle warnings in both compile() and audit::report(),
+    // while a real redundant 3-seam cycle still emits exactly one warning.
+    for (label, l_facing) in [("eased_125mm", 0.125), ("equal_120mm", 0.120)] {
+        let l_shell = 0.120;
+        let z1 = 0.5;
+        let half_overlap = 0.10e-6 / l_shell;
+        let mut t = multi_rect_template(&[
+            ("shell", 0.10, l_shell, 2, 2),
+            ("facing", 0.10, l_facing, 2, 2),
+            ("zipper", 0.04, l_shell, 1, 2),
+        ]);
+        t.seams.push(make_seam(
+            "shell-facing",
+            rect_ref("shell", Side::Right, [0.0, 1.0]),
+            rect_ref("facing", Side::Left, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-0",
+            rect_ref("zipper", Side::Right, [0.0, z1 + half_overlap]),
+            rect_ref("shell", Side::Right, [0.0, z1 + half_overlap]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "zip-1",
+            rect_ref("zipper", Side::Right, [z1 - half_overlap, 1.0]),
+            rect_ref("facing", Side::Left, [z1 - half_overlap, 1.0]),
+            true,
+        ));
+
+        let compiled = t
+            .compile()
+            .unwrap_or_else(|e| panic!("{label}: alternating zipper must compile: {e}"));
+        let cycle_warnings: Vec<_> = compiled
+            .warnings
+            .iter()
+            .filter(|w| w.contains("Redundant seam cycle"))
+            .collect();
+        assert!(
+            cycle_warnings.is_empty(),
+            "{label}: 0.20 um switch-point overlap must emit zero redundant-cycle warnings, got {cycle_warnings:?}"
+        );
+        if (l_facing - l_shell).abs() < 1e-12 {
+            assert!(
+                compiled.warnings.is_empty(),
+                "{label}: equal-length alternating zipper must emit zero warnings, got {:?}",
+                compiled.warnings
+            );
+        }
+
+        let audit = audit_report(&t).unwrap();
+        assert!(audit.valid, "{label}: audit must be valid");
+        assert!(
+            audit.warnings.is_empty(),
+            "{label}: audit must emit zero warnings on 0.20 um switch-point overlap, got {:?}",
+            audit.warnings
+        );
+    }
+
+    // Control: a genuine redundant 3-seam cycle still emits exactly ONE warning in both.
+    let mut cycle = multi_rect_template(&[
+        ("H", 0.10, 0.20, 2, 2),
+        ("A", 0.10, 0.20, 2, 2),
+        ("B", 0.10, 0.20, 2, 2),
+    ]);
+    cycle.seams.push(make_seam(
+        "s_ha",
+        rect_ref("H", Side::Right, [0.0, 1.0]),
+        rect_ref("A", Side::Left, [0.0, 1.0]),
+        false,
+    ));
+    cycle.seams.push(make_seam(
+        "s_hb",
+        rect_ref("H", Side::Right, [0.0, 1.0]),
+        rect_ref("B", Side::Left, [0.0, 1.0]),
+        false,
+    ));
+    cycle.seams.push(make_seam(
+        "s_ab",
+        rect_ref("A", Side::Left, [0.0, 1.0]),
+        rect_ref("B", Side::Left, [0.0, 1.0]),
+        false,
+    ));
+    let compiled_cycle = cycle.compile().expect("real 3-seam cycle must compile");
+    assert_eq!(
+        compiled_cycle
+            .warnings
+            .iter()
+            .filter(|w| w.contains("Redundant seam cycle"))
+            .count(),
+        1
+    );
+    let audit_cycle = audit_report(&cycle).unwrap();
+    assert!(audit_cycle.valid);
+    assert_eq!(audit_cycle.warnings.len(), 1);
+    assert_eq!(audit_cycle.warnings[0].code, "redundant_seam_cycle");
+}
+
+#[test]
+fn audit_m2_suppression_warnings_per_seam_and_per_deactivated_piece() {
+    let deactivate_panels = |t: &GarmentTemplate, panels: &[&str]| -> GarmentTemplate {
+        let mut geom = t.clone();
+        geom.seams.clear();
+        geom.inactive_seams.clear();
+        let compiled = geom.compile().unwrap();
+        let ids: Vec<String> = panels.iter().map(|s| (*s).to_string()).collect();
+        let (deact, _) = authoring::prepare_deactivate_edit(
+            &geom,
+            &compiled,
+            &compiled.initial_state,
+            &ids,
+            true,
+            true,
+        )
+        .unwrap();
+        let mut out = t.clone();
+        out.deactivated_panels = deact.template.deactivated_panels;
+        out
+    };
+
+    // Case 1: `s_self` is BOTH in `inactive_seams` AND on a deactivated piece `partner`
+    // (`sewing: true`), with an intra-seam self-overlap (or conflicting if activated).
+    // Approved meaning: per-seam trial validates `active + s_self` -> warns `s_self`;
+    // reactivating `partner` alone does NOT activate `s_self` -> no panel warning for `partner`.
+    {
+        let mut t =
+            multi_rect_template(&[("host", 0.20, 0.30, 2, 2), ("partner", 0.20, 0.30, 2, 2)]);
+        let mut s_self = make_seam(
+            "s_self",
+            rect_ref("host", Side::Right, [0.0, 1.0]),
+            rect_ref("partner", Side::Left, [0.0, 0.6]),
+            true,
+        );
+        s_self
+            .b_tail
+            .push(rect_ref("partner", Side::Left, [0.4, 1.0]));
+        t.seams.push(s_self);
+        t.inactive_seams.insert("s_self".into());
+        let t = deactivate_panels(&t, &["partner"]);
+
+        t.compile().expect("suppressed s_self must compile");
+        let audit = audit_report(&t).unwrap();
+        assert!(audit.valid);
+        let warns: Vec<_> = audit
+            .warnings
+            .iter()
+            .filter(|w| w.code == "inactive_overlapping_ownership")
+            .collect();
+        assert_eq!(
+            warns.len(),
+            1,
+            "s_self must get exactly 1 per-seam warning (and no piece warning), got {warns:?}"
+        );
+        assert!(warns[0].message.contains("s_self"));
+    }
+
+    // Case 2: `s_two` spans TWO deactivated pieces `P1` and `P2` (`sewing: true`) and conflicts
+    // if it became active (self-overlapping on P1). Per-seam trial warns `s_two`; neither P1 nor
+    // P2 gets a single-piece warning because reactivating either alone leaves `s_two` suppressed.
+    {
+        let mut t = multi_rect_template(&[("P1", 0.20, 0.30, 2, 2), ("P2", 0.20, 0.30, 2, 2)]);
+        let mut s_two = make_seam(
+            "s_two",
+            rect_ref("P1", Side::Right, [0.0, 0.7]),
+            rect_ref("P2", Side::Left, [0.0, 1.0]),
+            true,
+        );
+        s_two.a_tail.push(rect_ref("P1", Side::Right, [0.3, 1.0]));
+        t.seams.push(s_two);
+        let t = deactivate_panels(&t, &["P1", "P2"]);
+
+        t.compile().expect("suppressed s_two must compile");
+        let audit = audit_report(&t).unwrap();
+        assert!(audit.valid);
+        let warns: Vec<_> = audit
+            .warnings
+            .iter()
+            .filter(|w| w.code == "inactive_overlapping_ownership")
+            .collect();
+        assert_eq!(
+            warns.len(),
+            1,
+            "s_two must get exactly 1 per-seam warning (and no piece warnings), got {warns:?}"
+        );
+        assert!(warns[0].message.contains("s_two"));
+    }
+
+    // Case 3: Deactivated piece `C` (`sewing: true`) holds a shifted cycle (`s1` + `s2_bad`)
+    // AND an innocent valid seam `s3_ok: C[0.2, 0.4] <-> D[0, 1]` sharing the same component.
+    // `s3_ok` must NOT get a per-seam warning; the single deactivated-piece warning must name `C`.
+    {
+        let mut t = multi_rect_template(&[
+            ("A", 0.20, 0.30, 1, 1),
+            ("B", 0.20, 0.30, 1, 1),
+            ("C", 0.20, 0.30, 1, 1),
+            ("D", 0.20, 0.30, 1, 1),
+        ]);
+        t.seams.push(make_seam(
+            "s_ab",
+            rect_ref("A", Side::Right, [0.0, 1.0]),
+            rect_ref("B", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s1",
+            rect_ref("B", Side::Right, [0.0, 1.0]),
+            rect_ref("C", Side::Right, [0.0, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s2_bad",
+            rect_ref("C", Side::Right, [0.0, 0.9]),
+            rect_ref("A", Side::Right, [0.1, 1.0]),
+            true,
+        ));
+        t.seams.push(make_seam(
+            "s3_ok",
+            rect_ref("C", Side::Right, [0.2, 0.4]),
+            rect_ref("D", Side::Left, [0.0, 1.0]),
+            true,
+        ));
+        let t = deactivate_panels(&t, &["C"]);
+
+        let compiled = t.compile().expect("deactivated C must compile");
+        let audit = audit_report(&t).unwrap();
+        assert!(audit.valid);
+        let warns: Vec<_> = audit
+            .warnings
+            .iter()
+            .filter(|w| w.code == "inactive_overlapping_ownership")
+            .collect();
+        assert!(
+            !warns.iter().any(|w| w.message.contains("s3_ok")),
+            "innocent seam s3_ok must never receive a per-seam warning: {warns:?}"
+        );
+        assert!(
+            !warns.iter().any(|w| w.message.contains("s1")),
+            "s1 alone does not conflict and must not receive a per-seam warning: {warns:?}"
+        );
+        assert!(
+            !warns.iter().any(|w| w.message.contains("s2_bad")),
+            "s2_bad alone does not conflict and must not receive a per-seam warning: {warns:?}"
+        );
+        assert_eq!(
+            warns.len(),
+            1,
+            "expected exactly 1 deactivated-panel warning naming C, got {warns:?}"
+        );
+        assert!(
+            warns[0].message.contains("panel C"),
+            "deactivated-panel warning must name panel C, got {:?}",
+            warns[0]
+        );
+        assert!(
+            authoring::prepare_deactivate_edit(
+                &t,
+                &compiled,
+                &compiled.initial_state,
+                &["C".to_string()],
+                false,
+                false,
+            )
+            .is_err(),
+            "reactivating C must still fail transactionally"
+        );
+    }
+
+    // Case 4: Two pieces `host` and `partner` deactivated together (`sewing: true`) with
+    // duplicate seams `s0, s1: host <-> partner`. Documented limit: neither single-seam nor
+    // single-piece reactivation fails, so 0 warnings are emitted, while reactivating both
+    // pieces together still fails transactionally.
+    {
+        let mut t =
+            multi_rect_template(&[("host", 0.30, 0.40, 2, 2), ("partner", 0.30, 0.40, 2, 2)]);
+        t.seams.push(make_seam(
+            "s0",
+            rect_ref("host", Side::Right, [0.0, 1.0]),
+            rect_ref("partner", Side::Left, [0.0, 1.0]),
+            false,
+        ));
+        t.seams.push(make_seam(
+            "s1",
+            rect_ref("host", Side::Right, [0.6, 1.0]),
+            rect_ref("partner", Side::Left, [0.6, 1.0]),
+            false,
+        ));
+        let t = deactivate_panels(&t, &["host", "partner"]);
+
+        let compiled = t.compile().expect("doubly deactivated pair must compile");
+        let audit = audit_report(&t).unwrap();
+        assert!(audit.valid);
+        assert!(
+            audit.warnings.is_empty(),
+            "two pieces deactivated together is a documented limit (0 warnings), got {:?}",
+            audit.warnings
+        );
+        assert!(
+            authoring::prepare_deactivate_edit(
+                &t,
+                &compiled,
+                &compiled.initial_state,
+                &["host".to_string(), "partner".to_string()],
+                false,
+                false,
+            )
+            .is_err(),
+            "reactivating both host and partner together must fail transactionally"
+        );
+    }
 }

@@ -9,24 +9,77 @@
 //! redundant-cycle warnings). Part (b) 1D contact exclusions and Scope (ii) feed
 //! into `compute_extra_exclusions` in Step 2.
 
-use super::{BoundaryCurve, CompiledSeam, interpolate};
+use super::{BoundaryCurve, BoundaryKey, CompiledSeam, interpolate};
 use crate::model::Mesh;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 pub(crate) const EPS: f64 = 1e-12;
 const MAX_EPS_ALPHA: f64 = 1e-4;
-/// Physical rest-length snap tolerance (10 µm, matching `EPS_SNAP_M`) applied in 1D
-/// co-refinement (`build_initial_cuts`, `co_refine_1d`, `build_1d_components`) so
-/// sub-micrometre rounding in authored or imported seam ranges does not create sliver
-/// sub-intervals or false shifted self-cycles. Does not alter `eps_alpha` in Rules 1–2
-/// or `find_overlapping_edges`.
+/// Physical rest-length tolerance (10 µm, matching `EPS_SNAP_M`) applied to exact total
+/// cycle round-trip displacements in `co_refine_1d` and `component_has_shifted_self_cycle`,
+/// and to the non-sliver width filter in `validate_ownership` and `closed_redundant_cycles`.
+/// Does not snap or move cuts in `build_initial_cuts` or `build_1d_components`, and does not
+/// alter `eps_alpha` in Rules 1–2 or `find_overlapping_edges`.
 pub(crate) const CO_REFINE_SNAP_M: f64 = 1e-5;
+
+/// Total-ordering wrapper for finite `f64` boundary positions (`-0.0` canonicalized to `0.0`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrdF64(pub f64);
+
+impl OrdF64 {
+    fn canonical(v: f64) -> Self {
+        Self(if v == 0.0 { 0.0 } else { v })
+    }
+}
+
+impl PartialEq for OrdF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for OrdF64 {}
+
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Order-independent identity of a compiled canonical mesh edge:
+/// `(panel_id, boundary_key, edge_start_along_boundary)`.
+/// Never uses mesh vertex indices, which shift when `template.panels` is reordered.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct EdgeCanonKey {
+    pub panel_id: String,
+    pub boundary_name: String,
+    pub boundary_pos: OrdF64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SideCanonKey {
+    edge_key: EdgeCanonKey,
+    alpha_lo: OrdF64,
+    alpha_hi: OrdF64,
+}
 
 /// Active compiled seam curves and metadata used to derive local OGC contact exclusions.
 pub(crate) struct ActiveSeamCurve<'a> {
     pub seam_idx: usize,
+    pub seam_id: &'a str,
     pub a: &'a BoundaryCurve,
     pub b: &'a BoundaryCurve,
+    /// Per-leaf authored boundary keys in traversal order of `a.leaves()`.
+    pub a_keys: &'a [BoundaryKey],
+    /// Per-leaf authored boundary keys in traversal order of `b.leaves()`
+    /// (already reversed when `reverse_b`).
+    pub b_keys: &'a [BoundaryKey],
     /// Per-leaf flag in traversal order of `a.leaves()`.
     pub a_is_internal_line: &'a [bool],
     /// Per-leaf flag in traversal order of `b.leaves()` (already reversed when `reverse_b`).
@@ -42,6 +95,7 @@ pub(crate) struct ActiveSeamCurve<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct EdgeLink {
     pub seam_idx: usize,
+    pub seam_id: String,
     pub leaf_a: usize,
     pub leaf_b: usize,
     pub on_internal_line_a: bool,
@@ -50,6 +104,14 @@ pub(crate) struct EdgeLink {
     pub alpha_a: [f64; 2],
     pub e_b: (usize, usize),
     pub alpha_b: [f64; 2],
+    /// Canonical side ordering independent of `template.panels`, `template.seams`, and A/B side:
+    /// `canon_e0` carries the smaller `SideCanonKey` and `canon_alpha0[0] <= canon_alpha0[1]`.
+    pub canon_e0: (usize, usize),
+    pub canon_alpha0: [f64; 2],
+    pub canon_e1: (usize, usize),
+    pub canon_alpha1: [f64; 2],
+    /// `true` iff `canon_e0` corresponds to authored side B (and `canon_e1` to side A).
+    pub canon_swapped: bool,
     pub upper_is_joint: bool,
     pub closed: bool,
 }
@@ -61,10 +123,11 @@ struct LocatedEdge {
     alpha: [f64; 2],
     delta_k: f64,
     edge_len_m: f64,
+    edge_knot_start: f64,
 }
 
-/// Output of `extract_edge_links`: elementary affine links plus per-edge normalized tolerances
-/// and physical rest lengths.
+/// Output of `extract_edge_links`: canonically ordered elementary affine links plus per-edge
+/// normalized tolerances, physical rest lengths, and order-independent edge keys.
 pub(crate) struct ExtractedEdgeLinks {
     pub links: Vec<EdgeLink>,
     /// Knot-span-scaled numerical tolerance `(1e-12 / min_delta_k).min(1e-4)` for Rules 1–2
@@ -75,6 +138,8 @@ pub(crate) struct ExtractedEdgeLinks {
     pub snap_alpha: BTreeMap<(usize, usize), f64>,
     /// Physical rest material length (in metres) of each canonical mesh edge.
     pub edge_len_m: BTreeMap<(usize, usize), f64>,
+    /// Canonical order-independent key for every canonical mesh edge.
+    pub edge_canon_key: BTreeMap<(usize, usize), EdgeCanonKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -242,16 +307,67 @@ fn locate_edge_on_curve(curve: &BoundaryCurve, u0: f64, u1: f64, um: f64) -> Opt
         alpha: [to_alpha(s0), to_alpha(s1)],
         delta_k,
         edge_len_m,
+        edge_knot_start: leaf.knots[i],
     })
 }
 
+fn fallback_edge_canon_key(edge: (usize, usize)) -> EdgeCanonKey {
+    EdgeCanonKey {
+        panel_id: String::new(),
+        boundary_name: format!("v:{}:{}", edge.0, edge.1),
+        boundary_pos: OrdF64::canonical(0.0),
+    }
+}
+
+fn make_edge_canon_key(
+    keys: &[BoundaryKey],
+    leaf_idx: usize,
+    edge: (usize, usize),
+    edge_knot_start: f64,
+) -> EdgeCanonKey {
+    if let Some((panel_id, boundary_name)) = keys.get(leaf_idx) {
+        EdgeCanonKey {
+            panel_id: panel_id.clone(),
+            boundary_name: boundary_name.clone(),
+            boundary_pos: OrdF64::canonical(edge_knot_start),
+        }
+    } else {
+        fallback_edge_canon_key(edge)
+    }
+}
+
+fn edge_key_for(
+    edge_canon_key: &BTreeMap<(usize, usize), EdgeCanonKey>,
+    edge: (usize, usize),
+) -> Option<&EdgeCanonKey> {
+    edge_canon_key.get(&edge)
+}
+
+fn cmp_edges_canon(
+    a: (usize, usize),
+    b: (usize, usize),
+    edge_canon_key: &BTreeMap<(usize, usize), EdgeCanonKey>,
+) -> std::cmp::Ordering {
+    match (
+        edge_key_for(edge_canon_key, a),
+        edge_key_for(edge_canon_key, b),
+    ) {
+        (Some(ka), Some(kb)) => ka.cmp(kb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(&b),
+    }
+}
+
 /// Extracts elementary affine mesh-edge links across `[0, until]` for every active seam,
-/// including torn stretches, and computes per-canonical-edge `eps_alpha(e)` and physical
-/// 10 µm co-refinement `snap_alpha(e)`.
+/// including torn stretches, computes per-canonical-edge `eps_alpha(e)`, `snap_alpha(e)`,
+/// `edge_len_m(e)`, and `edge_canon_key(e)`, and sorts `links` in canonical order independent
+/// of `template.panels`, `template.seams`, and A/B seam side orientation.
 pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdgeLinks {
     let mut links = Vec::new();
     let mut min_delta_k: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     let mut edge_len_m: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    let mut edge_canon_key: BTreeMap<(usize, usize), EdgeCanonKey> = BTreeMap::new();
 
     for seam in seams {
         if !seam.until.is_finite() || seam.until <= 0.0 || seam.knots.len() < 2 {
@@ -329,8 +445,38 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
                 .and_modify(|l| *l = l.min(loc_b.edge_len_m))
                 .or_insert(loc_b.edge_len_m);
 
+            let key_a = make_edge_canon_key(
+                seam.a_keys,
+                loc_a.leaf_idx,
+                loc_a.edge,
+                loc_a.edge_knot_start,
+            );
+            edge_canon_key
+                .entry(loc_a.edge)
+                .and_modify(|existing| {
+                    if key_a < *existing {
+                        *existing = key_a.clone();
+                    }
+                })
+                .or_insert(key_a);
+            let key_b = make_edge_canon_key(
+                seam.b_keys,
+                loc_b.leaf_idx,
+                loc_b.edge,
+                loc_b.edge_knot_start,
+            );
+            edge_canon_key
+                .entry(loc_b.edge)
+                .and_modify(|existing| {
+                    if key_b < *existing {
+                        *existing = key_b.clone();
+                    }
+                })
+                .or_insert(key_b);
+
             links.push(EdgeLink {
                 seam_idx: seam.seam_idx,
+                seam_id: seam.seam_id.to_string(),
                 leaf_a: loc_a.leaf_idx,
                 leaf_b: loc_b.leaf_idx,
                 on_internal_line_a,
@@ -339,11 +485,72 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
                 alpha_a: loc_a.alpha,
                 e_b: loc_b.edge,
                 alpha_b: loc_b.alpha,
+                canon_e0: loc_a.edge,
+                canon_alpha0: loc_a.alpha,
+                canon_e1: loc_b.edge,
+                canon_alpha1: loc_b.alpha,
+                canon_swapped: false,
                 upper_is_joint,
                 closed: !open,
             });
         }
     }
+
+    // Orient both sides of every link canonically by `(panel_id, boundary_key, edge_pos, alpha_lo, alpha_hi)`
+    // with `canon_alpha0[0] <= canon_alpha0[1]`, then sort `links` in the same canonical order
+    // followed by `seam_id` so propagation and graph traversal never depend on panel order,
+    // seam order, or A/B side orientation.
+    let side_key = |edge: (usize, usize), alpha: [f64; 2]| -> SideCanonKey {
+        SideCanonKey {
+            edge_key: edge_canon_key
+                .get(&edge)
+                .cloned()
+                .unwrap_or_else(|| fallback_edge_canon_key(edge)),
+            alpha_lo: OrdF64::canonical(alpha[0].min(alpha[1])),
+            alpha_hi: OrdF64::canonical(alpha[0].max(alpha[1])),
+        }
+    };
+    for link in &mut links {
+        let sk_a = side_key(link.e_a, link.alpha_a);
+        let sk_b = side_key(link.e_b, link.alpha_b);
+        let (e0, mut a0, e1, mut a1, swapped) = if sk_a <= sk_b {
+            (link.e_a, link.alpha_a, link.e_b, link.alpha_b, false)
+        } else {
+            (link.e_b, link.alpha_b, link.e_a, link.alpha_a, true)
+        };
+        if a0[0] > a0[1] {
+            a0.swap(0, 1);
+            a1.swap(0, 1);
+        }
+        link.canon_e0 = e0;
+        link.canon_alpha0 = a0;
+        link.canon_e1 = e1;
+        link.canon_alpha1 = a1;
+        link.canon_swapped = swapped;
+    }
+    links.sort_by(|x, y| {
+        let x0 = side_key(x.canon_e0, x.canon_alpha0);
+        let y0 = side_key(y.canon_e0, y.canon_alpha0);
+        x0.cmp(&y0)
+            .then_with(|| {
+                let x1 = side_key(x.canon_e1, x.canon_alpha1);
+                let y1 = side_key(y.canon_e1, y.canon_alpha1);
+                x1.cmp(&y1)
+            })
+            .then_with(|| x.seam_id.cmp(&y.seam_id))
+            .then_with(|| {
+                OrdF64::canonical(x.canon_alpha0[0]).cmp(&OrdF64::canonical(y.canon_alpha0[0]))
+            })
+            .then_with(|| {
+                OrdF64::canonical(x.canon_alpha0[1]).cmp(&OrdF64::canonical(y.canon_alpha0[1]))
+            })
+            .then_with(|| {
+                OrdF64::canonical(x.canon_alpha1[0]).cmp(&OrdF64::canonical(y.canon_alpha1[0]))
+            })
+            .then_with(|| {
+                OrdF64::canonical(x.canon_alpha1[1]).cmp(&OrdF64::canonical(y.canon_alpha1[1]))
+            })
+    });
 
     let eps_alpha: BTreeMap<(usize, usize), f64> = min_delta_k
         .into_iter()
@@ -361,6 +568,7 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
         eps_alpha,
         snap_alpha,
         edge_len_m,
+        edge_canon_key,
     }
 }
 
@@ -436,11 +644,15 @@ fn mark_overflow_component(
         let Some(incident) = links_by_edge.get(&edge) else {
             continue;
         };
-        for &(link_idx, src_is_b) in incident {
+        for &(link_idx, src_is_canon1) in incident {
             let link = &links[link_idx];
             overflow_participants.push((link.seam_idx, link.leaf_a, false));
             overflow_participants.push((link.seam_idx, link.leaf_b, true));
-            let opp = if src_is_b { link.e_a } else { link.e_b };
+            let opp = if src_is_canon1 {
+                link.canon_e0
+            } else {
+                link.canon_e1
+            };
             if overflow_edges.insert(opp) {
                 bfs.push_back(opp);
             }
@@ -448,8 +660,9 @@ fn mark_overflow_component(
     }
 }
 
-/// Propagates exact 1D breakpoints across `links` starting from `overlapping_edges` until
-/// convergence or until a canonical edge exceeds `max_cuts_per_edge`.
+/// Propagates exact 1D breakpoints across canonically ordered `links` starting from
+/// `overlapping_edges` (seeded in `edge_canon_key` order) until convergence or until a
+/// canonical edge exceeds `max_cuts_per_edge`.
 ///
 /// Cuts are never moved during propagation (deduplication uses `eps_alpha` only). Each trace
 /// carries its ancestry `(edge, alpha, cumulative_physical_scale)`: when a trace closes a simple
@@ -462,6 +675,7 @@ pub(crate) fn co_refine_1d(
     eps_alpha: &BTreeMap<(usize, usize), f64>,
     snap_alpha: &BTreeMap<(usize, usize), f64>,
     edge_len_m: &BTreeMap<(usize, usize), f64>,
+    edge_canon_key: &BTreeMap<(usize, usize), EdgeCanonKey>,
     overlapping_edges: &BTreeSet<(usize, usize)>,
     max_cuts_per_edge: usize,
 ) -> CorefinedCuts {
@@ -469,19 +683,23 @@ pub(crate) fn co_refine_1d(
     let mut links_by_edge: BTreeMap<(usize, usize), Vec<(usize, bool)>> = BTreeMap::new();
     for (idx, link) in links.iter().enumerate() {
         links_by_edge
-            .entry(link.e_a)
+            .entry(link.canon_e0)
             .or_default()
             .push((idx, false));
-        links_by_edge.entry(link.e_b).or_default().push((idx, true));
+        links_by_edge
+            .entry(link.canon_e1)
+            .or_default()
+            .push((idx, true));
     }
 
     let mut overflow_edges = BTreeSet::new();
     let mut overflow_participants = Vec::new();
-    let initial_overflow: Vec<(usize, usize)> = cuts
+    let mut initial_overflow: Vec<(usize, usize)> = cuts
         .iter()
         .filter(|(_, edge_cuts)| edge_cuts.len() > max_cuts_per_edge)
         .map(|(&edge, _)| edge)
         .collect();
+    initial_overflow.sort_by(|&a, &b| cmp_edges_canon(a, b, edge_canon_key));
     for edge in initial_overflow {
         mark_overflow_component(
             edge,
@@ -500,8 +718,11 @@ pub(crate) fn co_refine_1d(
         path: Vec<((usize, usize), f64, f64)>,
     }
 
+    let mut seed_edges: Vec<(usize, usize)> = overlapping_edges.iter().copied().collect();
+    seed_edges.sort_by(|&a, &b| cmp_edges_canon(a, b, edge_canon_key));
+
     let mut queue: VecDeque<PropItem> = VecDeque::new();
-    for &edge in overlapping_edges {
+    for edge in seed_edges {
         if overflow_edges.contains(&edge) {
             continue;
         }
@@ -528,15 +749,15 @@ pub(crate) fn co_refine_1d(
         let Some(incident) = links_by_edge.get(&e) else {
             continue;
         };
-        for &(link_idx, src_is_b) in incident {
+        for &(link_idx, src_is_canon1) in incident {
             if item.last_link == Some(link_idx) {
                 continue;
             }
             let link = &links[link_idx];
-            let (src_alpha, e_opp, dst_alpha) = if src_is_b {
-                (link.alpha_b, link.e_a, link.alpha_a)
+            let (src_alpha, e_opp, dst_alpha) = if src_is_canon1 {
+                (link.canon_alpha1, link.canon_e0, link.canon_alpha0)
             } else {
-                (link.alpha_a, link.e_b, link.alpha_b)
+                (link.canon_alpha0, link.canon_e1, link.canon_alpha1)
             };
             if overflow_edges.contains(&e_opp) {
                 continue;
@@ -637,6 +858,10 @@ pub(crate) fn co_refine_1d(
 }
 
 /// One connected component of the 1D sub-interval correspondence graph.
+///
+/// Nodes (`0..sub_edges.len()`), `link_edges`, and components are ordered by `edge_canon_key`
+/// and canonical link orientation, independent of `template.panels`, `template.seams`, and
+/// A/B seam side swaps.
 pub(crate) struct Component1d {
     /// Canonical edge `(v_min, v_max)` for each sub-interval in this component.
     pub sub_edges: Vec<(usize, usize)>,
@@ -644,20 +869,40 @@ pub(crate) struct Component1d {
     pub sub_spans: Vec<[f64; 2]>,
     /// Deduplicated undirected edges `(local_u, local_v, seam_idx)` linking sub-intervals.
     pub graph_edges: Vec<(usize, usize, usize)>,
-    /// Deduplicated directed mutual link edges `(local_a, local_b, link_idx)` where `local_a`
-    /// lies on `links[link_idx].e_a` and `local_b` lies on `links[link_idx].e_b`.
+    /// Deduplicated directed mutual link edges `(local_0, local_1, link_idx)` where `local_0`
+    /// lies on `links[link_idx].canon_e0` and `local_1` lies on `links[link_idx].canon_e1`.
     pub link_edges: Vec<(usize, usize, usize)>,
     /// Deduplicated `(seam_idx, leaf_idx, is_b)` participating in this component.
     pub participants: Vec<(usize, usize, bool)>,
 }
 
+/// Returns `true` iff at least one sub-interval in `comp` is either a full mesh edge or
+/// wider than `CO_REFINE_SNAP_M` (10 µm) in physical rest length.
+pub(crate) fn component_is_non_sliver(
+    comp: &Component1d,
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    edge_len_m: &BTreeMap<(usize, usize), f64>,
+) -> bool {
+    comp.sub_edges
+        .iter()
+        .zip(&comp.sub_spans)
+        .any(|(&edge, &[c0, c1])| {
+            let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
+            let full_edge = c0 <= eps && 1.0 - c1 <= eps;
+            let len_m = edge_len_m.get(&edge).copied().unwrap_or(0.0);
+            full_edge || (c1 - c0) * len_m > CO_REFINE_SNAP_M
+        })
+}
+
 /// Builds connected components of the 1D sub-interval union-find over non-overflowing edges
-/// using symmetric mutual midpoint matching (`link(mid(j_a)) in j_b` AND
-/// `link^{-1}(mid(j_b)) in j_a`).
+/// using symmetric mutual midpoint matching (`link(mid(j_0)) in j_1` AND
+/// `link^{-1}(mid(j_1)) in j_0`), with node numbering and edge ordering driven solely by
+/// `edge_canon_key` and canonical link order.
 /// When `closed_only` is `true`, only links with `link.closed == true` are unioned.
 pub(crate) fn build_1d_components(
     links: &[EdgeLink],
     eps_alpha: &BTreeMap<(usize, usize), f64>,
+    edge_canon_key: &BTreeMap<(usize, usize), EdgeCanonKey>,
     corefined: &CorefinedCuts,
     closed_only: bool,
 ) -> Vec<Component1d> {
@@ -666,10 +911,18 @@ pub(crate) fn build_1d_components(
     let mut all_sub_edges: Vec<(usize, usize)> = Vec::new();
     let mut all_sub_spans: Vec<[f64; 2]> = Vec::new();
 
-    for (&edge, edge_cuts) in &corefined.cuts {
-        if corefined.overflow_edges.contains(&edge) {
+    let mut ordered_edges: Vec<(usize, usize)> = corefined
+        .cuts
+        .keys()
+        .copied()
+        .filter(|e| !corefined.overflow_edges.contains(e))
+        .collect();
+    ordered_edges.sort_by(|&a, &b| cmp_edges_canon(a, b, edge_canon_key));
+
+    for edge in ordered_edges {
+        let Some(edge_cuts) = corefined.cuts.get(&edge) else {
             continue;
-        }
+        };
         let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
         for j in 0..edge_cuts.len().saturating_sub(1) {
             if edge_cuts[j + 1] - edge_cuts[j] > eps {
@@ -690,88 +943,93 @@ pub(crate) fn build_1d_components(
         if closed_only && !link.closed {
             continue;
         }
-        if corefined.overflow_edges.contains(&link.e_a)
-            || corefined.overflow_edges.contains(&link.e_b)
+        if corefined.overflow_edges.contains(&link.canon_e0)
+            || corefined.overflow_edges.contains(&link.canon_e1)
         {
             continue;
         }
-        let eps_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
-        let eps_b = eps_alpha.get(&link.e_b).copied().unwrap_or(EPS);
-        let (Some(cuts_a), Some(cuts_b)) =
-            (corefined.cuts.get(&link.e_a), corefined.cuts.get(&link.e_b))
-        else {
+        let eps_0 = eps_alpha.get(&link.canon_e0).copied().unwrap_or(EPS);
+        let eps_1 = eps_alpha.get(&link.canon_e1).copied().unwrap_or(EPS);
+        let (Some(cuts_0), Some(cuts_1)) = (
+            corefined.cuts.get(&link.canon_e0),
+            corefined.cuts.get(&link.canon_e1),
+        ) else {
             continue;
         };
-        if cuts_a.len() < 2 || cuts_b.len() < 2 {
+        if cuts_0.len() < 2 || cuts_1.len() < 2 {
             continue;
         }
-        let [a0, a1] = link.alpha_a;
-        let [b0, b1] = link.alpha_b;
+        let [a0, a1] = link.canon_alpha0;
+        let [b0, b1] = link.canon_alpha1;
         let a_lo = a0.min(a1);
         let a_hi = a0.max(a1);
         let b_lo = b0.min(b1);
         let b_hi = b0.max(b1);
         let span_a = a1 - a0;
         let span_b = b1 - b0;
-        if span_a.abs() <= eps_a || span_b.abs() <= eps_b {
+        if span_a.abs() <= eps_0 || span_b.abs() <= eps_1 {
             continue;
         }
         let scale = span_b.abs() / span_a.abs();
-        let j_start = cuts_a.partition_point(|&c| a_lo - c > eps_a);
-        let j_end = cuts_a
-            .partition_point(|&c| c - a_hi <= eps_a)
+        let j_start = cuts_0.partition_point(|&c| a_lo - c > eps_0);
+        let j_end = cuts_0
+            .partition_point(|&c| c - a_hi <= eps_0)
             .saturating_sub(1);
         if j_start >= j_end {
             continue;
         }
 
-        for j_a in j_start..j_end {
-            let c0 = cuts_a[j_a];
-            let c1 = cuts_a[j_a + 1];
-            if a_lo - c0 > eps_a || c1 - a_hi > eps_a {
+        for j_0 in j_start..j_end {
+            let c0 = cuts_0[j_0];
+            let c1 = cuts_0[j_0 + 1];
+            if a_lo - c0 > eps_0 || c1 - a_hi > eps_0 {
                 continue;
             }
-            let width_a = c1 - c0;
-            if width_a <= eps_a || width_a * scale <= eps_b {
+            let width_0 = c1 - c0;
+            if width_0 <= eps_0 || width_0 * scale <= eps_1 {
                 continue;
             }
             let alpha_m = 0.5 * (c0 + c1);
             let theta = ((alpha_m - a0) / span_a).clamp(0.0, 1.0);
             let beta_m = b0 + theta * span_b;
-            let pos_b = cuts_b.partition_point(|&c| c <= beta_m);
-            let j_b = pos_b.saturating_sub(1).min(cuts_b.len() - 2);
+            let pos_1 = cuts_1.partition_point(|&c| c <= beta_m);
+            let j_1 = pos_1.saturating_sub(1).min(cuts_1.len() - 2);
 
-            // Symmetric mutual partner verification: `j_b` must lie within `[b_lo, b_hi]`
-            // and map its own midpoint back into `j_a`, guaranteeing complete symmetry under
-            // swapping side A and side B and preventing <= 10 µm stopped slivers from bridging
-            // adjacent large intervals across mesh vertices.
-            let d0 = cuts_b[j_b];
-            let d1 = cuts_b[j_b + 1];
-            if b_lo - d0 > eps_b || d1 - b_hi > eps_b {
+            // Symmetric mutual partner verification: `j_1` must lie within `[b_lo, b_hi]`
+            // and map its own midpoint back into `j_0`, preventing <= 10 µm stopped slivers
+            // from bridging adjacent large intervals across mesh vertices.
+            let d0 = cuts_1[j_1];
+            let d1 = cuts_1[j_1 + 1];
+            if b_lo - d0 > eps_1 || d1 - b_hi > eps_1 {
                 continue;
             }
-            let width_b = d1 - d0;
-            if width_b <= eps_b || width_b / scale <= eps_a {
+            let width_1 = d1 - d0;
+            if width_1 <= eps_1 || width_1 / scale <= eps_0 {
                 continue;
             }
             let beta_m2 = 0.5 * (d0 + d1);
             let theta_back = ((beta_m2 - b0) / span_b).clamp(0.0, 1.0);
             let alpha_m2 = a0 + theta_back * span_a;
-            let pos_a = cuts_a.partition_point(|&c| c <= alpha_m2);
-            let j_a_back = pos_a.saturating_sub(1).min(cuts_a.len() - 2);
-            if j_a_back != j_a {
+            let pos_0 = cuts_0.partition_point(|&c| c <= alpha_m2);
+            let j_0_back = pos_0.saturating_sub(1).min(cuts_0.len() - 2);
+            if j_0_back != j_0 {
                 continue;
             }
 
-            if let (Some(&id_a), Some(&id_b)) = (
-                sub_id_map.get(&(link.e_a, j_a)),
-                sub_id_map.get(&(link.e_b, j_b)),
+            if let (Some(&id_0), Some(&id_1)) = (
+                sub_id_map.get(&(link.canon_e0, j_0)),
+                sub_id_map.get(&(link.canon_e1, j_1)),
             ) {
-                uf.union(id_a, id_b);
-                sub_participants[id_a].push((link.seam_idx, link.leaf_a, false));
-                sub_participants[id_b].push((link.seam_idx, link.leaf_b, true));
-                raw_edges.push((id_a, id_b, link.seam_idx));
-                raw_link_edges.push((id_a, id_b, link_idx));
+                uf.union(id_0, id_1);
+                if link.canon_swapped {
+                    sub_participants[id_0].push((link.seam_idx, link.leaf_b, true));
+                    sub_participants[id_1].push((link.seam_idx, link.leaf_a, false));
+                } else {
+                    sub_participants[id_0].push((link.seam_idx, link.leaf_a, false));
+                    sub_participants[id_1].push((link.seam_idx, link.leaf_b, true));
+                }
+                raw_edges.push((id_0, id_1, link.seam_idx));
+                raw_link_edges.push((id_0, id_1, link_idx));
             }
         }
     }
@@ -797,11 +1055,12 @@ pub(crate) fn build_1d_components(
             .push((u, v, link_idx));
     }
 
-    let mut out = Vec::new();
+    let mut keyed_out: Vec<(usize, Component1d)> = Vec::new();
     for (root, nodes) in comp_nodes {
         let Some(edges_raw) = comp_edges.remove(&root) else {
             continue;
         };
+        let min_global = nodes[0];
         let link_edges_raw = comp_link_edges.remove(&root).unwrap_or_default();
         let mut local_index: BTreeMap<usize, usize> = BTreeMap::new();
         let mut sub_edges = Vec::with_capacity(nodes.len());
@@ -834,22 +1093,26 @@ pub(crate) fn build_1d_components(
         link_edges.sort_unstable();
         link_edges.dedup();
 
-        out.push(Component1d {
-            sub_edges,
-            sub_spans,
-            graph_edges,
-            link_edges,
-            participants,
-        });
+        keyed_out.push((
+            min_global,
+            Component1d {
+                sub_edges,
+                sub_spans,
+                graph_edges,
+                link_edges,
+                participants,
+            },
+        ));
     }
-    out
+    keyed_out.sort_by_key(|(min_global, _)| *min_global);
+    keyed_out.into_iter().map(|(_, comp)| comp).collect()
 }
 
 fn eval_link_point(link: &EdgeLink, forward: bool, x: f64) -> f64 {
     let (src, dst) = if forward {
-        (link.alpha_a, link.alpha_b)
+        (link.canon_alpha0, link.canon_alpha1)
     } else {
-        (link.alpha_b, link.alpha_a)
+        (link.canon_alpha1, link.canon_alpha0)
     };
     let denom = src[1] - src[0];
     if denom == 0.0 {
@@ -871,9 +1134,9 @@ fn compose_affine_path(
     for &(link_idx, forward) in path {
         let link = &links[link_idx];
         let (src_e, src_a, dst_b) = if forward {
-            (link.e_a, link.alpha_a, link.alpha_b)
+            (link.canon_e0, link.canon_alpha0, link.canon_alpha1)
         } else {
-            (link.e_b, link.alpha_b, link.alpha_a)
+            (link.canon_e1, link.canon_alpha1, link.canon_alpha0)
         };
         let eps_src = eps_alpha.get(&src_e).copied().unwrap_or(EPS);
         let src_span = src_a[1] - src_a[0];
@@ -1233,15 +1496,15 @@ fn build_initial_cuts(
 ) -> BTreeMap<(usize, usize), Vec<f64>> {
     let mut cuts: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
     for link in links {
-        let tol_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
-        let entry_a = cuts.entry(link.e_a).or_default();
-        entry_a.push(snap_alpha_endpoint(link.alpha_a[0], tol_a));
-        entry_a.push(snap_alpha_endpoint(link.alpha_a[1], tol_a));
+        let tol_0 = eps_alpha.get(&link.canon_e0).copied().unwrap_or(EPS);
+        let entry_0 = cuts.entry(link.canon_e0).or_default();
+        entry_0.push(snap_alpha_endpoint(link.canon_alpha0[0], tol_0));
+        entry_0.push(snap_alpha_endpoint(link.canon_alpha0[1], tol_0));
 
-        let tol_b = eps_alpha.get(&link.e_b).copied().unwrap_or(EPS);
-        let entry_b = cuts.entry(link.e_b).or_default();
-        entry_b.push(snap_alpha_endpoint(link.alpha_b[0], tol_b));
-        entry_b.push(snap_alpha_endpoint(link.alpha_b[1], tol_b));
+        let tol_1 = eps_alpha.get(&link.canon_e1).copied().unwrap_or(EPS);
+        let entry_1 = cuts.entry(link.canon_e1).or_default();
+        entry_1.push(snap_alpha_endpoint(link.canon_alpha1[0], tol_1));
+        entry_1.push(snap_alpha_endpoint(link.canon_alpha1[1], tol_1));
     }
     for (edge, edge_cuts) in &mut cuts {
         let tol = eps_alpha.get(edge).copied().unwrap_or(EPS);
@@ -1508,8 +1771,11 @@ mod tests {
         let knots = [[0.0, 0.0], [1.0, 1.0]];
         let active = [ActiveSeamCurve {
             seam_idx: 0,
+            seam_id: "mn_junction",
             a: &a,
             b: &b,
+            a_keys: &[],
+            b_keys: &[],
             a_is_internal_line: &[true, true],
             b_is_internal_line: &[false, false],
             knots: &knots,
@@ -1575,8 +1841,11 @@ mod tests {
         let active_same_q = [
             ActiveSeamCurve {
                 seam_idx: 0,
+                seam_id: "s0",
                 a: &a0,
                 b: &b0,
+                a_keys: &[],
+                b_keys: &[],
                 a_is_internal_line: &[true],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1585,8 +1854,11 @@ mod tests {
             },
             ActiveSeamCurve {
                 seam_idx: 1,
+                seam_id: "s1q",
                 a: &a1,
                 b: &b1_same_q,
+                a_keys: &[],
+                b_keys: &[],
                 a_is_internal_line: &[true],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1609,8 +1881,11 @@ mod tests {
         let active_cross = [
             ActiveSeamCurve {
                 seam_idx: 0,
+                seam_id: "s0",
                 a: &a0,
                 b: &b0,
+                a_keys: &[],
+                b_keys: &[],
                 a_is_internal_line: &[true],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1619,8 +1894,11 @@ mod tests {
             },
             ActiveSeamCurve {
                 seam_idx: 1,
+                seam_id: "s1r",
                 a: &a1,
                 b: &b1_other_r,
+                a_keys: &[],
+                b_keys: &[],
                 a_is_internal_line: &[true],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1664,8 +1942,11 @@ mod tests {
         let active = [
             ActiveSeamCurve {
                 seam_idx: 0,
+                seam_id: "outer0",
                 a: &e1,
                 b: &q,
+                a_keys: &[],
+                b_keys: &[],
                 a_is_internal_line: &[false],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1674,8 +1955,11 @@ mod tests {
             },
             ActiveSeamCurve {
                 seam_idx: 1,
+                seam_id: "outer1",
                 a: &e2,
                 b: &r,
+                a_keys: &[],
+                b_keys: &[],
                 a_is_internal_line: &[false],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1738,8 +2022,11 @@ mod tests {
         let active = [
             ActiveSeamCurve {
                 seam_idx: 0,
+                seam_id: "abut0",
                 a: &h0,
                 b: &pa,
+                a_keys: &[],
+                b_keys: &[],
                 a_is_internal_line: &[false],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1748,8 +2035,11 @@ mod tests {
             },
             ActiveSeamCurve {
                 seam_idx: 1,
+                seam_id: "abut1",
                 a: &h1,
                 b: &pb,
+                a_keys: &[],
+                b_keys: &[],
                 a_is_internal_line: &[false],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1798,8 +2088,11 @@ mod tests {
             CompiledSeam::compile_until_ref(&dummy_spec("torn"), &a, &b, 1.0, &torn).unwrap();
         let active_torn = [ActiveSeamCurve {
             seam_idx: 0,
+            seam_id: "torn",
             a: &a,
             b: &b,
+            a_keys: &[],
+            b_keys: &[],
             a_is_internal_line: &[true, true],
             b_is_internal_line: &[false, false],
             knots: &knots,
@@ -1816,8 +2109,11 @@ mod tests {
             CompiledSeam::compile_until_ref(&dummy_spec("zip"), &a, &b, 0.4, &[]).unwrap();
         let active_zip = [ActiveSeamCurve {
             seam_idx: 0,
+            seam_id: "zip",
             a: &a,
             b: &b,
+            a_keys: &[],
+            b_keys: &[],
             a_is_internal_line: &[true, true],
             b_is_internal_line: &[false, false],
             knots: &knots,
@@ -1878,11 +2174,17 @@ mod tests {
         let b = BoundaryCurve::new(&mesh, vec![2, 3], [0.0, 1.0], false).unwrap();
         let c = BoundaryCurve::new(&mesh, vec![4, 5], [0.0, 1.0], false).unwrap();
         let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let ka = [("A".to_string(), "edge:e".to_string())];
+        let kb = [("B".to_string(), "edge:e".to_string())];
+        let kc = [("C".to_string(), "edge:e".to_string())];
         let active = [
             ActiveSeamCurve {
                 seam_idx: 0,
+                seam_id: "s0",
                 a: &a,
                 b: &b,
+                a_keys: &ka,
+                b_keys: &kb,
                 a_is_internal_line: &[false],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1891,8 +2193,11 @@ mod tests {
             },
             ActiveSeamCurve {
                 seam_idx: 1,
+                seam_id: "s1",
                 a: &a,
                 b: &c,
+                a_keys: &ka,
+                b_keys: &kc,
                 a_is_internal_line: &[false],
                 b_is_internal_line: &[false],
                 knots: &knots,
@@ -1908,6 +2213,7 @@ mod tests {
             &extracted.eps_alpha,
             &extracted.snap_alpha,
             &extracted.edge_len_m,
+            &extracted.edge_canon_key,
             &overlapping,
             4096,
         );
@@ -1923,7 +2229,13 @@ mod tests {
             corefined.cuts.get(&(4, 5)).map(Vec::as_slice),
             Some(&[0.0, 1.0][..])
         );
-        let comps = build_1d_components(&extracted.links, &extracted.eps_alpha, &corefined, false);
+        let comps = build_1d_components(
+            &extracted.links,
+            &extracted.eps_alpha,
+            &extracted.edge_canon_key,
+            &corefined,
+            false,
+        );
         assert_eq!(comps.len(), 1);
         assert_eq!(comps[0].sub_edges, vec![(0, 1), (2, 3), (4, 5)]);
     }

@@ -1,5 +1,23 @@
 # Repository handoff
 
+## v0.2.9 front 3 Step 1 third correction (A1d): canonical order independence, non-sliver cycle filter, and per-piece suppression warnings (`t3/v029-multilayer-seams`) — 16 December 2026
+
+Applied the first commit on top of `a9cb952` (`t3/v029-multilayer-seams`) implementing the owner decisions from the independent review of `a9cb952` without redesigning the co-refinement algorithm or modifying any test from `v029-base` (`71da698`):
+
+- **Order independence by construction (`src/garment/seam/exclusions.rs`, `src/garment/seam/ownership.rs`, `src/garment/template.rs`):**
+  - Assigned every canonical mesh edge an order-independent `EdgeCanonKey = (panel_id, boundary_name, edge_knot_start)` (taking the minimum across collinear boundaries sharing an edge; never using vertex indices), oriented both sides of every `EdgeLink` canonically (`canon_e0/canon_alpha0` vs `canon_e1/canon_alpha1`, with `canon_alpha0[0] <= canon_alpha0[1]`), and sorted `ExtractedEdgeLinks.links` by `(side_key_0, side_key_1, seam_id, ...)` before propagation.
+  - Applied the same canonical edge and link ordering across `co_refine_1d` (overflow checks, queue seed order, adjacency order), `build_1d_components` (global/local sub-interval numbering, mutual link matching, directed `link_edges` orientation, component order), and `component_has_shifted_self_cycle` (BFS root, adjacency order, and Check A/B composition).
+  - **Declared limit (`docs/sewing-audit.md`, `docs/architecture.md`):** when several cycles share edges and each individual cycle is within 10 µm, their combined shift across composite multi-cycle paths may be accepted, and ease can amplify it (e.g. 0.90 mm under 100× ease); single cycles above 10 µm remain rejected, and every multi-cycle case yields one deterministic outcome regardless of panel order, seam order, or A/B side orientation.
+- **Non-sliver redundant-cycle filter (`src/garment/seam/ownership.rs`, `src/garment/seam/exclusions.rs`):**
+  - Applied the same `component_is_non_sliver` filter used by Rule 3 to redundant-cycle extraction in both `validate_ownership` and `closed_redundant_cycles`, removing spurious `redundant_seam_cycle` warnings on alternating zippers with `<= 10 µm` switch-point rounding overlaps while preserving exact single-warning reporting on genuine redundant 3-seam cycles.
+- **Per-seam and per-deactivated-piece suppression warnings (`src/garment/seam/audit.rs`):**
+  - Kept one `inactive_overlapping_ownership` warning per suppressed seam that would conflict if it became active (`active + [seam]`, including seams both inactive and on a deactivated piece or spanning two deactivated pieces), removed the per-seam cohort logic, and added one `inactive_overlapping_ownership` warning per deactivated piece (`sewing: true`), naming the piece, when reactivating that piece alone (`active + piece_seams`) would fail.
+  - **Declared limit (`docs/sewing-audit.md`, `docs/architecture.md`):** reactivating several deactivated pieces simultaneously is not checked by single-piece audit trials (multi-piece reactivation still fails transactionally in authoring).
+  - Updated stale doc comment on `CO_REFINE_SNAP_M` in `src/garment/seam/exclusions.rs`.
+- **Branch-only test updates (`tests/multilayer_seams.rs`; zero `71da698` tests modified):**
+  - Updated `dup_deactivated`, `chain9_deactivated`, and Route B assertions (all added on this branch) from the old per-seam cohort warnings to the approved per-deactivated-piece warning naming the deactivated panel (`dup_deactivated`: `["s0", "s1"]` → `["partner"]`; `chain9_deactivated`: `["ch-7"]` → `["ch-7", "c8"]`; Route B: 2 per-seam warnings → 1 warning naming `panel B`).
+  - Added `co_refinement_multi_cycle_order_independence_by_construction` (all A/B swap combinations + 24 random mixed permutations each on Figure-8 16 µm, shared-loop 0.90 mm + `already_present` variant, and 3-loop 24 µm), `alternating_zipper_sub_micrometre_overlap_emits_zero_redundant_cycle_warnings`, and `audit_m2_suppression_warnings_per_seam_and_per_deactivated_piece`.
+
 ## v0.2.9 front 3 Step 1 second correction (A1c): sound 10 µm co-refinement tolerance and per-seam suppressed audit warnings (`t3/v029-multilayer-seams`) — 15 December 2026
 
 Applied the second Step 1 correction commit on top of `e6407a8` (`t3/v029-multilayer-seams`) resolving the independent review findings (`B1`, `B2`, `B3`, `M1`, `L1`, `L2`) without changing serialized formats (`Project` v1, `GarmentTemplate` v2, `FittingProject` v1, `.fcraft` v1), Rules 1–2, `find_overlapping_edges`, `eps_alpha`, or any test that existed on `v029-base` (`71da698`):

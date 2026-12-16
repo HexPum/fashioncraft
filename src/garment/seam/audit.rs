@@ -384,6 +384,7 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
     }
     let mut redundant_cycles = ownership.redundant_cycles;
     let mut inactive_conflict_seams: BTreeSet<usize> = BTreeSet::new();
+    let mut deactivated_conflict_panels: BTreeSet<&str> = BTreeSet::new();
     if owned_seams.iter().any(|s| s.suppressed) {
         fn make_input<'a>(s: &'a OwnedAuditSeam<'a>) -> OwnershipSeam<'a> {
             OwnershipSeam {
@@ -399,9 +400,10 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         let active_len = ownership_inputs.len();
         let mut trial_inputs = ownership_inputs;
 
-        // Validate each suppressed seam individually against the active set so a warning
-        // means "reactivating this seam alone would fail", never blaming innocent inactive
-        // seams that happen to share a component with an unrelated invalid inactive seam.
+        // Per-seam trial: emit one `inactive_overlapping_ownership` warning for each suppressed
+        // seam that would conflict if it became active (active seams + that one seam). A seam
+        // that is both inactive and on a deactivated piece, or spans two deactivated pieces,
+        // is still checked and warned here if it would conflict when active.
         for s in owned_seams.iter().filter(|s| s.suppressed) {
             trial_inputs.push(make_input(s));
             let trial = validate_ownership(&trial_inputs);
@@ -418,11 +420,12 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             }
         }
 
-        // Also validate each deactivated-sewing panel's reactivation cohort (all non-inactive
-        // seams whose only deactivated panel is `panel`) when it has >= 2 seams, because
-        // reactivating a deactivated panel re-enables all of its seams together.
+        // Per-deactivated-piece trial: emit one warning per deactivated panel (`sewing: true`),
+        // naming the panel, when reactivating that panel alone (active seams + all seams that
+        // panel's reactivation would activate) would fail ownership validation. Reactivating
+        // several deactivated panels simultaneously is a documented limit not checked here.
         for &panel in &unsewn {
-            let mut cohort_indices: BTreeSet<usize> = BTreeSet::new();
+            let mut piece_seam_indices: BTreeSet<usize> = BTreeSet::new();
             for s in owned_seams.iter().filter(|s| s.suppressed) {
                 let spec = &template.seams[s.seam_idx];
                 if template.inactive_seams.contains(&spec.id) {
@@ -433,18 +436,21 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                     .references()
                     .any(|r| r.panel != panel && unsewn.contains(r.panel.as_str()));
                 if touches_panel && !blocked_by_other {
-                    cohort_indices.insert(s.seam_idx);
+                    piece_seam_indices.insert(s.seam_idx);
                     trial_inputs.push(make_input(s));
                 }
             }
-            if cohort_indices.len() >= 2 {
+            if !piece_seam_indices.is_empty() {
                 let trial = validate_ownership(&trial_inputs);
-                for (seam_idx, _) in trial.boundary_conflicts {
-                    if cohort_indices.contains(&seam_idx) {
-                        inactive_conflict_seams.insert(seam_idx);
-                    }
+                if trial
+                    .boundary_conflicts
+                    .iter()
+                    .any(|&(seam_idx, _)| piece_seam_indices.contains(&seam_idx))
+                {
+                    deactivated_conflict_panels.insert(panel);
+                } else {
+                    redundant_cycles.extend(trial.redundant_cycles);
                 }
-                redundant_cycles.extend(trial.redundant_cycles);
             }
             trial_inputs.truncate(active_len);
         }
@@ -465,6 +471,12 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             format!(
                 "Inactive or deactivated seam {id} would conflict with seam ownership if reactivated"
             ),
+        ));
+    }
+    for panel in deactivated_conflict_panels {
+        warnings.push(diagnostic(
+            "inactive_overlapping_ownership",
+            format!("Reactivating deactivated panel {panel} would conflict with seam ownership"),
         ));
     }
     let junctions = endpoints

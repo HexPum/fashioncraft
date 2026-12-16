@@ -77,11 +77,16 @@ boundary curves build cleanly (including open or partially closed
 and seams touching panels deactivated with `sewing: true` are left out of the
 fatal ownership rules (Rules 1–4) in both the compiler and `audit::report` so
 previously saved documents keep opening; `audit::report` validates each
-suppressed seam individually against the active set (and each
-deactivated-sewing panel's non-inactive seam cohort when reactivating that
-panel would enable multiple seams together), emitting one non-fatal
+suppressed seam individually against the active set (emitting one non-fatal
 `inactive_overlapping_ownership` entry in `SewingAudit.warnings` per suppressed
-seam whose reactivation would fail (keeping `valid == compile().is_ok()`).
+seam that would conflict if it became active, including seams that are both
+inactive and on a deactivated piece or span two deactivated pieces), plus one
+non-fatal `inactive_overlapping_ownership` warning per deactivated piece
+(`sewing: true`), naming the piece, when reactivating that piece alone (active
+seams plus the seams that piece's reactivation would activate) would fail
+(keeping `valid == compile().is_ok()`). Declared limit: reactivating several
+deactivated pieces simultaneously is not checked by single-piece audit trials,
+although multi-piece reactivation still fails transactionally in authoring.
 Multiple active seams may share an overlapping boundary interval when joining
 distinct partner boundaries, subject to four structural rules:
 
@@ -98,32 +103,45 @@ distinct partner boundaries, subject to four structural rules:
    sewn together at any 1D seam point (with an $O(M \log M)$ per-boundary fast
    pre-filter).
 4. No shifted self-cycles and bounded 1D co-refinement
-   (`MAX_CUTS_PER_EDGE = 4096`). Co-refinement propagates exact breakpoints
-   (deduplicated only by `eps_alpha(e)`, never moving cuts per hop or snapping
-   them onto mesh vertices) while tracking each trace's ancestry and physical
-   scale, stopping a trace only when a simple cycle closes with total physical
-   round-trip displacement within 10 µm (`CO_REFINE_SNAP_M = 1e-5`, matching
-   `EPS_SNAP_M`) across every edge on the cycle. `build_1d_components` matches
-   sub-intervals symmetrically via mutual midpoint inclusion, and Rule 4 checks
-   exact composed affine displacements (both between sub-intervals on the same
-   canonical mesh edge and around fundamental cycles in each component) against
-   10 µm without altering `eps_alpha` in Rules 1–2 or overlap detection. Total
-   round-trip shifts strictly above 10 µm — even when built from multiple hops
-   below 10 µm, amplified by ease, or separated by intermediate bystander
-   cuts — are rejected deterministically (independent of panel order, seam
-   order, or side A/B orientation) either as a shifted self-cycle or as
-   unbounded refinement when exceeding `MAX_CUTS_PER_EDGE`. Cut-budget overflow
-   is classified as an `overlapping_ownership` conflict (`valid = false`),
-   never a fatal audit error, preserving compiler/audit validity parity.
+   (`MAX_CUTS_PER_EDGE = 4096`). Before propagation, links and starting cuts are
+   placed in a canonical order keyed by `(panel_id, boundary_key, position along
+   the boundary, seam_id)` with the two sides of every link oriented canonically
+   (never ordered by mesh vertex indices), and the same canonical order drives
+   `co_refine_1d`, `build_1d_components`, and `component_has_shifted_self_cycle`
+   (BFS root and adjacency order), guaranteeing identical outcomes regardless of
+   panel order, seam order, or A/B side orientation. Co-refinement propagates
+   exact breakpoints (deduplicated only by `eps_alpha(e)`, never moving cuts per
+   hop or snapping them onto mesh vertices) while tracking each trace's ancestry
+   and physical scale, stopping a trace when a simple cycle closes with total
+   physical round-trip displacement within 10 µm (`CO_REFINE_SNAP_M = 1e-5`,
+   matching `EPS_SNAP_M`) across every edge on the cycle. `build_1d_components`
+   matches sub-intervals symmetrically via mutual midpoint inclusion, and Rule 4
+   checks exact composed affine displacements (both between sub-intervals on the
+   same canonical mesh edge and around fundamental cycles in each component)
+   against 10 µm without altering `eps_alpha` in Rules 1–2 or overlap detection.
+   Any single cycle with a total shift strictly above 10 µm — even when built
+   from multiple hops below 10 µm, amplified by ease, or separated by
+   intermediate bystander cuts — is rejected deterministically either as a
+   shifted self-cycle or as unbounded refinement when exceeding
+   `MAX_CUTS_PER_EDGE`. Declared limit: when several cycles share edges and each
+   individual cycle is within 10 µm, their combined shift across composite
+   multi-cycle paths may be accepted, and ease can amplify that combined shift
+   (up to sub-millimetre scale, e.g. 0.90 mm under 100× ease); the accept/reject
+   outcome is still deterministic and independent of panel order, seam order,
+   and A/B orientation. Cut-budget overflow is classified as an
+   `overlapping_ownership` conflict (`valid = false`), never a fatal audit
+   error, preserving compiler/audit validity parity.
 
 Diagnostics are deduplicated to at most one `overlapping_ownership` entry per
 `(seam_index, boundary)` rather than enumerating conflicting pairs. Redundant
-unshifted seam cycles over distinct boundaries are allowed and emit one
-deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings` (omitted
-from JSON when empty) without flipping `valid`. Note that Step 1 enables
-compilation and auditing of multi-layer stacks, while Part (b) 1D contact
-exclusions and sub-interval export weld skipping remain pending (stacked layers
-can stall on OGC contact until Step 2).
+unshifted seam cycles over distinct boundaries on non-sliver stretches (applying
+the same `> 10 µm` / full-edge non-sliver filter as Rule 3 so sub-10 µm
+transition-point overlaps do not emit false cycle advisories) are allowed and
+emit one deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings`
+(omitted from JSON when empty) without flipping `valid`. Note that Step 1
+enables compilation and auditing of multi-layer stacks, while Part (b) 1D
+contact exclusions and sub-interval export weld skipping remain pending (stacked
+layers can stall on OGC contact until Step 2).
 
 ## Implementation and validation
 

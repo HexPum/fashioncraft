@@ -1949,8 +1949,11 @@ impl GarmentTemplate {
         }
         struct OwnedActiveSeam<'a> {
             seam_idx: usize,
+            seam_id: &'a str,
             a: BoundaryCurve,
             b: BoundaryCurve,
+            a_keys: Vec<super::seam::BoundaryKey>,
+            b_keys: Vec<super::seam::BoundaryKey>,
             a_is_internal_line: Vec<bool>,
             b_is_internal_line: Vec<bool>,
             knots: Vec<[f64; 2]>,
@@ -1990,8 +1993,11 @@ impl GarmentTemplate {
             knots.push([1.0, 1.0]);
             active_seams.push(OwnedActiveSeam {
                 seam_idx,
+                seam_id: &spec.id,
                 a: a_curve,
                 b: b_curve,
+                a_keys: prep.a_keys,
+                b_keys: prep.b_keys,
                 a_is_internal_line,
                 b_is_internal_line,
                 knots,
@@ -2099,8 +2105,11 @@ impl GarmentTemplate {
             .iter()
             .map(|c| super::seam::exclusions::ActiveSeamCurve {
                 seam_idx: c.seam_idx,
+                seam_id: c.seam_id,
                 a: &c.a,
                 b: &c.b,
+                a_keys: &c.a_keys,
+                b_keys: &c.b_keys,
                 a_is_internal_line: &c.a_is_internal_line,
                 b_is_internal_line: &c.b_is_internal_line,
                 knots: &c.knots,
