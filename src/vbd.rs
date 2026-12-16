@@ -1144,4 +1144,229 @@ mod tests {
         let diff = Arc::new(no_seam.compile().unwrap());
         assert!(solver_ramped.set_garment(diff).is_err());
     }
+
+    #[test]
+    fn vbd_local_jet_derivatives_match_assembled_multilayer_seam_elements() {
+        // Spec §5.1 #3 / Hostile Construction 27: isolate multi-layer seam Jet<3> derivatives
+        // via sewn vs unsewn VbdSolver::local on a 4-panel nonmatching eased partial stack.
+        use crate::garment::{
+            GarmentTemplate,
+            seam::{BoundaryRef, SeamSpec, Side},
+            template::{Fabric, FabricProperties, Panel, Placement, TEMPLATE_FORMAT},
+        };
+        use crate::model::{Material, Pattern};
+
+        let make_panel = |id: &str, width: f64, height: f64, nx: usize, ny: usize, z: f64| Panel {
+            id: id.into(),
+            name: id.into(),
+            fabric: "cotton".into(),
+            pattern: Pattern {
+                width,
+                height,
+                nx,
+                ny,
+            },
+            polygon: None,
+            grain_degrees: 0.0,
+            placement: Placement {
+                translation: DVec3::new(0.0, 1.0, z),
+                rotation_degrees: DVec3::ZERO,
+            },
+            layout_2d: None,
+            layout_rotation_degrees: 0.0,
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+        };
+        let rect_ref = |panel: &str, range: [f64; 2]| BoundaryRef {
+            reversed: false,
+            panel: panel.into(),
+            side: Side::Top,
+            edge: None,
+            range,
+        };
+
+        let mut template = GarmentTemplate {
+            format: TEMPLATE_FORMAT.into(),
+            version: 2,
+            fabrics: vec![Fabric {
+                id: "cotton".into(),
+                name: "cotton".into(),
+                properties: FabricProperties::from(&Material::default()),
+                provenance: Default::default(),
+            }],
+            panels: vec![
+                make_panel("H", 0.30, 0.20, 4, 3, 0.0),
+                make_panel("A", 0.30, 0.20, 5, 3, 0.05),
+                make_panel("B", 0.45, 0.20, 7, 3, 0.10),
+                make_panel("C", 0.15, 0.20, 3, 3, 0.15),
+            ],
+            seams: vec![
+                SeamSpec {
+                    id: "s_ha".into(),
+                    a: rect_ref("H", [0.0, 1.0]),
+                    b: rect_ref("A", [0.0, 1.0]),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: 50_000.0,
+                    allow_ease: false,
+                },
+                SeamSpec {
+                    id: "s_hb".into(),
+                    a: rect_ref("H", [0.0, 1.0]),
+                    b: rect_ref("B", [0.0, 1.0]),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![[0.35, 0.45]],
+                    stiffness: 30_000.0,
+                    allow_ease: true,
+                },
+                SeamSpec {
+                    id: "s_hc".into(),
+                    a: rect_ref("H", [0.2, 0.7]),
+                    b: rect_ref("C", [0.0, 1.0]),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: 75_000.0,
+                    allow_ease: false,
+                },
+            ],
+            ..GarmentTemplate::two_panel_demo()
+        };
+        template.tacks.clear();
+        template.seam_folds.clear();
+        template.seam_zippers.clear();
+        template.seam_tears.clear();
+        template.seam_strengths.clear();
+        template.inactive_seams.clear();
+        template.deactivated_panels.clear();
+
+        let compiled_sewn = Arc::new(template.compile().expect("4-panel stack must compile"));
+        let mut unsewn_template = template.clone();
+        unsewn_template.seams.clear();
+        let compiled_unsewn = Arc::new(unsewn_template.compile().expect("unsewn must compile"));
+
+        let n = compiled_sewn.mesh.uv.len();
+        assert_eq!(n, compiled_unsewn.mesh.uv.len());
+        let mut x = compiled_sewn.initial_state.x.clone();
+        for (v, p) in x.iter_mut().enumerate() {
+            *p += 0.015
+                * DVec3::new(
+                    (1.7 * v as f64).sin(),
+                    (2.3 * v as f64).cos(),
+                    (3.1 * v as f64 + 0.4).sin(),
+                );
+        }
+
+        let mut solver_sewn =
+            VbdSolver::new(compiled_sewn.clone(), None, &compiled_sewn.initial_state).unwrap();
+        let mut solver_unsewn = VbdSolver::new(
+            compiled_unsewn.clone(),
+            None,
+            &compiled_unsewn.initial_state,
+        )
+        .unwrap();
+        let settings = VbdSettings::default();
+        let empty_contacts = solver_sewn
+            .world
+            .detect(&x, 0.006, &settings.contact)
+            .unwrap();
+        assert!(empty_contacts.contacts.is_empty());
+        let empty_contacts_unsewn = solver_unsewn
+            .world
+            .detect(&x, 0.006, &settings.contact)
+            .unwrap();
+        assert!(empty_contacts_unsewn.contacts.is_empty());
+
+        // Assemble global gradient and 3x3 diagonal Hessian blocks from CompiledSeam::elements.
+        let mut g_global = vec![DVec3::ZERO; n];
+        let mut h_diag = vec![DMat3::ZERO; n];
+        for seam in &compiled_sewn.seams {
+            for elem in seam.elements(&x) {
+                let m = elem.dofs.len();
+                for (i, &di) in elem.dofs.iter().enumerate() {
+                    let vi = di / 3;
+                    let ci = di % 3;
+                    g_global[vi][ci] += elem.gradient[i];
+                    for (j, &dj) in elem.dofs.iter().enumerate() {
+                        if dj / 3 == vi {
+                            let cj = dj % 3;
+                            h_diag[vi].col_mut(cj)[ci] += elem.hessian[i * m + j];
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut hub_vertices_checked = 0usize;
+        for v in 0..n {
+            let p_jet = [
+                Jet::<3>::variable(x[v].x, 0),
+                Jet::<3>::variable(x[v].y, 1),
+                Jet::<3>::variable(x[v].z, 2),
+            ];
+            let j_sewn = solver_sewn.local(v, p_jet, &x, &empty_contacts, &settings, None);
+            let j_unsewn =
+                solver_unsewn.local(v, p_jet, &x, &empty_contacts_unsewn, &settings, None);
+            let dg = DVec3::from_array(j_sewn.g) - DVec3::from_array(j_unsewn.g);
+            let mut dh = DMat3::ZERO;
+            for r in 0..3 {
+                for c in 0..3 {
+                    dh.col_mut(c)[r] = j_sewn.h[r][c] - j_unsewn.h[r][c];
+                }
+            }
+
+            let g_tol = 1e-10 * g_global[v].length().max(1.0);
+            assert!(
+                (dg - g_global[v]).length() <= g_tol,
+                "vertex {v}: VBD local gradient {dg:?} vs assembled {:?}",
+                g_global[v]
+            );
+
+            let h_v = h_diag[v];
+            let h_frob = (0..3)
+                .flat_map(|r| (0..3).map(move |c| h_v.col(c)[r].powi(2)))
+                .sum::<f64>()
+                .sqrt();
+            let dh_err = (0..3)
+                .flat_map(|r| (0..3).map(move |c| (dh.col(c)[r] - h_v.col(c)[r]).powi(2)))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                dh_err <= 1e-10 * h_frob.max(1.0),
+                "vertex {v}: VBD local Hessian err {dh_err:.3e}"
+            );
+
+            if !solver_sewn.vertex_stitches[v].is_empty() {
+                let c0 = dh.col(0)[0];
+                assert!(c0 > 0.0, "sewn vertex {v}: diagonal Hessian must be > 0");
+                let iso_tol = 1e-12 * c0.max(1.0);
+                for r in 0..3 {
+                    for c in 0..3 {
+                        let expected = if r == c { c0 } else { 0.0 };
+                        assert!(
+                            (dh.col(c)[r] - expected).abs() <= iso_tol,
+                            "sewn vertex {v}: non-isotropic seam Hessian block {dh:?}"
+                        );
+                    }
+                }
+                if v < compiled_sewn.panels[0].vertices.end
+                    && compiled_sewn.mesh.uv[v].y.abs() < 1e-9
+                    && compiled_sewn.mesh.uv[v].x > 0.06
+                    && compiled_sewn.mesh.uv[v].x < 0.21
+                {
+                    hub_vertices_checked += 1;
+                }
+            }
+        }
+        assert!(
+            hub_vertices_checked >= 2,
+            "expected >= 2 multi-layer hub vertices checked on H.Top[0.2, 0.7]"
+        );
+    }
 }

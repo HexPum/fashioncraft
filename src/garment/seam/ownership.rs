@@ -582,49 +582,6 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
     report
 }
 
-/// Detects deduplicated redundant unshifted seam cycles over active **closed** seam stretches
-/// (omitting torn stretches, inactive seams, deactivated-sewing panels, and unzipped zipper tails).
-pub(crate) fn closed_redundant_cycles(
-    active_seams: &[ActiveSeamCurve<'_>],
-    seam_ids: &[&str],
-) -> BTreeSet<Vec<String>> {
-    if active_seams.len() < 2 {
-        return BTreeSet::new();
-    }
-    let extracted = extract_edge_links(active_seams);
-    let closed_links: Vec<_> = extracted.links.into_iter().filter(|l| l.closed).collect();
-    let eps_alpha = extracted.eps_alpha;
-    let snap_alpha = extracted.snap_alpha;
-    let edge_len_m = extracted.edge_len_m;
-    let edge_canon_key = extracted.edge_canon_key;
-    let overlapping_edges = find_overlapping_edges(&closed_links, &eps_alpha);
-    if overlapping_edges.is_empty() {
-        return BTreeSet::new();
-    }
-    let corefined = co_refine_1d(
-        &closed_links,
-        &eps_alpha,
-        &snap_alpha,
-        &edge_len_m,
-        &edge_canon_key,
-        &overlapping_edges,
-        MAX_CUTS_PER_EDGE,
-    );
-    let components =
-        build_1d_components(&closed_links, &eps_alpha, &edge_canon_key, &corefined, true);
-    let mut cycles = BTreeSet::new();
-    for comp in &components {
-        let is_non_sliver = component_is_non_sliver(comp, &eps_alpha, &edge_len_m);
-        let distinct_layers: BTreeSet<(usize, usize)> = comp.sub_edges.iter().copied().collect();
-        if is_non_sliver && distinct_layers.len() >= 3 {
-            for cycle in extract_cycle_seam_sets(comp, seam_ids) {
-                cycles.insert(cycle);
-            }
-        }
-    }
-    cycles
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

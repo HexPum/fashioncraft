@@ -2095,6 +2095,7 @@ impl GarmentTemplate {
                 probes: vec![point],
                 guides: vec![],
                 pairs: vec![],
+                weld_pairs: None,
                 stiffness: TACK_STIFFNESS,
                 lengths: [0.01, 0.01],
                 notches: vec![],
@@ -2117,14 +2118,17 @@ impl GarmentTemplate {
                 torn: c.torn,
             })
             .collect();
-        out.extra_seam_exclusions = super::seam::exclusions::compute_extra_exclusions(
+        let computed = super::seam::exclusions::compute_exclusions_and_welding(
             &active_seam_curves,
             &out.mesh,
             &out.junction_vertices,
             &out.seams,
         );
-        let seam_ids: Vec<&str> = self.seams.iter().map(|s| s.id.as_str()).collect();
-        for cycle in super::seam::closed_redundant_cycles(&active_seam_curves, &seam_ids) {
+        out.extra_seam_exclusions = computed.extra_seam_exclusions;
+        for (seam, weld_pairs) in out.seams.iter_mut().zip(computed.weld_pairs) {
+            seam.weld_pairs = weld_pairs;
+        }
+        for cycle in computed.redundant_cycles {
             out.warnings
                 .push(super::seam::format_redundant_cycle_warning(&cycle));
         }

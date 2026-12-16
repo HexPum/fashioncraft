@@ -1,15 +1,19 @@
-//! Compiler-owned OGC local seam contact exclusions and shared 1D co-refinement core.
+//! Compiler-owned OGC local seam contact exclusions, sub-interval `weld_pairs`,
+//! and shared 1D co-refinement core.
 //!
 //! Step 0 provides `EdgeLink` extraction, per-edge knot-span-scaled tolerance
 //! `eps_alpha(e)`, fast-path overlap detection, and the Scope (i) 0D `PointKey`
 //! union-find accepting an arrangement `junction_vertices` set.
 //! Step 1 adds the shared 1D co-refinement core (`co_refine_1d`, `build_1d_components`,
 //! `extract_cycle_seam_sets`) consumed by `seam::validate_ownership` (Rules 3–4 and
-//! static redundant cycles over `[0, 1]`) and `GarmentTemplate::compile` (closed
-//! redundant-cycle warnings). Part (b) 1D contact exclusions and Scope (ii) feed
-//! into `compute_extra_exclusions` in Step 2.
+//! static redundant cycles over `[0, 1]`).
+//! Step 2 adds Part (b) 1D shared-stretch exclusions (`uf_all` + `uf_closed`), unified
+//! 0D+1D Scope (i) + Scope (ii) `PointKey` union-find, sub-interval `CompiledSeam.weld_pairs`
+//! computation, and active closed-cycle warnings in a single canonicalized pass.
 
-use super::{BoundaryCurve, BoundaryKey, CompiledSeam, interpolate};
+use super::{
+    BoundaryCurve, BoundaryKey, CompiledSeam, MAX_CUTS_PER_EDGE, StitchGuide, interpolate,
+};
 use crate::model::Mesh;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
@@ -17,7 +21,7 @@ pub(crate) const EPS: f64 = 1e-12;
 const MAX_EPS_ALPHA: f64 = 1e-4;
 /// Physical rest-length tolerance (10 µm, matching `EPS_SNAP_M`) applied to exact total
 /// cycle round-trip displacements in `co_refine_1d` and `component_has_shifted_self_cycle`,
-/// and to the non-sliver width filter in `validate_ownership` and `closed_redundant_cycles`.
+/// and to the non-sliver width filter in `validate_ownership` and `compute_exclusions_and_welding`.
 /// Does not snap or move cuts in `build_initial_cuts` or `build_1d_components`, and does not
 /// alter `eps_alpha` in Rules 1–2 or `find_overlapping_edges`.
 pub(crate) const CO_REFINE_SNAP_M: f64 = 1e-5;
@@ -100,6 +104,8 @@ pub(crate) struct EdgeLink {
     pub leaf_b: usize,
     pub on_internal_line_a: bool,
     pub on_internal_line_b: bool,
+    /// Side-A normalized arclength span `[s0, s1]` within `[0, until]`.
+    pub s_span: [f64; 2],
     pub e_a: (usize, usize),
     pub alpha_a: [f64; 2],
     pub e_b: (usize, usize),
@@ -481,6 +487,7 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
                 leaf_b: loc_b.leaf_idx,
                 on_internal_line_a,
                 on_internal_line_b,
+                s_span: [s0, s1],
                 e_a: loc_a.edge,
                 alpha_a: loc_a.alpha,
                 e_b: loc_b.edge,
@@ -612,6 +619,7 @@ pub(crate) fn find_overlapping_edges(
 
 /// Returns `true` iff any canonical mesh edge `e` carries two `EdgeLink`s whose intervals
 /// strictly overlap beyond `eps_alpha(e)`.
+#[cfg(test)]
 pub(crate) fn has_any_edge_overlap(
     links: &[EdgeLink],
     eps_alpha: &BTreeMap<(usize, usize), f64>,
@@ -865,6 +873,10 @@ pub(crate) fn co_refine_1d(
 pub(crate) struct Component1d {
     /// Canonical edge `(v_min, v_max)` for each sub-interval in this component.
     pub sub_edges: Vec<(usize, usize)>,
+    /// Cut index `j` into `corefined.cuts[sub_edges[i]]` for each sub-interval.
+    pub sub_cut_indices: Vec<usize>,
+    /// Number of mutual `EdgeLink`s incident to each sub-interval.
+    pub sub_link_counts: Vec<usize>,
     /// Exact normalized parameter span `[c0, c1]` on `sub_edges[i]` for each sub-interval.
     pub sub_spans: Vec<[f64; 2]>,
     /// Deduplicated undirected edges `(local_u, local_v, seam_idx)` linking sub-intervals.
@@ -909,6 +921,7 @@ pub(crate) fn build_1d_components(
     let mut uf = DisjointSet::new();
     let mut sub_id_map: BTreeMap<((usize, usize), usize), usize> = BTreeMap::new();
     let mut all_sub_edges: Vec<(usize, usize)> = Vec::new();
+    let mut all_sub_cut_indices: Vec<usize> = Vec::new();
     let mut all_sub_spans: Vec<[f64; 2]> = Vec::new();
 
     let mut ordered_edges: Vec<(usize, usize)> = corefined
@@ -929,11 +942,13 @@ pub(crate) fn build_1d_components(
                 let id = uf.push();
                 sub_id_map.insert((edge, j), id);
                 all_sub_edges.push(edge);
+                all_sub_cut_indices.push(j);
                 all_sub_spans.push([edge_cuts[j], edge_cuts[j + 1]]);
             }
         }
     }
 
+    let mut sub_link_counts: Vec<usize> = vec![0; all_sub_edges.len()];
     let mut sub_participants: Vec<Vec<(usize, usize, bool)>> =
         vec![Vec::new(); all_sub_edges.len()];
     let mut raw_edges: Vec<(usize, usize, usize)> = Vec::new();
@@ -1021,6 +1036,8 @@ pub(crate) fn build_1d_components(
                 sub_id_map.get(&(link.canon_e1, j_1)),
             ) {
                 uf.union(id_0, id_1);
+                sub_link_counts[id_0] += 1;
+                sub_link_counts[id_1] += 1;
                 if link.canon_swapped {
                     sub_participants[id_0].push((link.seam_idx, link.leaf_b, true));
                     sub_participants[id_1].push((link.seam_idx, link.leaf_a, false));
@@ -1064,11 +1081,15 @@ pub(crate) fn build_1d_components(
         let link_edges_raw = comp_link_edges.remove(&root).unwrap_or_default();
         let mut local_index: BTreeMap<usize, usize> = BTreeMap::new();
         let mut sub_edges = Vec::with_capacity(nodes.len());
+        let mut sub_cut_indices = Vec::with_capacity(nodes.len());
+        let mut comp_sub_link_counts = Vec::with_capacity(nodes.len());
         let mut sub_spans = Vec::with_capacity(nodes.len());
         let mut participants = Vec::new();
         for (local_id, &global_id) in nodes.iter().enumerate() {
             local_index.insert(global_id, local_id);
             sub_edges.push(all_sub_edges[global_id]);
+            sub_cut_indices.push(all_sub_cut_indices[global_id]);
+            comp_sub_link_counts.push(sub_link_counts[global_id]);
             sub_spans.push(all_sub_spans[global_id]);
             participants.extend_from_slice(&sub_participants[global_id]);
         }
@@ -1097,6 +1118,8 @@ pub(crate) fn build_1d_components(
             min_global,
             Component1d {
                 sub_edges,
+                sub_cut_indices,
+                sub_link_counts: comp_sub_link_counts,
                 sub_spans,
                 graph_edges,
                 link_edges,
@@ -1348,6 +1371,13 @@ pub(crate) fn component_has_shifted_self_cycle(
 /// Extracts canonical sorted seam-ID lists for every simple cycle block inside a valid
 /// 1D component (ignoring tree leaves and bridges attached to the cycle).
 pub(crate) fn extract_cycle_seam_sets(comp: &Component1d, seam_ids: &[&str]) -> Vec<Vec<String>> {
+    extract_cycle_seam_sets_with(comp, |idx| seam_ids.get(idx).copied())
+}
+
+fn extract_cycle_seam_sets_with<'a>(
+    comp: &Component1d,
+    lookup: impl Fn(usize) -> Option<&'a str>,
+) -> Vec<Vec<String>> {
     let n = comp.sub_edges.len();
     if n < 2 || comp.graph_edges.len() < n {
         return Vec::new();
@@ -1407,7 +1437,7 @@ pub(crate) fn extract_cycle_seam_sets(comp: &Component1d, seam_ids: &[&str]) -> 
     for &idx in &cycle_edge_indices {
         let (u, _, seam_idx) = comp.graph_edges[idx];
         let root = uf.find(u);
-        if let Some(&id) = seam_ids.get(seam_idx) {
+        if let Some(id) = lookup(seam_idx) {
             groups.entry(root).or_default().insert(id.to_string());
         }
     }
@@ -1443,31 +1473,50 @@ fn build_tri_neighbors(mesh: &Mesh, candidates: &HashSet<usize>) -> HashSet<[usi
     edges
 }
 
-fn same_panel_triangle(tri_edges: &HashSet<[usize; 2]>, u: usize, w: usize) -> bool {
+fn same_panel_triangle(
+    tri_edges: &HashSet<[usize; 2]>,
+    candidates: &HashSet<usize>,
+    u: usize,
+    w: usize,
+) -> bool {
+    debug_assert!(
+        candidates.contains(&u) && candidates.contains(&w),
+        "same_panel_triangle requires both vertices ({u}, {w}) to be in candidate_vertices"
+    );
     tri_edges.contains(&[u.min(w), u.max(w)])
 }
 
-fn emit_pair(out: &mut Vec<[usize; 2]>, tri_edges: &HashSet<[usize; 2]>, u: usize, w: usize) {
-    if u != w && !same_panel_triangle(tri_edges, u, w) {
+fn emit_pair(
+    out: &mut Vec<[usize; 2]>,
+    tri_edges: &HashSet<[usize; 2]>,
+    candidates: &HashSet<usize>,
+    u: usize,
+    w: usize,
+) {
+    if u != w && !same_panel_triangle(tri_edges, candidates, u, w) {
         out.push([u.min(w), u.max(w)]);
     }
 }
 
-fn point_key(
+fn point_key_within(
     edge: (usize, usize),
     alpha: f64,
     cuts: &BTreeMap<(usize, usize), Vec<f64>>,
     eps_alpha: &BTreeMap<(usize, usize), f64>,
-) -> PointKey {
+    max_dist: f64,
+) -> Option<PointKey> {
     let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
     let a = snap_alpha_endpoint(alpha, eps);
     if a <= eps {
-        return PointKey::Vertex(edge.0);
+        return Some(PointKey::Vertex(edge.0));
     }
     if a >= 1.0 - eps {
-        return PointKey::Vertex(edge.1);
+        return Some(PointKey::Vertex(edge.1));
     }
-    let edge_cuts = &cuts[&edge];
+    let edge_cuts = cuts.get(&edge)?;
+    if edge_cuts.is_empty() {
+        return None;
+    }
     let pos = edge_cuts.partition_point(|&c| c < a);
     let mut best_idx = 0usize;
     let mut best_dist = f64::INFINITY;
@@ -1480,14 +1529,30 @@ fn point_key(
             }
         }
     }
+    if best_dist > max_dist {
+        return None;
+    }
     let c = edge_cuts[best_idx];
     if c <= eps {
-        PointKey::Vertex(edge.0)
+        Some(PointKey::Vertex(edge.0))
     } else if c >= 1.0 - eps {
-        PointKey::Vertex(edge.1)
+        Some(PointKey::Vertex(edge.1))
     } else {
-        PointKey::EdgeInterior(edge, best_idx)
+        Some(PointKey::EdgeInterior(edge, best_idx))
     }
+}
+
+fn point_key(
+    edge: (usize, usize),
+    alpha: f64,
+    cuts: &BTreeMap<(usize, usize), Vec<f64>>,
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+) -> PointKey {
+    point_key_within(edge, alpha, cuts, eps_alpha, f64::INFINITY).unwrap_or(if alpha <= 0.5 {
+        PointKey::Vertex(edge.0)
+    } else {
+        PointKey::Vertex(edge.1)
+    })
 }
 
 fn build_initial_cuts(
@@ -1528,36 +1593,295 @@ fn build_initial_cuts(
     cuts
 }
 
-/// Computes additional local OGC seam vertex-pair exclusions beyond direct
-/// `CompiledSeam::contact_exclusions()`.
-///
-/// In Step 0 this evaluates Scope (i) only: 0D arrangement junctions in `junction_vertices`
-/// where at least one incident `uf_0d` branch belongs to a sewn internal line. Any pair
-/// sharing a triangle of `mesh.triangles` or already present in `compiled_seams` direct
-/// exclusions is omitted.
-pub(crate) fn compute_extra_exclusions(
+/// Output of the unified Step 2 exclusion, sub-interval welding, and active closed-cycle pass.
+pub(crate) struct ExclusionsAndWelding {
+    pub extra_seam_exclusions: Vec<[usize; 2]>,
+    /// Aligned 1-to-1 with input `seams`; `None` when no sub-interval has >= 3 closed layers.
+    pub weld_pairs: Vec<Option<Vec<StitchGuide>>>,
+    /// Deduplicated canonical sorted seam-ID lists for active closed non-sliver redundant cycles.
+    pub redundant_cycles: BTreeSet<Vec<String>>,
+}
+
+fn compute_weld_pairs_for_seams(
+    seams: &[ActiveSeamCurve<'_>],
+    links: &[EdgeLink],
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    cuts: &BTreeMap<(usize, usize), Vec<f64>>,
+    closed_multilayer_subs: &BTreeSet<((usize, usize), usize)>,
+) -> Vec<Option<Vec<StitchGuide>>> {
+    if closed_multilayer_subs.is_empty() {
+        return vec![None; seams.len()];
+    }
+
+    let pos_by_seam_idx: BTreeMap<usize, usize> = seams
+        .iter()
+        .enumerate()
+        .map(|(pos, s)| (s.seam_idx, pos))
+        .collect();
+    let mut raw_spans_by_pos: Vec<Vec<[f64; 2]>> = vec![Vec::new(); seams.len()];
+
+    for link in links {
+        if !link.closed {
+            continue;
+        }
+        let Some(&seam_pos) = pos_by_seam_idx.get(&link.seam_idx) else {
+            continue;
+        };
+        let Some(cuts_a) = cuts.get(&link.e_a) else {
+            continue;
+        };
+        if cuts_a.len() < 2 {
+            continue;
+        }
+        let eps_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
+        let [a0, a1] = link.alpha_a;
+        let a_lo = a0.min(a1);
+        let a_hi = a0.max(a1);
+        let span_a = a1 - a0;
+        if span_a.abs() <= eps_a {
+            continue;
+        }
+        let [s0, s1] = link.s_span;
+        let j_start = cuts_a.partition_point(|&c| a_lo - c > eps_a);
+        let j_end = cuts_a
+            .partition_point(|&c| c - a_hi <= eps_a)
+            .saturating_sub(1);
+        if j_start >= j_end {
+            continue;
+        }
+        for j in j_start..j_end {
+            if !closed_multilayer_subs.contains(&(link.e_a, j)) {
+                continue;
+            }
+            let c0 = cuts_a[j];
+            let c1 = cuts_a[j + 1];
+            if a_lo - c0 > eps_a || c1 - a_hi > eps_a {
+                continue;
+            }
+            let theta0 = ((c0 - a0) / span_a).clamp(0.0, 1.0);
+            let theta1 = ((c1 - a0) / span_a).clamp(0.0, 1.0);
+            let u0 = s0 + theta0 * (s1 - s0);
+            let u1 = s0 + theta1 * (s1 - s0);
+            let lo = u0.min(u1);
+            let hi = u0.max(u1);
+            if hi - lo > EPS {
+                raw_spans_by_pos[seam_pos].push([lo, hi]);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(seams.len());
+    for (seam_pos, seam) in seams.iter().enumerate() {
+        let mut raw = std::mem::take(&mut raw_spans_by_pos[seam_pos]);
+        if raw.is_empty() {
+            out.push(None);
+            continue;
+        }
+        raw.sort_by(|x, y| x[0].total_cmp(&y[0]).then_with(|| x[1].total_cmp(&y[1])));
+        let mut closed_multilayer_spans: Vec<[f64; 2]> = Vec::with_capacity(raw.len());
+        for [lo, hi] in raw {
+            if let Some(last) = closed_multilayer_spans.last_mut()
+                && lo <= last[1] + EPS
+            {
+                last[1] = last[1].max(hi);
+            } else {
+                closed_multilayer_spans.push([lo, hi]);
+            }
+        }
+
+        let until = seam.until;
+        let is_torn = |s: f64| {
+            seam.torn
+                .iter()
+                .any(|[lo, hi]| s > lo + EPS && s < hi - EPS)
+        };
+        let is_multilayer = |s: f64| {
+            closed_multilayer_spans
+                .iter()
+                .any(|[lo, hi]| s > lo + EPS && s < hi - EPS)
+        };
+        let is_closed_two_layer = |lo: f64, hi: f64| -> bool {
+            if hi - lo <= EPS {
+                return false;
+            }
+            let mid = 0.5 * (lo + hi);
+            !is_torn(mid) && !is_multilayer(mid)
+        };
+
+        let mut partition = seam.a.breakpoints();
+        partition.extend(
+            seam.b
+                .breakpoints()
+                .into_iter()
+                .map(|t| interpolate(seam.knots, t, 1)),
+        );
+        partition.extend(seam.knots.iter().map(|k| k[0]));
+        partition.push(until);
+        partition.extend(seam.torn.iter().flatten().map(|s| s.clamp(0.0, until)));
+        partition.extend(
+            closed_multilayer_spans
+                .iter()
+                .flatten()
+                .map(|s| s.clamp(0.0, until)),
+        );
+        partition.retain(|s| *s <= until + EPS);
+        partition.sort_by(f64::total_cmp);
+        partition.dedup_by(|x, y| (*x - *y).abs() < EPS);
+
+        let mut joints: Vec<f64> = seam
+            .a
+            .joints()
+            .into_iter()
+            .chain(
+                seam.b
+                    .joints()
+                    .into_iter()
+                    .map(|t| interpolate(seam.knots, t, 1)),
+            )
+            .filter(|s| *s <= until + EPS)
+            .collect();
+        joints.sort_by(f64::total_cmp);
+        joints.dedup_by(|x, y| (*x - *y).abs() < EPS);
+
+        let mut filtered: Vec<StitchGuide> = Vec::new();
+        for (idx, &s) in partition.iter().enumerate() {
+            let left_ok = idx > 0 && is_closed_two_layer(partition[idx - 1], s);
+            let right_ok = idx + 1 < partition.len() && is_closed_two_layer(s, partition[idx + 1]);
+            let is_joint = joints.iter().any(|&js| (s - js).abs() <= EPS);
+            // At a chain joint (`s in joints`), `left = false` is the right-limit and must check
+            // ONLY the interval to its right `(s, s + δ)`; non-joint partition points check either.
+            let keep = if is_joint {
+                right_ok
+            } else {
+                left_ok || right_ok
+            };
+            if keep {
+                filtered.push([seam.a.point(s), seam.b.point(interpolate(seam.knots, s, 0))]);
+            }
+        }
+        // Chain-joint left-limits (`left = true`): check ONLY the interval to the left `(s - δ, s)`.
+        for &s in &joints {
+            let prev_idx = partition.partition_point(|&p| p < s - EPS);
+            let left_ok = prev_idx > 0 && is_closed_two_layer(partition[prev_idx - 1], s);
+            if left_ok {
+                filtered.push([
+                    seam.a.point_limit(s, true),
+                    seam.b.point_limit(interpolate(seam.knots, s, 0), true),
+                ]);
+            }
+        }
+        out.push(Some(filtered));
+    }
+    out
+}
+
+/// Computes local OGC multi-layer/junction exclusions, per-seam sub-interval `weld_pairs`,
+/// and deduplicated active closed-cycle warnings in a single canonicalized pass.
+pub(crate) fn compute_exclusions_and_welding(
     seams: &[ActiveSeamCurve<'_>],
     mesh: &Mesh,
     junction_vertices: &BTreeSet<usize>,
     compiled_seams: &[CompiledSeam],
-) -> Vec<[usize; 2]> {
+) -> ExclusionsAndWelding {
     if seams.is_empty() {
-        return Vec::new();
+        return ExclusionsAndWelding {
+            extra_seam_exclusions: Vec::new(),
+            weld_pairs: Vec::new(),
+            redundant_cycles: BTreeSet::new(),
+        };
     }
     let extracted = extract_edge_links(seams);
-    let links = extracted.links;
-    let eps_alpha = extracted.eps_alpha;
-    let any_overlap = has_any_edge_overlap(&links, &eps_alpha);
-    if junction_vertices.is_empty() && !any_overlap {
-        return Vec::new();
-    }
-    // Step 0 implements Scope (i) (junction_vertices) only; Part (b) / Scope (ii) lands in Step 2.
-    if junction_vertices.is_empty() {
-        return Vec::new();
+    let links = &extracted.links;
+    let eps_alpha = &extracted.eps_alpha;
+    let snap_alpha = &extracted.snap_alpha;
+    let edge_len_m = &extracted.edge_len_m;
+    let edge_canon_key = &extracted.edge_canon_key;
+    let overlapping_edges = find_overlapping_edges(links, eps_alpha);
+    if junction_vertices.is_empty() && overlapping_edges.is_empty() {
+        return ExclusionsAndWelding {
+            extra_seam_exclusions: Vec::new(),
+            weld_pairs: vec![None; seams.len()],
+            redundant_cycles: BTreeSet::new(),
+        };
     }
 
-    let cuts = build_initial_cuts(&links, &eps_alpha);
+    let corefined = if overlapping_edges.is_empty() {
+        CorefinedCuts {
+            cuts: build_initial_cuts(links, eps_alpha),
+            overflow_edges: BTreeSet::new(),
+            overflow_participants: Vec::new(),
+        }
+    } else {
+        co_refine_1d(
+            links,
+            eps_alpha,
+            snap_alpha,
+            edge_len_m,
+            edge_canon_key,
+            &overlapping_edges,
+            MAX_CUTS_PER_EDGE,
+        )
+    };
 
+    let mut scope_ii_points: BTreeSet<PointKey> = BTreeSet::new();
+    let mut raw_1d_pairs: Vec<[usize; 2]> = Vec::new();
+    let mut candidate_vertices: HashSet<usize> = HashSet::new();
+    let mut closed_multilayer_subs: BTreeSet<((usize, usize), usize)> = BTreeSet::new();
+    let mut redundant_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+
+    if !overlapping_edges.is_empty() {
+        let comps_all = build_1d_components(links, eps_alpha, edge_canon_key, &corefined, false);
+        for comp in &comps_all {
+            let qualifies_1d =
+                comp.sub_edges.len() >= 3 || comp.sub_link_counts.iter().any(|&c| c >= 2);
+            if !qualifies_1d {
+                continue;
+            }
+            for (&edge, &[c0, c1]) in comp.sub_edges.iter().zip(&comp.sub_spans) {
+                scope_ii_points.insert(point_key(edge, c0, &corefined.cuts, eps_alpha));
+                scope_ii_points.insert(point_key(edge, c1, &corefined.cuts, eps_alpha));
+            }
+            for i in 0..comp.sub_edges.len() {
+                let (u0, u1) = comp.sub_edges[i];
+                candidate_vertices.insert(u0);
+                candidate_vertices.insert(u1);
+                for j in (i + 1)..comp.sub_edges.len() {
+                    let (w0, w1) = comp.sub_edges[j];
+                    candidate_vertices.insert(w0);
+                    candidate_vertices.insert(w1);
+                    for a in [u0, u1] {
+                        for b in [w0, w1] {
+                            if a != b {
+                                raw_1d_pairs.push([a.min(b), a.max(b)]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let id_by_seam_idx: BTreeMap<usize, &str> =
+            seams.iter().map(|s| (s.seam_idx, s.seam_id)).collect();
+        let comps_closed = build_1d_components(links, eps_alpha, edge_canon_key, &corefined, true);
+        for comp in &comps_closed {
+            let distinct_layers: BTreeSet<(usize, usize)> =
+                comp.sub_edges.iter().copied().collect();
+            if distinct_layers.len() >= 3 {
+                for (&edge, &cut_idx) in comp.sub_edges.iter().zip(&comp.sub_cut_indices) {
+                    closed_multilayer_subs.insert((edge, cut_idx));
+                }
+                if component_is_non_sliver(comp, eps_alpha, edge_len_m) {
+                    for cycle in
+                        extract_cycle_seam_sets_with(comp, |idx| id_by_seam_idx.get(&idx).copied())
+                    {
+                        redundant_cycles.insert(cycle);
+                    }
+                }
+            }
+        }
+    }
+
+    // Unified 0D `PointKey` union-find (Scope (i) arrangement junctions + Scope (ii) 1D cut nodes).
     let mut key_to_id: BTreeMap<PointKey, usize> = BTreeMap::new();
     let mut keys: Vec<PointKey> = Vec::new();
     let mut branches: Vec<Vec<(BranchKey, bool)>> = Vec::new();
@@ -1580,44 +1904,79 @@ pub(crate) fn compute_extra_exclusions(
         id
     }
 
-    for link in &links {
-        let tol_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
-        let [a0, a1] = link.alpha_a;
-        let [b0, b1] = link.alpha_b;
-        let a_lo = a0.min(a1) - tol_a;
-        let a_hi = a0.max(a1) + tol_a;
-        let span_a = a1 - a0;
-
-        let Some(edge_cuts_a) = cuts.get(&link.e_a) else {
+    for link in links {
+        if corefined.overflow_edges.contains(&link.canon_e0)
+            || corefined.overflow_edges.contains(&link.canon_e1)
+        {
             continue;
-        };
-        for &c_j in edge_cuts_a {
-            if c_j < a_lo || c_j > a_hi {
-                continue;
-            }
-            let beta = if (c_j - a0).abs() <= tol_a {
-                b0
-            } else if (c_j - a1).abs() <= tol_a {
-                b1
-            } else if span_a.abs() > 0.0 {
-                let theta = ((c_j - a0) / span_a).clamp(0.0, 1.0);
-                b0 + theta * (b1 - b0)
+        }
+        for src_is_canon1 in [false, true] {
+            let (e_src, a_src, e_dst, a_dst) = if src_is_canon1 {
+                (
+                    link.canon_e1,
+                    link.canon_alpha1,
+                    link.canon_e0,
+                    link.canon_alpha0,
+                )
             } else {
-                b0
+                (
+                    link.canon_e0,
+                    link.canon_alpha0,
+                    link.canon_e1,
+                    link.canon_alpha1,
+                )
             };
+            let tol_src = eps_alpha.get(&e_src).copied().unwrap_or(EPS);
+            let snap_dst = snap_alpha.get(&e_dst).copied().unwrap_or(EPS);
+            let src_lo = a_src[0].min(a_src[1]) - tol_src;
+            let src_hi = a_src[0].max(a_src[1]) + tol_src;
+            let span_src = a_src[1] - a_src[0];
+            let Some(edge_cuts_src) = corefined.cuts.get(&e_src) else {
+                continue;
+            };
+            let src_is_side_b = src_is_canon1 ^ link.canon_swapped;
+            for &c_src in edge_cuts_src {
+                if c_src < src_lo || c_src > src_hi {
+                    continue;
+                }
+                let beta = if (c_src - a_src[0]).abs() <= tol_src {
+                    a_dst[0]
+                } else if (c_src - a_src[1]).abs() <= tol_src {
+                    a_dst[1]
+                } else if span_src.abs() > 0.0 {
+                    let theta = ((c_src - a_src[0]) / span_src).clamp(0.0, 1.0);
+                    a_dst[0] + theta * (a_dst[1] - a_dst[0])
+                } else {
+                    a_dst[0]
+                };
 
-            let p_a = point_key(link.e_a, c_j, &cuts, &eps_alpha);
-            let p_b = point_key(link.e_b, beta, &cuts, &eps_alpha);
+                let p_src = point_key(e_src, c_src, &corefined.cuts, eps_alpha);
+                let Some(p_dst) =
+                    point_key_within(e_dst, beta, &corefined.cuts, eps_alpha, snap_dst)
+                else {
+                    continue;
+                };
 
-            let at_upper_joint = link.upper_is_joint && (c_j - a1).abs() <= tol_a;
-            let branch_a: BranchKey = (link.seam_idx, false, link.leaf_a, at_upper_joint);
-            let branch_b: BranchKey = (link.seam_idx, true, link.leaf_b, at_upper_joint);
+                let upper_alpha = if src_is_side_b {
+                    link.alpha_b[1]
+                } else {
+                    link.alpha_a[1]
+                };
+                let at_upper_joint = link.upper_is_joint && (c_src - upper_alpha).abs() <= tol_src;
+                let branch_a: BranchKey = (link.seam_idx, false, link.leaf_a, at_upper_joint);
+                let branch_b: BranchKey = (link.seam_idx, true, link.leaf_b, at_upper_joint);
+                let (p_a, p_b) = if src_is_side_b {
+                    (p_dst, p_src)
+                } else {
+                    (p_src, p_dst)
+                };
 
-            let id_a = intern_point(p_a, &mut key_to_id, &mut keys, &mut branches, &mut uf);
-            let id_b = intern_point(p_b, &mut key_to_id, &mut keys, &mut branches, &mut uf);
-            branches[id_a].push((branch_a, link.on_internal_line_a));
-            branches[id_b].push((branch_b, link.on_internal_line_b));
-            uf.union(id_a, id_b);
+                let id_a = intern_point(p_a, &mut key_to_id, &mut keys, &mut branches, &mut uf);
+                let id_b = intern_point(p_b, &mut key_to_id, &mut keys, &mut branches, &mut uf);
+                branches[id_a].push((branch_a, link.on_internal_line_a));
+                branches[id_b].push((branch_b, link.on_internal_line_b));
+                uf.union(id_a, id_b);
+            }
         }
     }
 
@@ -1628,7 +1987,6 @@ pub(crate) fn compute_extra_exclusions(
     }
 
     let mut qualifying_groups: Vec<Vec<usize>> = Vec::new();
-    let mut candidate_vertices: HashSet<usize> = HashSet::new();
     for nodes in components.values() {
         let has_junction_vertex = nodes
             .iter()
@@ -1637,7 +1995,8 @@ pub(crate) fn compute_extra_exclusions(
             .iter()
             .any(|&id| branches[id].iter().any(|&(_, on_il)| on_il));
         let qualifies_scope_i = has_junction_vertex && has_internal_line;
-        if !qualifies_scope_i {
+        let qualifies_scope_ii = nodes.iter().any(|&id| scope_ii_points.contains(&keys[id]));
+        if !(qualifies_scope_i || qualifies_scope_ii) {
             continue;
         }
         let mut distinct_branches: BTreeSet<BranchKey> = BTreeSet::new();
@@ -1657,31 +2016,58 @@ pub(crate) fn compute_extra_exclusions(
         qualifying_groups.push(support_vertices.into_iter().collect());
     }
 
-    if qualifying_groups.is_empty() {
-        return Vec::new();
-    }
-    let tri_edges = build_tri_neighbors(mesh, &candidate_vertices);
-
     let mut extra: Vec<[usize; 2]> = Vec::new();
-    for verts in &qualifying_groups {
-        for (i, &u) in verts.iter().enumerate() {
-            for &w in &verts[i + 1..] {
-                emit_pair(&mut extra, &tri_edges, u, w);
+    if !raw_1d_pairs.is_empty() || !qualifying_groups.is_empty() {
+        let tri_edges = build_tri_neighbors(mesh, &candidate_vertices);
+        for [u, w] in raw_1d_pairs {
+            emit_pair(&mut extra, &tri_edges, &candidate_vertices, u, w);
+        }
+        for verts in &qualifying_groups {
+            for (i, &u) in verts.iter().enumerate() {
+                for &w in &verts[i + 1..] {
+                    emit_pair(&mut extra, &tri_edges, &candidate_vertices, u, w);
+                }
             }
+        }
+        if !extra.is_empty() {
+            let direct: BTreeSet<[usize; 2]> = compiled_seams
+                .iter()
+                .flat_map(|s| s.contact_exclusions())
+                .filter(|&[a, b]| a != b)
+                .collect();
+            extra.retain(|pair| !direct.contains(pair));
+            extra.sort_unstable();
+            extra.dedup();
         }
     }
 
-    if !extra.is_empty() {
-        let direct: BTreeSet<[usize; 2]> = compiled_seams
-            .iter()
-            .flat_map(|s| s.contact_exclusions())
-            .filter(|&[a, b]| a != b)
-            .collect();
-        extra.retain(|pair| !direct.contains(pair));
-        extra.sort_unstable();
-        extra.dedup();
+    let weld_pairs = compute_weld_pairs_for_seams(
+        seams,
+        links,
+        eps_alpha,
+        &corefined.cuts,
+        &closed_multilayer_subs,
+    );
+
+    ExclusionsAndWelding {
+        extra_seam_exclusions: extra,
+        weld_pairs,
+        redundant_cycles,
     }
-    extra
+}
+
+/// Computes additional local OGC seam vertex-pair exclusions beyond direct
+/// `CompiledSeam::contact_exclusions()` (Scope (i) arrangement junctions + Part (b) 1D
+/// multi-layer stretches and Scope (ii) cut nodes).
+#[cfg(test)]
+pub(crate) fn compute_extra_exclusions(
+    seams: &[ActiveSeamCurve<'_>],
+    mesh: &Mesh,
+    junction_vertices: &BTreeSet<usize>,
+    compiled_seams: &[CompiledSeam],
+) -> Vec<[usize; 2]> {
+    compute_exclusions_and_welding(seams, mesh, junction_vertices, compiled_seams)
+        .extra_seam_exclusions
 }
 
 #[cfg(test)]
@@ -2142,13 +2528,13 @@ mod tests {
         let candidates: HashSet<usize> = [10, 20, 40_000].into_iter().collect();
         let tri_edges = build_tri_neighbors(&mesh, &candidates);
         assert_eq!(tri_edges.len(), 1);
-        assert!(same_panel_triangle(&tri_edges, 10, 20));
-        assert!(same_panel_triangle(&tri_edges, 20, 10));
-        assert!(!same_panel_triangle(&tri_edges, 10, 40_000));
-        assert!(!same_panel_triangle(&tri_edges, 20, 40_000));
+        assert!(same_panel_triangle(&tri_edges, &candidates, 10, 20));
+        assert!(same_panel_triangle(&tri_edges, &candidates, 20, 10));
+        assert!(!same_panel_triangle(&tri_edges, &candidates, 10, 40_000));
+        assert!(!same_panel_triangle(&tri_edges, &candidates, 20, 40_000));
         // Non-candidate edges (including [10, 30] and [100, 101]) are not stored.
-        assert!(!same_panel_triangle(&tri_edges, 10, 30));
-        assert!(!same_panel_triangle(&tri_edges, 100, 101));
+        assert!(!tri_edges.contains(&[10, 30]));
+        assert!(!tri_edges.contains(&[100, 101]));
 
         // Empty candidates returns empty without scanning.
         assert!(build_tri_neighbors(&mesh, &HashSet::new()).is_empty());
@@ -2238,5 +2624,268 @@ mod tests {
         );
         assert_eq!(comps.len(), 1);
         assert_eq!(comps[0].sub_edges, vec![(0, 1), (2, 3), (4, 5)]);
+    }
+
+    #[test]
+    fn scope_i_single_internal_line_branch_at_junction_emits_nothing() {
+        // Hostile Construction 16c: one single-leaf 2-layer seam on an internal line touching
+        // v_j in junction_vertices has only 1 distinct BranchKey on the internal-line side,
+        // and same-triangle neighbors on Q are filtered -> zero extra exclusions.
+        let mesh = make_mesh(
+            vec![
+                DVec2::new(0.0, 0.0), // 0: P.L1 start
+                DVec2::new(0.1, 0.0), // 1: P.L1 junction vertex v_j
+                DVec2::new(0.2, 0.0), // 2: P.L1 end
+                DVec2::new(0.1, 0.1), // 3: P interior
+                DVec2::new(0.0, 0.0), // 4: Q start
+                DVec2::new(0.1, 0.0), // 5: Q mid
+                DVec2::new(0.2, 0.0), // 6: Q end
+                DVec2::new(0.1, 0.1), // 7: Q interior
+            ],
+            vec![[0, 1, 3], [1, 2, 3], [4, 5, 7], [5, 6, 7]],
+        );
+        let p_l1 = BoundaryCurve::new(&mesh, vec![0, 1, 2], [0.0, 1.0], false).unwrap();
+        let q = BoundaryCurve::new(&mesh, vec![4, 5, 6], [0.0, 1.0], false).unwrap();
+        let c0 = CompiledSeam::compile_until_ref(&dummy_spec("s0"), &p_l1, &q, 1.0, &[]).unwrap();
+        let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let kp = [("P".to_string(), "edge:L1".to_string())];
+        let kq = [("Q".to_string(), "edge:e".to_string())];
+        let active = [ActiveSeamCurve {
+            seam_idx: 0,
+            seam_id: "s0",
+            a: &p_l1,
+            b: &q,
+            a_keys: &kp,
+            b_keys: &kq,
+            a_is_internal_line: &[true],
+            b_is_internal_line: &[false],
+            knots: &knots,
+            until: 1.0,
+            torn: &[],
+        }];
+        let junctions = BTreeSet::from([1usize]);
+        let extra = compute_extra_exclusions(&active, &mesh, &junctions, &[c0]);
+        assert!(
+            extra.is_empty(),
+            "single internal-line branch at junction must emit nothing: {extra:?}"
+        );
+    }
+
+    #[test]
+    fn collinear_internal_lines_part_b_exclusions_and_weld_pairs() {
+        // Spec §5.5 #9 / Hostile Construction 17a: two distinct collinear internal lines
+        // P.L1 and P.L2 sharing compiled mesh vertices [0, 1, 2] on panel P sewn to distinct
+        // partners Q.edge [4, 5, 6] and R.edge [8, 9, 10] emit transitive (Q, R) exclusions,
+        // zero same-triangle pairs on P, and mark both seams closed_multilayer (`Some(vec![])`).
+        let mesh = make_mesh(
+            vec![
+                DVec2::new(0.0, 0.0), // 0: P start
+                DVec2::new(0.2, 0.0), // 1: P mid
+                DVec2::new(0.4, 0.0), // 2: P end
+                DVec2::new(0.2, 0.1), // 3: P interior
+                DVec2::new(0.0, 0.0), // 4: Q start
+                DVec2::new(0.2, 0.0), // 5: Q mid
+                DVec2::new(0.4, 0.0), // 6: Q end
+                DVec2::new(0.2, 0.1), // 7: Q interior
+                DVec2::new(0.0, 0.0), // 8: R start
+                DVec2::new(0.2, 0.0), // 9: R mid
+                DVec2::new(0.4, 0.0), // 10: R end
+                DVec2::new(0.2, 0.1), // 11: R interior
+            ],
+            vec![
+                [0, 1, 3],
+                [1, 2, 3],
+                [4, 5, 7],
+                [5, 6, 7],
+                [8, 9, 11],
+                [9, 10, 11],
+            ],
+        );
+        let p_l1 = BoundaryCurve::new(&mesh, vec![0, 1, 2], [0.0, 1.0], false).unwrap();
+        let p_l2 = BoundaryCurve::new(&mesh, vec![0, 1, 2], [0.0, 1.0], false).unwrap();
+        let q = BoundaryCurve::new(&mesh, vec![4, 5, 6], [0.0, 1.0], false).unwrap();
+        let r = BoundaryCurve::new(&mesh, vec![8, 9, 10], [0.0, 1.0], false).unwrap();
+
+        let c0 = CompiledSeam::compile_until_ref(&dummy_spec("s0"), &p_l1, &q, 1.0, &[]).unwrap();
+        let c1 = CompiledSeam::compile_until_ref(&dummy_spec("s1"), &p_l2, &r, 1.0, &[]).unwrap();
+        let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let k_p1 = [("P".to_string(), "edge:L1".to_string())];
+        let k_p2 = [("P".to_string(), "edge:L2".to_string())];
+        let k_q = [("Q".to_string(), "edge:e".to_string())];
+        let k_r = [("R".to_string(), "edge:e".to_string())];
+        let active = [
+            ActiveSeamCurve {
+                seam_idx: 0,
+                seam_id: "s0",
+                a: &p_l1,
+                b: &q,
+                a_keys: &k_p1,
+                b_keys: &k_q,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+            ActiveSeamCurve {
+                seam_idx: 1,
+                seam_id: "s1",
+                a: &p_l2,
+                b: &r,
+                a_keys: &k_p2,
+                b_keys: &k_r,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+        ];
+
+        let computed = compute_exclusions_and_welding(&active, &mesh, &BTreeSet::new(), &[c0, c1]);
+        assert!(computed.redundant_cycles.is_empty());
+        // Transitive (Q, R) exclusions must cover matching sub-edges [4,5]<->[8,9] and [5,6]<->[9,10].
+        for expected in [[4, 8], [4, 9], [5, 8], [5, 9], [5, 10], [6, 9], [6, 10]] {
+            assert!(
+                computed.extra_seam_exclusions.contains(&expected),
+                "missing transitive (Q, R) pair {expected:?} in {:?}",
+                computed.extra_seam_exclusions
+            );
+        }
+        // Far pair [4, 10] and [6, 8] must NOT be excluded, and zero same-triangle pairs on P/Q/R.
+        assert!(!computed.extra_seam_exclusions.contains(&[4, 10]));
+        assert!(!computed.extra_seam_exclusions.contains(&[6, 8]));
+        for tri_edge in [[0, 1], [1, 2], [4, 5], [5, 6], [8, 9], [9, 10]] {
+            assert!(
+                !computed.extra_seam_exclusions.contains(&tri_edge),
+                "same-triangle edge {tri_edge:?} leaked into extra_seam_exclusions"
+            );
+        }
+        // Both seams have 3 closed layers everywhere -> weld_pairs == Some(vec![]).
+        assert_eq!(computed.weld_pairs.len(), 2);
+        assert_eq!(computed.weld_pairs[0].as_deref(), Some(&[][..]));
+        assert_eq!(computed.weld_pairs[1].as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn scope_i_crossing_internal_lines_and_1d_overlap_unified_uf() {
+        // Hostile Constructions 16a & 16b: two crossing internal lines on panel P share a
+        // junction vertex v_j = 1 (`junction_vertices = {1}`), sewn to distinct partners Q and R;
+        // plus a 3rd layer S sewn onto branch L1 (`[0, 1, 2]`), proving unified Scope (i) +
+        // Scope (ii) PointKey union-find links Q, R, and S at the junction without leaking far
+        // endpoints or same-triangle pairs.
+        let mesh = make_mesh(
+            vec![
+                DVec2::new(0.0, 0.1), // 0: P.L1 start
+                DVec2::new(0.1, 0.1), // 1: P junction v_j (shared by L1 and L2)
+                DVec2::new(0.2, 0.1), // 2: P.L1 end
+                DVec2::new(0.1, 0.0), // 3: P.L2 start
+                DVec2::new(0.1, 0.2), // 4: P.L2 end
+                DVec2::new(0.0, 0.0), // 5: Q start
+                DVec2::new(0.1, 0.0), // 6: Q mid (maps to v_j)
+                DVec2::new(0.2, 0.0), // 7: Q end
+                DVec2::new(0.1, 0.1), // 8: Q interior
+                DVec2::new(0.0, 0.0), // 9: R start
+                DVec2::new(0.1, 0.0), // 10: R mid (maps to v_j)
+                DVec2::new(0.2, 0.0), // 11: R end
+                DVec2::new(0.1, 0.1), // 12: R interior
+                DVec2::new(0.0, 0.0), // 13: S start
+                DVec2::new(0.1, 0.0), // 14: S mid (maps to v_j)
+                DVec2::new(0.2, 0.0), // 15: S end
+                DVec2::new(0.1, 0.1), // 16: S interior
+            ],
+            vec![
+                [0, 1, 3],
+                [1, 2, 3],
+                [0, 4, 1],
+                [1, 4, 2],
+                [5, 6, 8],
+                [6, 7, 8],
+                [9, 10, 12],
+                [10, 11, 12],
+                [13, 14, 16],
+                [14, 15, 16],
+            ],
+        );
+        let p_l1 = BoundaryCurve::new(&mesh, vec![0, 1, 2], [0.0, 1.0], false).unwrap();
+        let p_l2 = BoundaryCurve::new(&mesh, vec![3, 1, 4], [0.0, 1.0], false).unwrap();
+        let q = BoundaryCurve::new(&mesh, vec![5, 6, 7], [0.0, 1.0], false).unwrap();
+        let r = BoundaryCurve::new(&mesh, vec![9, 10, 11], [0.0, 1.0], false).unwrap();
+        let s_curve = BoundaryCurve::new(&mesh, vec![13, 14, 15], [0.0, 1.0], false).unwrap();
+
+        let c0 = CompiledSeam::compile_until_ref(&dummy_spec("s0"), &p_l1, &q, 1.0, &[]).unwrap();
+        let c1 = CompiledSeam::compile_until_ref(&dummy_spec("s1"), &p_l2, &r, 1.0, &[]).unwrap();
+        let c2 =
+            CompiledSeam::compile_until_ref(&dummy_spec("s2"), &p_l1, &s_curve, 1.0, &[]).unwrap();
+        let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let k_p1 = [("P".to_string(), "edge:L1".to_string())];
+        let k_p2 = [("P".to_string(), "edge:L2".to_string())];
+        let k_q = [("Q".to_string(), "edge:e".to_string())];
+        let k_r = [("R".to_string(), "edge:e".to_string())];
+        let k_s = [("S".to_string(), "edge:e".to_string())];
+        let active = [
+            ActiveSeamCurve {
+                seam_idx: 0,
+                seam_id: "s0",
+                a: &p_l1,
+                b: &q,
+                a_keys: &k_p1,
+                b_keys: &k_q,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+            ActiveSeamCurve {
+                seam_idx: 1,
+                seam_id: "s1",
+                a: &p_l2,
+                b: &r,
+                a_keys: &k_p2,
+                b_keys: &k_r,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+            ActiveSeamCurve {
+                seam_idx: 2,
+                seam_id: "s2",
+                a: &p_l1,
+                b: &s_curve,
+                a_keys: &k_p1,
+                b_keys: &k_s,
+                a_is_internal_line: &[true],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+        ];
+
+        let junctions = BTreeSet::from([1usize]);
+        let computed = compute_exclusions_and_welding(&active, &mesh, &junctions, &[c0, c1, c2]);
+        // At junction v_j=1: Q(6), R(10), S(14) must all be mutually excluded.
+        assert!(computed.extra_seam_exclusions.contains(&[6, 10]));
+        assert!(computed.extra_seam_exclusions.contains(&[6, 14]));
+        assert!(computed.extra_seam_exclusions.contains(&[10, 14]));
+        // Far endpoints on R (9, 11) must NOT pair with far endpoints on Q (5, 7) or S (13, 15).
+        assert!(!computed.extra_seam_exclusions.contains(&[5, 9]));
+        assert!(!computed.extra_seam_exclusions.contains(&[7, 11]));
+        assert!(!computed.extra_seam_exclusions.contains(&[9, 13]));
+        assert!(!computed.extra_seam_exclusions.contains(&[11, 15]));
+        // 16a check: with ONLY s0 and s1 (no 1D overlap), Q(6) and R(10) are still excluded via Scope (i),
+        // and weld_pairs stays None for both 2-layer seams.
+        let c0_only =
+            CompiledSeam::compile_until_ref(&dummy_spec("s0"), &p_l1, &q, 1.0, &[]).unwrap();
+        let c1_only =
+            CompiledSeam::compile_until_ref(&dummy_spec("s1"), &p_l2, &r, 1.0, &[]).unwrap();
+        let computed_16a =
+            compute_exclusions_and_welding(&active[..2], &mesh, &junctions, &[c0_only, c1_only]);
+        assert!(computed_16a.extra_seam_exclusions.contains(&[6, 10]));
+        assert!(!computed_16a.extra_seam_exclusions.contains(&[5, 9]));
+        assert_eq!(computed_16a.weld_pairs, vec![None, None]);
     }
 }

@@ -7,8 +7,7 @@ pub mod rewrite;
 use crate::{energy::Element, model::Mesh};
 use glam::DVec3;
 pub(crate) use ownership::{
-    BoundaryKey, OwnershipSeam, boundary_key, closed_redundant_cycles,
-    format_redundant_cycle_warning, validate_ownership,
+    BoundaryKey, OwnershipSeam, boundary_key, format_redundant_cycle_warning, validate_ownership,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -349,6 +348,9 @@ pub struct CompiledSeam {
     /// Every point of the common partition on A with the point of B sewn to it (both
     /// one-sided limits at a chain's joints): what welding the seam vertex to vertex joins.
     pub pairs: Vec<StitchGuide>,
+    /// Partition endpoint pairs eligible for 2-manifold export welding when one or more
+    /// sub-intervals carry >= 3 closed layers; `None` means all of `pairs` is eligible.
+    pub weld_pairs: Option<Vec<StitchGuide>>,
     pub stiffness: f64,
     pub lengths: [f64; 2],
     pub notches: Vec<[f64; 2]>,
@@ -531,11 +533,17 @@ impl CompiledSeam {
             probes,
             guides,
             pairs,
+            weld_pairs: None,
             stiffness: spec.stiffness,
             lengths: [a.length, b.length],
             notches: spec.notches.clone(),
             torn,
         })
+    }
+    /// Partition endpoint pairs eligible for 2-manifold export welding.
+    /// Equals `&self.pairs` when no sub-interval has >= 3 closed layers.
+    pub fn weld_pairs(&self) -> &[StitchGuide] {
+        self.weld_pairs.as_deref().unwrap_or(&self.pairs)
     }
     /// Pairs of vertices, one from each side, that sewn or torn stitches join: kept out of
     /// each other's contacts.

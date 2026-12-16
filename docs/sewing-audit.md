@@ -138,10 +138,13 @@ unshifted seam cycles over distinct boundaries on non-sliver stretches (applying
 the same `> 10 µm` / full-edge non-sliver filter as Rule 3 so sub-10 µm
 transition-point overlaps do not emit false cycle advisories) are allowed and
 emit one deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings`
-(omitted from JSON when empty) without flipping `valid`. Note that Step 1
-enables compilation and auditing of multi-layer stacks, while Part (b) 1D
-contact exclusions and sub-interval export weld skipping remain pending (stacked
-layers can stall on OGC contact until Step 2).
+(omitted from JSON when empty) without flipping `valid`. Step 2 computes Part (b)
+1D multi-layer contact exclusions, unified 0D+1D `PointKey` union-find exclusions
+(`CompiledGarment::extra_seam_exclusions`), per-seam sub-interval
+`CompiledSeam.weld_pairs` (skipping closed `>= 3`-layer stretches while keeping
+2-layer seams at `None`), and active closed-cycle warnings on
+`CompiledGarment.warnings`; wiring `src/weld.rs` to `CompiledSeam::weld_pairs()`
+and coplanar importer separation remain Step 3.
 
 ## Implementation and validation
 
