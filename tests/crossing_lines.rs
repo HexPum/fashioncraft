@@ -19,9 +19,10 @@ use fashioncraft::{
     },
     garment_spec::{self, Body, GarmentSpec},
     model::{Material, Pattern},
-    ogc::topology::Topology,
+    ogc::{OgcWorld, topology::Topology},
+    vbd::{VbdSettings, VbdSolver},
 };
-use glam::DVec2;
+use glam::{DVec2, DVec3};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -583,13 +584,6 @@ fn historical_fixtures_mesh_bit_identically() {
             "698a597d03b00726",
         ),
         (
-            "near-miss:0.4um-0.5deg",
-            "ce12da6b64816bffea5a181e66b559c3892b63ef9be15f27d2c46dba89e6ab04",
-            "9c7ce79adc67ba7e85326a6e26a721245c45a823c1d4a1c7e0949813ce21eaac",
-            "e640cd5436728c1a0abbbba2d0c396f881795497eb47d0741f4457b4ccc4eea1",
-            "43e1389bb5b75b5c",
-        ),
-        (
             "near-miss:8um-90deg",
             "ad0c8336ade24e10cc18f9de76044f3fe98576f53939cc130675773c6ed8e411",
             "814fddd7231b1378e3718af9c7fbe9bc3b5d7b82cdf056777e1c6f2d99b2fc1e",
@@ -829,9 +823,27 @@ fn historical_fixtures_mesh_bit_identically() {
         .lines
         .push(line("l2", &[(0.25, 0.25 + 8e-6), (0.25, 0.40)], false));
 
+    // Confirm `0.4 µm @ 0.5°`'s legacy mesh is refused by OGC (so it could not be draped on
+    // `71da698` and rightly routes to the arrangement fallback under the shared OGC predicate).
+    {
+        let legacy_04 = near_04um_05deg.build_legacy_direct(&default_mat).unwrap();
+        let x: Vec<DVec3> = legacy_04.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+        let tris: Vec<[usize; 3]> = legacy_04
+            .mesh
+            .triangles
+            .iter()
+            .map(|t| t.vertices)
+            .collect();
+        let ogc_err = OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+            .expect_err("0.4 µm @ 0.5° legacy mesh must fail OGC initial-face check");
+        assert!(
+            ogc_err.contains("OGC degenerate initial face"),
+            "unexpected OGC error for 0.4 µm @ 0.5° legacy mesh: {ogc_err}"
+        );
+    }
+
     for (label, poly) in [
         ("near-miss:8um-1.5deg", near_8um_15deg),
-        ("near-miss:0.4um-0.5deg", near_04um_05deg),
         ("near-miss:8um-90deg", near_8um_90deg),
     ] {
         let template = single_panel_template(poly, 0.2);
@@ -840,8 +852,8 @@ fn historical_fixtures_mesh_bit_identically() {
 
     assert_eq!(
         actual.len(),
-        52,
-        "expected 49 historical + 3 near-miss fixtures"
+        51,
+        "expected 49 historical + 2 OGC-valid near-miss fixtures"
     );
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1260,6 +1272,38 @@ fn crossing_mesh_preserves_angle_and_area_bounds_away_from_acute_junctions() {
     // compiled validly on base `71da698` (min_area > 1e-14 m²), so validation accepts it and
     // build/triangulate_domain take the unmodified legacy path (bit-identical hashes are guarded
     // in `historical_fixtures_mesh_bit_identically`).
+    // 0.4 µm near-miss at 0.5°: passes pre-meshing validation identically to 71da698, but its
+    // legacy mesh emits an OGC-degenerate face (< 5e-13 m²), so `build` routes to the arrangement
+    // fallback and rejects the < 2.0° junction instead of emitting an undrapable mesh.
+    // Meanwhile an 8 µm near-miss at 1.5° whose legacy mesh OGC accepts stays on the unmodified
+    // legacy path bit-identically.
+    let mut near_valid = rect_poly(
+        0.5,
+        0.5,
+        MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        },
+    );
+    near_valid
+        .lines
+        .push(line("base_line", &[(0.10, 0.25), (0.40, 0.25)], false));
+    let rad15 = 1.5_f64.to_radians();
+    let start_ok = DVec2::new(0.20, 0.25 + 8e-6);
+    let end_ok = start_ok + DVec2::new(rad15.cos(), rad15.sin()) * 0.15;
+    near_valid.lines.push(line(
+        "near_ok",
+        &[(start_ok.x, start_ok.y), (end_ok.x, end_ok.y)],
+        false,
+    ));
+    let built_near_ok = near_valid
+        .build(&mat)
+        .expect("8 µm + 1.5° OGC-valid legacy panel must build via unmodified legacy path");
+    assert!(
+        built_near_ok.junction_vertices.is_empty(),
+        "legacy path produces no arrangement junction vertices"
+    );
+
     let mut near_acute = rect_poly(
         0.5,
         0.5,
@@ -1280,15 +1324,34 @@ fn crossing_mesh_preserves_angle_and_area_bounds_away_from_acute_junctions() {
     ));
     near_acute
         .validate_geometry()
-        .expect("0.4 µm + 0.5° legacy-valid panel must pass validate_geometry");
+        .expect("0.4 µm + 0.5° legacy-disjoint panel must pass validate_geometry");
     apply::check(&near_acute)
-        .expect("0.4 µm + 0.5° legacy-valid panel must pass grading::apply::check");
-    let built_near_acute = near_acute
-        .build(&mat)
-        .expect("0.4 µm + 0.5° legacy-valid panel must build via unmodified legacy path");
+        .expect("0.4 µm + 0.5° legacy-disjoint panel must pass grading::apply::check");
+    let near_legacy = near_acute.build_legacy_direct(&mat).unwrap();
+    let near_x: Vec<DVec3> = near_legacy.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+    let near_tris: Vec<[usize; 3]> = near_legacy
+        .mesh
+        .triangles
+        .iter()
+        .map(|t| t.vertices)
+        .collect();
     assert!(
-        built_near_acute.junction_vertices.is_empty(),
-        "legacy path produces no arrangement junction vertices"
+        OgcWorld::new(
+            &near_x,
+            near_tris,
+            near_x.len(),
+            std::iter::empty::<[usize; 2]>()
+        )
+        .err()
+        .is_some_and(|e| e.contains("OGC degenerate initial face")),
+        "0.4 µm + 0.5° legacy mesh must fail OGC initial-face check"
+    );
+    let near_err = near_acute.build(&mat).err().expect(
+        "0.4 µm + 0.5° OGC-degenerate legacy mesh must fall back to arrangement and reject < 2.0°",
+    );
+    assert!(
+        near_err.contains("base_line") && near_err.contains("near_acute"),
+        "fallback error must name both lines: {near_err}"
     );
 
     // 50 nm near-miss combined with a 0.5° approach: legacy triangulation yields a degenerate
@@ -3135,5 +3198,340 @@ fn grading_skips_pinning_near_outline_anchor_that_would_violate_angle_floor() {
             "already-zero-gap line grading below 2.0° must still report the floor, got {:?}",
             graded_zero.problem
         );
+    }
+}
+
+/// Review Medium 2: a `2 µm`-leg `179.99999°` micro double-back must be rejected across all four
+/// entry points (`validate_geometry`, `grading::apply::check`, `triangulate_domain`, `build`),
+/// maintaining 4-way parity while the `1.1 µm`-leg `48.45°` V-notch stays accepted.
+#[test]
+fn micro_double_back_rejected_in_four_way_parity() {
+    let mat = Material::default();
+    let settings = MeshingSettings::default();
+    let mut poly = rect_poly(0.3, 0.3, settings.clone());
+    let turn = (1e-5_f64).to_radians();
+    let p0 = DVec2::new(0.15, 0.15);
+    let p1 = DVec2::new(0.150002, 0.15);
+    let p2 = p1 + 2e-6 * DVec2::new(-turn.cos(), turn.sin());
+    poly.lines.push(InternalLine {
+        id: "micro_fold".into(),
+        points: vec![p0, p1, p2],
+        tangents: vec![DVec2::ZERO; 3],
+        closed: false,
+        group: None,
+    });
+
+    let outer = poly.outer_points().unwrap();
+    let r_val = poly.validate_geometry();
+    let r_chk = apply::check(&poly);
+    let r_tri =
+        meshing::triangulate_domain(&outer, &poly.edges, &poly.holes, &poly.lines, &settings);
+    let r_bld = poly.build(&mat);
+
+    for (label, res) in [
+        ("validate_geometry", r_val.map(|_| ())),
+        ("grading::apply::check", r_chk),
+        ("triangulate_domain", r_tri.map(|_| ())),
+        ("PolygonPattern::build", r_bld.map(|_| ())),
+    ] {
+        let err = res.expect_err(&format!(
+            "{label} must reject 2 µm-leg 179.99999° micro double-back"
+        ));
+        assert!(
+            err.contains("double back"),
+            "{label}: expected double-back error, got: {err}"
+        );
+    }
+}
+
+/// Review Low 1: when two strictly disjoint near-outline lines (`<= 10 µm` from the outline)
+/// would pin onto the same boundary point and form an acute `< 2.0°` junction with each other,
+/// grading must skip pinning them so they grade via `field.map` and compile cleanly as on 71da698.
+#[test]
+fn grading_skips_pinning_when_two_near_outline_lines_would_form_acute_junction() {
+    let grading_base = Grading::new("Default", &["M", "L"], 0).unwrap();
+    let group = grading_base.groups[0].clone();
+    let size_l = group.sizes[1].id.clone();
+
+    let mut rules = PanelRules::default();
+    for edge in ["right", "top"] {
+        rules.points.insert(
+            edge.into(),
+            Rule {
+                deltas: BTreeMap::from([(size_l.clone(), DVec2::new(0.02, 0.0))]),
+                step: None,
+            },
+        );
+    }
+
+    // Reproducer: l1 at (0.10, 5e-6) @ 10.0° and l2 at (0.10, 9e-6) @ 11.0° (1° apart).
+    {
+        let mut poly = rect_poly(
+            0.5,
+            0.5,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        let a1 = 10.0_f64.to_radians();
+        let a2 = 11.0_f64.to_radians();
+        let p1 = DVec2::new(0.10, 5e-6);
+        let p2 = DVec2::new(0.10, 9e-6);
+        poly.lines.push(line(
+            "l1",
+            &[
+                (p1.x, p1.y),
+                (p1.x + 0.15 * a1.cos(), p1.y + 0.15 * a1.sin()),
+            ],
+            false,
+        ));
+        poly.lines.push(line(
+            "l2",
+            &[
+                (p2.x, p2.y),
+                (p2.x + 0.15 * a2.cos(), p2.y + 0.15 * a2.sin()),
+            ],
+            false,
+        ));
+
+        let mut tmpl = single_panel_template(poly.clone(), 0.2);
+        let mut grading = grading_base.clone();
+        grading.panels.insert("p0".into(), rules.clone());
+        tmpl.grading = Some(grading);
+
+        tmpl.compile().expect("base size compiles");
+        let graded = grade_polygon(&poly, Some(&rules), &group, &size_l).unwrap();
+        assert!(
+            graded.problem.is_none(),
+            "two near-outline lines (10° and 11°) must skip pinning and grade cleanly, got {:?}",
+            graded.problem
+        );
+        assert!(
+            graded.polygon.lines[0].points[0].y > 1e-6
+                && graded.polygon.lines[1].points[0].y > 1e-6,
+            "both near-outline anchors must remain off y = 0, got {:?} and {:?}",
+            graded.polygon.lines[0].points[0],
+            graded.polygon.lines[1].points[0]
+        );
+        let size_l_tmpl = template_in_size(&tmpl, &group.id, &size_l).unwrap();
+        size_l_tmpl
+            .compile()
+            .expect("graded size L must compile cleanly");
+    }
+
+    // Contrast: l1 at (0.10, 5e-6) @ 10.0° and l2 at (0.10, 9e-6) @ 45.0° (35° apart) stay pinned.
+    {
+        let mut poly = rect_poly(
+            0.5,
+            0.5,
+            MeshingSettings {
+                target_edge_m: 0.05,
+                ..Default::default()
+            },
+        );
+        let a1 = 10.0_f64.to_radians();
+        let a2 = 45.0_f64.to_radians();
+        let p1 = DVec2::new(0.10, 5e-6);
+        let p2 = DVec2::new(0.10, 9e-6);
+        poly.lines.push(line(
+            "l1",
+            &[
+                (p1.x, p1.y),
+                (p1.x + 0.15 * a1.cos(), p1.y + 0.15 * a1.sin()),
+            ],
+            false,
+        ));
+        poly.lines.push(line(
+            "l2",
+            &[
+                (p2.x, p2.y),
+                (p2.x + 0.15 * a2.cos(), p2.y + 0.15 * a2.sin()),
+            ],
+            false,
+        ));
+        let graded = grade_polygon(&poly, Some(&rules), &group, &size_l).unwrap();
+        assert!(graded.problem.is_none(), "{:?}", graded.problem);
+        assert!(
+            graded.polygon.lines[0].points[0].y.abs() < 1e-12
+                && graded.polygon.lines[1].points[0].y.abs() < 1e-12,
+            "well-separated near-outline lines (35° apart) must stay pinned to y = 0"
+        );
+    }
+}
+
+/// Mac defect 2: a `LegacyDisjointWithFallback` panel whose legacy mesh has a triangle between
+/// `1e-14` and `5e-13 m²` (refused by OGC as `"OGC degenerate initial face"`) must route to the
+/// arrangement fallback so `VbdSolver::new` and a VBD step succeed; every arrangement mesh must
+/// also satisfy OGC's initial-face predicate when placed flat.
+#[test]
+fn legacy_ogc_degenerate_face_routes_to_arrangement_and_arrangement_meshes_pass_ogc() {
+    let assert_ogc_valid_flat = |label: &str, compiled: &CompiledGarment| {
+        let x: Vec<DVec3> = compiled.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+        let tris: Vec<[usize; 3]> = compiled.mesh.triangles.iter().map(|t| t.vertices).collect();
+        for (i, &[a, b, c]) in tris.iter().enumerate() {
+            let cross_sq = (x[b] - x[a]).cross(x[c] - x[a]).length_squared();
+            assert!(
+                cross_sq >= 1e-24,
+                "{label}: triangle {i} fails OGC initial-face check (|cross|^2 = {cross_sq:.3e} < 1e-24)"
+            );
+        }
+        OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+            .unwrap_or_else(|e| panic!("{label}: OgcWorld::new failed on flat mesh: {e}"));
+    };
+
+    // Part A: Panel with two internal lines ~1.2 µm apart whose legacy mesh compiles (> 1e-14 m²)
+    // yet contains a triangle with area in (1e-14, 5e-13) m² that OGC rejects.
+    let settings = MeshingSettings {
+        target_edge_m: 0.025,
+        ..Default::default()
+    };
+    let mut poly = rect_poly(0.2, 0.2, settings.clone());
+    poly.lines.push(line(
+        "l1",
+        &[(0.05, 0.10), (0.10, 0.10), (0.1000012, 0.10), (0.15, 0.10)],
+        false,
+    ));
+    poly.lines
+        .push(line("l2", &[(0.10, 0.1000005), (0.10, 0.15)], false));
+
+    assert_eq!(
+        poly.domain_validation_kind().unwrap(),
+        "legacy_disjoint_with_fallback"
+    );
+    let mat = Material::default();
+    let legacy = poly
+        .build_legacy_direct(&mat)
+        .expect("direct legacy mesh must compile (> 1e-14 m²) to reproduce Mac defect 2");
+    let legacy_min_area = legacy
+        .mesh
+        .triangles
+        .iter()
+        .map(|t| t.area)
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        legacy_min_area > 1e-14 && legacy_min_area < 5e-13,
+        "reproducer precondition: legacy min triangle area must lie in (1e-14, 5e-13) m², got {legacy_min_area:.3e}"
+    );
+    let legacy_x: Vec<DVec3> = legacy.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+    let legacy_tris: Vec<[usize; 3]> = legacy.mesh.triangles.iter().map(|t| t.vertices).collect();
+    let legacy_ogc_err = OgcWorld::new(
+        &legacy_x,
+        legacy_tris,
+        legacy_x.len(),
+        std::iter::empty::<[usize; 2]>(),
+    )
+    .expect_err("legacy mesh must fail OgcWorld::new with OGC degenerate initial face");
+    assert!(
+        legacy_ogc_err.contains("OGC degenerate initial face"),
+        "expected OGC degenerate initial face, got: {legacy_ogc_err}"
+    );
+
+    let tmpl = single_panel_template(poly, 0.2);
+    let compiled = tmpl
+        .compile()
+        .expect("panel with OGC-degenerate legacy face must compile via arrangement fallback");
+    assert_ogc_valid_flat("mac_defect2_fallback", &compiled);
+
+    let mut state = compiled.initial_state.clone();
+    let mut solver = VbdSolver::new(std::sync::Arc::new(compiled), None, &state).expect(
+        "VbdSolver::new must succeed after routing OGC-degenerate legacy mesh to arrangement",
+    );
+    let vbd_settings = VbdSettings {
+        dt: 1.0 / 240.0,
+        iterations: 2,
+        ..Default::default()
+    };
+    solver
+        .step(&mut state, &vbd_settings, None)
+        .expect("short VBD step must succeed");
+    assert!(state.x.iter().all(|p| p.is_finite()));
+
+    // Part B: Sweep representative arrangement meshes and assert every triangle passes OGC flat.
+    let mut cases: Vec<(&str, PolygonPattern)> = Vec::new();
+
+    // 1. Orthogonal + diagonal crossing + T-junctions.
+    let mut cross = rect_poly(0.4, 0.4, settings.clone());
+    cross
+        .lines
+        .push(line("h", &[(0.0, 0.2), (0.4, 0.2)], false));
+    cross
+        .lines
+        .push(line("v", &[(0.2, 0.0), (0.2, 0.4)], false));
+    cross
+        .lines
+        .push(line("d", &[(0.05, 0.05), (0.35, 0.35)], false));
+    cases.push(("arr_cross_tjunc", cross));
+
+    // 2. Shallow 2.05° crossing near floor.
+    let mut shallow = rect_poly(0.4, 0.4, settings.clone());
+    let rad = 2.05_f64.to_radians();
+    shallow
+        .lines
+        .push(line("base", &[(0.05, 0.2), (0.35, 0.2)], false));
+    shallow.lines.push(line(
+        "shallow",
+        &[
+            (0.2 - 0.1 * rad.cos(), 0.2 - 0.1 * rad.sin()),
+            (0.2 + 0.1 * rad.cos(), 0.2 + 0.1 * rad.sin()),
+        ],
+        false,
+    ));
+    cases.push(("arr_shallow_2_05deg", shallow));
+
+    // 3. Adjacent edge-sharing closed shapes + hole rim touch.
+    let mut shapes = rect_poly(0.4, 0.4, settings.clone());
+    shapes.holes.push(Hole {
+        points: vec![
+            DVec2::new(0.28, 0.28),
+            DVec2::new(0.28, 0.34),
+            DVec2::new(0.34, 0.34),
+            DVec2::new(0.34, 0.28),
+        ],
+        edges: vec!["h0".into(), "h1".into(), "h2".into(), "h3".into()],
+    });
+    shapes.lines.push(line(
+        "sq1",
+        &[(0.0, 0.0), (0.15, 0.0), (0.15, 0.15), (0.0, 0.15)],
+        true,
+    ));
+    shapes.lines.push(line(
+        "sq2",
+        &[(0.15, 0.0), (0.30, 0.0), (0.30, 0.15), (0.15, 0.15)],
+        true,
+    ));
+    shapes
+        .lines
+        .push(line("to_hole", &[(0.31, 0.15), (0.31, 0.28)], false));
+    cases.push(("arr_shapes_and_hole_touch", shapes));
+
+    // 4. 10x10 orthogonal quilting lattice.
+    let mut quilt = rect_poly(0.4, 0.4, settings.clone());
+    for i in 1..=10 {
+        let p = 0.4 * (i as f64) / 11.0;
+        quilt
+            .lines
+            .push(line(&format!("qh_{i}"), &[(0.0, p), (0.4, p)], false));
+        quilt
+            .lines
+            .push(line(&format!("qv_{i}"), &[(p, 0.0), (p, 0.4)], false));
+    }
+    cases.push(("arr_quilt_10x10", quilt));
+
+    // 5. Collinear overlapping + sub-tolerance near-miss snap.
+    let mut snap = rect_poly(0.4, 0.4, settings);
+    snap.lines
+        .push(line("c1", &[(0.05, 0.2), (0.25, 0.2)], false));
+    snap.lines
+        .push(line("c2", &[(0.15, 0.2), (0.35, 0.2)], false));
+    snap.lines
+        .push(line("near", &[(0.20, 0.2 + 5e-6), (0.20, 0.35)], false));
+    cases.push(("arr_collinear_and_snap", snap));
+
+    for (label, poly) in cases {
+        let compiled = single_panel_template(poly, 0.2)
+            .compile()
+            .unwrap_or_else(|e| panic!("{label}: compile failed: {e}"));
+        assert_ogc_valid_flat(label, &compiled);
     }
 }

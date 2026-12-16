@@ -570,73 +570,10 @@ fn grade_internal_lines(
     let out_points = &out.points;
     let out_holes = &out.holes;
 
-    for (l_idx, out_line) in out.lines.iter_mut().enumerate() {
-        let base_line = &poly.lines[l_idx];
-        let m = base_line.points.len();
-        let mut pins = Vec::with_capacity(m);
-        let mut pin_dists = Vec::with_capacity(m);
-
-        // 1. Anchor mapping: outer corners first, then outer edges, then hole rims, then interior.
-        for (k, &p_k) in base_line.points.iter().enumerate() {
-            let mut best_corner: Option<(f64, usize)> = None;
-            for (i, &corner) in poly.points.iter().enumerate() {
-                let d = p_k.distance(corner);
-                if d <= EPS_SNAP_M && best_corner.is_none_or(|(bd, _)| d < bd) {
-                    best_corner = Some((d, i));
-                }
-            }
-            if let Some((d, i)) = best_corner {
-                out_line.points[k] = out_points[i];
-                pins.push(AnchorPin::OuterCorner(i));
-                pin_dists.push(d);
-                continue;
-            }
-
-            let mut best_edge: Option<(f64, usize, f64)> = None;
-            for (i, edge_pts) in base_edges.iter().enumerate() {
-                let (d, s_at) = project_onto_polyline(p_k, edge_pts);
-                if d <= EPS_SNAP_M && best_edge.is_none_or(|(bd, _, _)| d < bd) {
-                    best_edge = Some((d, i, s_at));
-                }
-            }
-            if let Some((d, i, s_at)) = best_edge {
-                let u = (s_at / base_edge_lens[i].max(1e-30)).clamp(0.0, 1.0);
-                out_line.points[k] = curves::arclength_point(&graded_edges[i], u);
-                pins.push(AnchorPin::OuterEdge { edge: i, u });
-                pin_dists.push(d);
-                continue;
-            }
-
-            let mut best_hole: Option<(f64, usize, usize, f64)> = None;
-            for (h_idx, hole) in poly.holes.iter().enumerate() {
-                let hm = hole.points.len();
-                for j in 0..hm {
-                    let (d, t) =
-                        project_onto_segment(p_k, hole.points[j], hole.points[(j + 1) % hm]);
-                    if d <= EPS_SNAP_M && best_hole.is_none_or(|(bd, _, _, _)| d < bd) {
-                        best_hole = Some((d, h_idx, j, t));
-                    }
-                }
-            }
-            if let Some((d, h_idx, j, t)) = best_hole {
-                let hm = out_holes[h_idx].points.len();
-                out_line.points[k] =
-                    out_holes[h_idx].points[j].lerp(out_holes[h_idx].points[(j + 1) % hm], t);
-                pins.push(AnchorPin::HoleSegment {
-                    hole: h_idx,
-                    seg: j,
-                });
-                pin_dists.push(d);
-                continue;
-            }
-
-            out_line.points[k] = field.map(p_k);
-            pins.push(AnchorPin::Interior);
-            pin_dists.push(f64::INFINITY);
-        }
-
-        // 2. Consistent tangent transformation (`line.tangents[k]`).
-        let transform_tangents = |pins: &[AnchorPin], out_line: &mut domain::InternalLine| {
+    let transform_line_tangents =
+        |l_idx: usize, pins: &[AnchorPin], out_line: &mut domain::InternalLine| {
+            let base_line = &poly.lines[l_idx];
+            let m = base_line.points.len();
             if base_line.tangents.len() != m || out_line.tangents.len() != m {
                 return;
             }
@@ -826,36 +763,125 @@ fn grade_internal_lines(
             }
         };
 
-        transform_tangents(&pins, out_line);
+    let mut all_pins: Vec<Vec<AnchorPin>> = Vec::with_capacity(out.lines.len());
+    let mut all_pin_dists: Vec<Vec<f64>> = Vec::with_capacity(out.lines.len());
 
-        // 3. Skip boundary pinning for a strictly disjoint base anchor (`1e-12 < d <= 10 µm`)
-        //    when pulling it onto the boundary would create a new junction below the 2.0°
-        //    material / 1.0° metric floor, letting that anchor grade via `field.map`.
-        const EXACT_COINCIDENCE_M: f64 = 1e-12;
-        for _ in 0..m {
-            let mut unpinned_any = false;
+    // 1–2. Map every line's anchors and tangents before checking joint inter-line pin angles.
+    for (l_idx, out_line) in out.lines.iter_mut().enumerate() {
+        let base_line = &poly.lines[l_idx];
+        let m = base_line.points.len();
+        let mut pins = Vec::with_capacity(m);
+        let mut pin_dists = Vec::with_capacity(m);
+
+        // 1. Anchor mapping: outer corners first, then outer edges, then hole rims, then interior.
+        for (k, &p_k) in base_line.points.iter().enumerate() {
+            let mut best_corner: Option<(f64, usize)> = None;
+            for (i, &corner) in poly.points.iter().enumerate() {
+                let d = p_k.distance(corner);
+                if d <= EPS_SNAP_M && best_corner.is_none_or(|(bd, _)| d < bd) {
+                    best_corner = Some((d, i));
+                }
+            }
+            if let Some((d, i)) = best_corner {
+                out_line.points[k] = out_points[i];
+                pins.push(AnchorPin::OuterCorner(i));
+                pin_dists.push(d);
+                continue;
+            }
+
+            let mut best_edge: Option<(f64, usize, f64)> = None;
+            for (i, edge_pts) in base_edges.iter().enumerate() {
+                let (d, s_at) = project_onto_polyline(p_k, edge_pts);
+                if d <= EPS_SNAP_M && best_edge.is_none_or(|(bd, _, _)| d < bd) {
+                    best_edge = Some((d, i, s_at));
+                }
+            }
+            if let Some((d, i, s_at)) = best_edge {
+                let u = (s_at / base_edge_lens[i].max(1e-30)).clamp(0.0, 1.0);
+                out_line.points[k] = curves::arclength_point(&graded_edges[i], u);
+                pins.push(AnchorPin::OuterEdge { edge: i, u });
+                pin_dists.push(d);
+                continue;
+            }
+
+            let mut best_hole: Option<(f64, usize, usize, f64)> = None;
+            for (h_idx, hole) in poly.holes.iter().enumerate() {
+                let hm = hole.points.len();
+                for j in 0..hm {
+                    let (d, t) =
+                        project_onto_segment(p_k, hole.points[j], hole.points[(j + 1) % hm]);
+                    if d <= EPS_SNAP_M && best_hole.is_none_or(|(bd, _, _, _)| d < bd) {
+                        best_hole = Some((d, h_idx, j, t));
+                    }
+                }
+            }
+            if let Some((d, h_idx, j, t)) = best_hole {
+                let hm = out_holes[h_idx].points.len();
+                out_line.points[k] =
+                    out_holes[h_idx].points[j].lerp(out_holes[h_idx].points[(j + 1) % hm], t);
+                pins.push(AnchorPin::HoleSegment {
+                    hole: h_idx,
+                    seg: j,
+                });
+                pin_dists.push(d);
+                continue;
+            }
+
+            out_line.points[k] = field.map(p_k);
+            pins.push(AnchorPin::Interior);
+            pin_dists.push(f64::INFINITY);
+        }
+
+        // 2. Consistent tangent transformation (`line.tangents[k]`).
+        transform_line_tangents(l_idx, &pins, out_line);
+        all_pins.push(pins);
+        all_pin_dists.push(pin_dists);
+    }
+
+    // 3. Skip boundary pinning for any strictly disjoint base anchor (`1e-12 < d <= 10 µm`) when
+    //    pulling it onto the boundary would create a new junction below the 2.0° material / 1.0°
+    //    metric floor — either against the boundary rays or against another internal line anchored
+    //    at the same boundary point (within `EPS_SNAP_M`), letting those anchors grade via
+    //    `field.map` as on `71da698`.
+    const EXACT_COINCIDENCE_M: f64 = 1e-12;
+    let total_anchors: usize = out.lines.iter().map(|l| l.points.len()).sum();
+    for _ in 0..total_anchors.max(1) {
+        let mut to_unpin: Vec<(usize, usize)> = Vec::new();
+        for l_idx in 0..out.lines.len() {
+            let m = out.lines[l_idx].points.len();
             for k in 0..m {
-                if matches!(pins[k], AnchorPin::Interior) || pin_dists[k] <= EXACT_COINCIDENCE_M {
+                if matches!(all_pins[l_idx][k], AnchorPin::Interior)
+                    || all_pin_dists[l_idx][k] <= EXACT_COINCIDENCE_M
+                {
                     continue;
                 }
                 if pin_creates_acute_junction(
+                    l_idx,
                     k,
-                    pins[k],
-                    out_line,
+                    all_pins[l_idx][k],
+                    &out.lines,
                     out_holes,
                     &graded_edges,
                     &settings,
                     metric_valid,
                 ) {
-                    pins[k] = AnchorPin::Interior;
-                    out_line.points[k] = field.map(base_line.points[k]);
-                    unpinned_any = true;
+                    to_unpin.push((l_idx, k));
                 }
             }
-            if !unpinned_any {
-                break;
+        }
+        if to_unpin.is_empty() {
+            break;
+        }
+        let mut touched_lines: Vec<usize> = Vec::new();
+        for (l_idx, k) in to_unpin {
+            all_pins[l_idx][k] = AnchorPin::Interior;
+            out.lines[l_idx].points[k] = field.map(poly.lines[l_idx].points[k]);
+            if !touched_lines.contains(&l_idx) {
+                touched_lines.push(l_idx);
             }
-            transform_tangents(&pins, out_line);
+        }
+        for l_idx in touched_lines {
+            transform_line_tangents(l_idx, &all_pins[l_idx], &mut out.lines[l_idx]);
         }
     }
     Ok(())
@@ -934,26 +960,11 @@ fn boundary_rays_at_pin(
     }
 }
 
-fn pin_creates_acute_junction(
-    k: usize,
-    pin: AnchorPin,
-    out_line: &domain::InternalLine,
-    out_holes: &[domain::Hole],
-    graded_edges: &[Vec<DVec2>],
-    settings: &MeshingSettings,
-    metric_valid: bool,
-) -> bool {
-    const EXACT_COINCIDENCE_M: f64 = 1e-12;
+fn line_incident_rays_at_anchor(out_line: &domain::InternalLine, k: usize) -> Vec<DVec2> {
     let m = out_line.points.len();
     let out_p = out_line.points[k];
-    let b_rays = boundary_rays_at_pin(pin, out_p, out_holes, graded_edges);
-    let origin_met = if metric_valid {
-        settings.to_metric(out_p)
-    } else {
-        DVec2::ZERO
-    };
     let has_tangents = out_line.tangents.len() == m;
-
+    let mut rays = Vec::with_capacity(2);
     for (a, b) in incident_spans(k, m, out_line.closed) {
         let next_pt = if has_tangents
             && (out_line.tangents[a] != DVec2::ZERO || out_line.tangents[b] != DVec2::ZERO)
@@ -987,30 +998,71 @@ fn pin_creates_acute_junction(
         } else {
             out_line.points[a]
         };
-        let line_ray = next_pt - out_p;
+        rays.push(next_pt - out_p);
+    }
+    rays
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pin_creates_acute_junction(
+    l_idx: usize,
+    k: usize,
+    pin: AnchorPin,
+    out_lines: &[domain::InternalLine],
+    out_holes: &[domain::Hole],
+    graded_edges: &[Vec<DVec2>],
+    settings: &MeshingSettings,
+    metric_valid: bool,
+) -> bool {
+    const EXACT_COINCIDENCE_M: f64 = 1e-12;
+    let out_line = &out_lines[l_idx];
+    let out_p = out_line.points[k];
+    let b_rays = boundary_rays_at_pin(pin, out_p, out_holes, graded_edges);
+    let origin_met = if metric_valid {
+        settings.to_metric(out_p)
+    } else {
+        DVec2::ZERO
+    };
+
+    let mut target_rays: Vec<DVec2> = Vec::with_capacity(4);
+    target_rays.extend(b_rays);
+    // Also include incident rays of any other anchor sitting within `EPS_SNAP_M` of `out_p`
+    // (such as another near-outline line pinned to the same boundary point).
+    for (other_l, other_line) in out_lines.iter().enumerate() {
+        for (other_k, &other_p) in other_line.points.iter().enumerate() {
+            if other_l == l_idx && other_k == k {
+                continue;
+            }
+            if out_p.distance(other_p) <= EPS_SNAP_M {
+                target_rays.extend(line_incident_rays_at_anchor(other_line, other_k));
+            }
+        }
+    }
+
+    for line_ray in line_incident_rays_at_anchor(out_line, k) {
         if line_ray.length() <= EXACT_COINCIDENCE_M {
             continue;
         }
         let line_ray_met = if metric_valid {
-            settings.to_metric(next_pt) - origin_met
+            settings.to_metric(out_p + line_ray) - origin_met
         } else {
             DVec2::ZERO
         };
-        for b_ray in b_rays {
-            let b_len = b_ray.length();
-            if b_len <= EXACT_COINCIDENCE_M {
+        for &target_ray in &target_rays {
+            let t_len = target_ray.length();
+            if t_len <= EXACT_COINCIDENCE_M {
                 continue;
             }
-            // Collinear shared edge lying directly on the boundary ray is valid, not an acute junction.
-            let perp = line_ray.perp_dot(b_ray).abs() / b_len;
-            let along = line_ray.dot(b_ray) / b_len;
+            // Collinear shared edge lying directly on the target ray is valid, not an acute junction.
+            let perp = line_ray.perp_dot(target_ray).abs() / t_len;
+            let along = line_ray.dot(target_ray) / t_len;
             if perp <= EXACT_COINCIDENCE_M && along > 0.0 {
                 continue;
             }
-            let mat_deg = unsigned_angle_deg(line_ray, b_ray);
+            let mat_deg = unsigned_angle_deg(line_ray, target_ray);
             let met_deg = if metric_valid {
-                let b_ray_met = settings.to_metric(out_p + b_ray) - origin_met;
-                unsigned_angle_deg(line_ray_met, b_ray_met)
+                let target_ray_met = settings.to_metric(out_p + target_ray) - origin_met;
+                unsigned_angle_deg(line_ray_met, target_ray_met)
             } else {
                 f64::INFINITY
             };

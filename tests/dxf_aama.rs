@@ -2327,3 +2327,656 @@ fn dxf_200_line_piece_filters_corridor_and_isolates_bad_line_in_log_n_builds() {
     .expect("prepare failed on 200-line concave-bay piece");
     assert!(bay_edit.template.compile().is_ok());
 }
+
+/// Edge-to-edge two-point internal lines with one or both ends slightly outside `outer` (or a
+/// hole rim) within `FIT_BAND_M` must clip at the entry crossing nearest the outside end and stay
+/// kept in both directions, with or without an intermediate point.
+#[test]
+fn dxf_mac_defect1_edge_to_edge_two_point_tail_clipping_and_hole_rim() {
+    let base = sample();
+    let cases: &[(f64, f64)] = &[
+        (0.0, 70.0),
+        (-0.001, 70.0),
+        (0.0, 70.001),
+        (0.001, 70.001),
+        (-0.1, 70.0),
+        (-0.001, 70.001),
+        (0.001, 69.999),
+        (-0.001, 69.999),
+        (-0.1, 70.1),
+    ];
+
+    // Part A: 500 x 70 mm rectangle, edge-to-edge at x = 250 mm, both directions, 2-pt and 3-pt.
+    for &(a, b) in cases {
+        for reversed in [false, true] {
+            for with_mid in [false, true] {
+                let mut pts = if with_mid {
+                    vec![(250.0, a), (250.0, 35.0), (250.0, b)]
+                } else {
+                    vec![(250.0, a), (250.0, b)]
+                };
+                if reversed {
+                    pts.reverse();
+                }
+                let mut entities = String::new();
+                entities.push_str(&dxf_polyline(
+                    1,
+                    &[(0., 0.), (500., 0.), (500., 70.), (0., 70.)],
+                    true,
+                ));
+                entities.push_str(&dxf_polyline(8, &pts, false));
+                entities.push_str("0\nLINE\n8\n7\n10\n50\n20\n10\n30\n0\n11\n50\n21\n60\n31\n0\n");
+
+                let text = handmade_metric_block("EDGE2EDGE", "EdgeToEdge", &entities);
+                let file = read(&text, ReadOptions::default()).unwrap();
+                let converted = template::convert(&file.pieces[0]).unwrap();
+                assert_eq!(
+                    converted.polygon.lines.len(),
+                    1,
+                    "outer edge-to-edge (a={a}, b={b}, rev={reversed}, mid={with_mid}) must be kept; notes: {:?}",
+                    converted.notes
+                );
+                let len_mm =
+                    polyline_length(&converted.polygon.lines[0].samples().unwrap()) * 1000.0;
+                assert!(
+                    (len_mm - 70.0).abs() < 0.02,
+                    "outer edge-to-edge (a={a}, b={b}, rev={reversed}, mid={with_mid}) expected 70.0 mm, got {len_mm:.4} mm"
+                );
+                assert!(
+                    !converted
+                        .notes
+                        .iter()
+                        .any(|n| n.contains("left out") || n.contains("shortened")),
+                    "unexpected note for (a={a}, b={b}, rev={reversed}, mid={with_mid}): {:?}",
+                    converted.notes
+                );
+                if !reversed && !with_mid && (a == -0.001 || a == -0.1) {
+                    let edit = template::prepare(
+                        &base,
+                        &file,
+                        &[0],
+                        &base.fabrics[0].id,
+                        MeshingSettings::default(),
+                        DVec3::new(3., 1.5, 0.),
+                    )
+                    .expect("prepare must succeed for clipped edge-to-edge line");
+                    assert!(edit.template.compile().is_ok());
+                }
+            }
+        }
+    }
+
+    // Part B: same table against a hole rim (500 x 200 mm piece with cutout [150..350] x [70..130],
+    // line from bottom outline y = 0 to hole bottom rim y = 70).
+    for &(a, b) in cases {
+        for reversed in [false, true] {
+            for with_mid in [false, true] {
+                let mut pts = if with_mid {
+                    vec![(250.0, a), (250.0, 35.0), (250.0, b)]
+                } else {
+                    vec![(250.0, a), (250.0, b)]
+                };
+                if reversed {
+                    pts.reverse();
+                }
+                let mut entities = String::new();
+                entities.push_str(&dxf_polyline(
+                    1,
+                    &[(0., 0.), (500., 0.), (500., 200.), (0., 200.)],
+                    true,
+                ));
+                entities.push_str(&dxf_polyline(
+                    11,
+                    &[(150., 70.), (350., 70.), (350., 130.), (150., 130.)],
+                    true,
+                ));
+                entities.push_str(&dxf_polyline(8, &pts, false));
+                entities.push_str("0\nLINE\n8\n7\n10\n50\n20\n20\n30\n0\n11\n50\n21\n180\n31\n0\n");
+
+                let text = handmade_metric_block("HOLE2EDGE", "HoleToEdge", &entities);
+                let file = read(&text, ReadOptions::default()).unwrap();
+                let converted = template::convert(&file.pieces[0]).unwrap();
+                assert_eq!(
+                    converted.polygon.lines.len(),
+                    1,
+                    "outer-to-hole (a={a}, b={b}, rev={reversed}, mid={with_mid}) must be kept; notes: {:?}",
+                    converted.notes
+                );
+                let len_mm =
+                    polyline_length(&converted.polygon.lines[0].samples().unwrap()) * 1000.0;
+                assert!(
+                    (len_mm - 70.0).abs() < 0.02,
+                    "outer-to-hole (a={a}, b={b}, rev={reversed}, mid={with_mid}) expected 70.0 mm, got {len_mm:.4} mm"
+                );
+                assert!(
+                    !converted
+                        .notes
+                        .iter()
+                        .any(|n| n.contains("left out") || n.contains("shortened")),
+                    "unexpected note for outer-to-hole (a={a}, b={b}, rev={reversed}, mid={with_mid}): {:?}",
+                    converted.notes
+                );
+            }
+        }
+    }
+}
+
+/// Multi-crossing segments (entering, exiting across a concave bay / S-valley / concave hole, and
+/// re-entering) must be rejected with a note rather than amputated into a fragment; two-point
+/// lines with both ends inside `FIT_BAND_M` (including curved outlines and hole-to-outer spans)
+/// must clip both ends and stay kept.
+#[test]
+fn dxf_review_b1_b2_multi_crossing_rejection_and_double_end_clipping() {
+    let base = sample();
+
+    // B1.1: Concave U-bay outline, both vertex orders + 3-pt jump across bay -> rejected, never truncated.
+    for pts in [
+        vec![(-0.10, 320.0), (300.0, 320.0)],
+        vec![(300.0, 320.0), (-0.10, 320.0)],
+        vec![(-0.10, 320.0), (249.90, 320.0), (300.0, 320.0)],
+    ] {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[
+                (0., 0.),
+                (400., 0.),
+                (400., 400.),
+                (250., 400.),
+                (250., 250.),
+                (150., 250.),
+                (150., 400.),
+                (0., 400.),
+            ],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str("0\nLINE\n8\n7\n10\n50\n20\n20\n30\n0\n11\n50\n21\n200\n31\n0\n");
+        let text = handmade_metric_block("UBAY_B1", "UBayB1", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert!(
+            converted.polygon.lines.is_empty(),
+            "U-bay multi-crossing {pts:?} must be rejected, got {:?}",
+            converted.polygon.lines
+        );
+        assert!(
+            converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 1") && n.contains("stay inside the fabric")),
+            "expected out-of-fabric note for U-bay multi-crossing {pts:?}, got {:?}",
+            converted.notes
+        );
+    }
+
+    // B1.2: Curved S-outline (`s_curve_piece_dxf`), line exiting across valley and re-entering.
+    {
+        let extra = dxf_polyline(8, &[(-0.10, 190.0), (250.0, 190.0)], false);
+        let text = s_curve_piece_dxf(&extra);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert!(
+            converted.polygon.lines.is_empty(),
+            "S-curve valley-crossing line must be rejected, got {:?}",
+            converted.polygon.lines
+        );
+        assert!(
+            converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 1") && n.contains("stay inside the fabric")),
+            "expected out-of-fabric note for S-curve multi-crossing, got {:?}",
+            converted.notes
+        );
+    }
+
+    // B1.3: Concave C-shaped hole, line exiting hole arm into fabric peninsula then right arm.
+    {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (400., 0.), (400., 400.), (0., 400.)],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(
+            11,
+            &[
+                (100., 100.),
+                (300., 100.),
+                (300., 300.),
+                (230., 300.),
+                (230., 180.),
+                (170., 180.),
+                (170., 300.),
+                (100., 300.),
+            ],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &[(169.90, 250.0), (350.0, 250.0)], false));
+        entities.push_str("0\nLINE\n8\n7\n10\n50\n20\n20\n30\n0\n11\n50\n21\n350\n31\n0\n");
+        let text = handmade_metric_block("CHOLE_B1", "CHoleB1", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert!(
+            converted.polygon.lines.is_empty(),
+            "C-hole multi-crossing line must be rejected, got {:?}",
+            converted.polygon.lines
+        );
+        assert!(
+            converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 1") && n.contains("stay inside the fabric")),
+            "expected out-of-fabric note for C-hole multi-crossing, got {:?}",
+            converted.notes
+        );
+    }
+
+    // B2.1: Straight 300 x 200 mm piece with 2-point line protruding 0.10 mm at both ends.
+    {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (300., 0.), (300., 200.), (0., 200.)],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &[(-0.10, 100.0), (300.10, 100.0)], false));
+        entities.push_str("0\nLINE\n8\n7\n10\n50\n20\n20\n30\n0\n11\n50\n21\n180\n31\n0\n");
+        let text = handmade_metric_block("B2_BOTH", "B2Both", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(converted.polygon.lines.len(), 1, "{:?}", converted.notes);
+        let len_mm = polyline_length(&converted.polygon.lines[0].samples().unwrap()) * 1000.0;
+        assert!((len_mm - 300.0).abs() < 0.02, "got {len_mm:.4} mm");
+    }
+
+    // B2.2: Double-S-curve piece (cubic-fitted top and bottom edges) with 2-point vertical line
+    // drawn exact on raw DXF outline where refitting shifts both ends slightly inward.
+    {
+        let top_curve = s_curve_samples_mm();
+        let mut bot_curve: Vec<(f64, f64)> = (0..=99)
+            .map(|i| {
+                let t = i as f64 / 99.0;
+                let x = 300.0 * t;
+                let y = 25.0 * (2.0 * std::f64::consts::PI * t).sin();
+                (x, y)
+            })
+            .collect();
+        let mut ring = Vec::new();
+        ring.append(&mut bot_curve);
+        ring.extend_from_slice(&top_curve);
+        let mut entities = dxf_polyline(1, &ring, true);
+        for (x, y) in [(0., 0.), (300., 0.), (300., 200.), (0., 200.)] {
+            entities.push_str(&dxf_point(2, x, y));
+        }
+        entities.push_str(&dxf_polyline(8, &[(225.0, -25.0), (225.0, 225.0)], false));
+        entities.push_str("0\nLINE\n8\n7\n10\n50\n20\n20\n30\n0\n11\n50\n21\n160\n31\n0\n");
+        let text = handmade_metric_block("DOUBLE_S", "DoubleS", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            1,
+            "double-S-curve 2-pt line must clip both ends and stay kept; notes: {:?}",
+            converted.notes
+        );
+        let edit = template::prepare(
+            &base,
+            &file,
+            &[0],
+            &base.fabrics[0].id,
+            MeshingSettings::default(),
+            DVec3::new(3., 1.5, 0.),
+        )
+        .expect("prepare must succeed on double-S-curve piece");
+        assert!(edit.template.compile().is_ok());
+    }
+
+    // B2.3: 200 x 200 mm piece with cutout [60..140]^2 and 2-point hole-to-outer line.
+    for pts in [
+        [(100.0, 60.05), (100.0, -0.05)],
+        [(100.0, -0.05), (100.0, 60.05)],
+    ] {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (200., 0.), (200., 200.), (0., 200.)],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(
+            11,
+            &[(60., 60.), (140., 60.), (140., 140.), (60., 140.)],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str("0\nLINE\n8\n7\n10\n30\n20\n20\n30\n0\n11\n30\n21\n180\n31\n0\n");
+        let text = handmade_metric_block("HOLE_OUTER", "HoleOuter", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            1,
+            "hole-to-outer {pts:?} must clip both ends and stay kept; notes: {:?}",
+            converted.notes
+        );
+        let len_mm = polyline_length(&converted.polygon.lines[0].samples().unwrap()) * 1000.0;
+        assert!((len_mm - 60.0).abs() < 0.02, "got {len_mm:.4} mm");
+    }
+}
+
+/// Diverging multi-segment crossings (`2.5°`, `5°`, `10°`), multi-segment outline T-junctions
+/// (`8°`), and diverging `14.9°` pairs must NOT be dropped as parallel corridors, while open
+/// `50 µm` corridors beside `outer` (2-point and 3-point) and `15 µm` duplicates stay dropped
+/// with `"too close"` notes.
+#[test]
+fn dxf_review_b3_m1_corridor_filter_diverging_and_open_outline_corridors() {
+    let base = sample();
+
+    // B3.1: Multi-segment 5°, 10°, and 2.5° crossing lines near (150, 150).
+    {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (300., 0.), (300., 300.), (0., 300.)],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &[(20., 150.), (280., 150.)], false));
+        for deg in [5.0_f64, 10.0_f64, 2.5_f64] {
+            let rad = deg.to_radians();
+            let pts: Vec<(f64, f64)> = (-5..=5)
+                .map(|i| {
+                    let s = (i as f64) * 1.0 + 0.3;
+                    (150.0 + s * rad.cos(), 150.0 + s * rad.sin())
+                })
+                .collect();
+            entities.push_str(&dxf_polyline(8, &pts, false));
+        }
+        entities.push_str("0\nLINE\n8\n7\n10\n40\n20\n40\n30\n0\n11\n40\n21\n260\n31\n0\n");
+        let text = handmade_metric_block("B3_CROSS", "B3Cross", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            4,
+            "multi-segment 5°, 10°, and 2.5° crossings must all be kept; notes: {:?}",
+            converted.notes
+        );
+        assert!(
+            !converted.notes.iter().any(|n| n.contains("too close")),
+            "unexpected corridor note on diverging crossings: {:?}",
+            converted.notes
+        );
+        let edit = template::prepare(
+            &base,
+            &file,
+            &[0],
+            &base.fabrics[0].id,
+            MeshingSettings::default(),
+            DVec3::new(3., 1.5, 0.),
+        )
+        .expect("prepare must succeed on multi-segment shallow crossings");
+        assert!(edit.template.compile().is_ok());
+    }
+
+    // B3.2: Multi-segment 8° outline T-junction with sample distances [0.0, 0.3, 2.0, 5.0, 20.0] mm.
+    {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (300., 0.), (300., 300.), (0., 300.)],
+            true,
+        ));
+        let rad = 8.0_f64.to_radians();
+        let pts: Vec<(f64, f64)> = [0.0, 0.3, 2.0, 5.0, 20.0]
+            .into_iter()
+            .map(|s| (100.0 + s * rad.cos(), s * rad.sin()))
+            .collect();
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str("0\nLINE\n8\n7\n10\n40\n20\n40\n30\n0\n11\n40\n21\n260\n31\n0\n");
+        let text = handmade_metric_block("B3_TJUNC", "B3TJunc", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            1,
+            "8° multi-segment outline T-junction must be kept; notes: {:?}",
+            converted.notes
+        );
+        assert!(!converted.notes.iter().any(|n| n.contains("too close")));
+    }
+
+    // B3.3: Diverging 2-point lines starting 50 µm from Line 1 at 14.9° over 100 mm.
+    {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (300., 0.), (300., 300.), (0., 300.)],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &[(20., 150.), (280., 150.)], false));
+        let rad = 14.9_f64.to_radians();
+        entities.push_str(&dxf_polyline(
+            8,
+            &[
+                (100.0, 150.05),
+                (100.0 + 100.0 * rad.cos(), 150.05 + 100.0 * rad.sin()),
+            ],
+            false,
+        ));
+        entities.push_str("0\nLINE\n8\n7\n10\n40\n20\n40\n30\n0\n11\n40\n21\n260\n31\n0\n");
+        let text = handmade_metric_block("B3_DIV149", "B3Div149", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert_eq!(
+            converted.polygon.lines.len(),
+            2,
+            "diverging 14.9° 2-point line must be kept; notes: {:?}",
+            converted.notes
+        );
+    }
+
+    // Medium 1: Open 50 µm corridors beside x = 0 (2-point and 3-point) must be dropped as
+    // corridors ("too close", "0.0500 mm") rather than projected onto outer or bent into 1.91°.
+    for (name, pts) in [
+        ("OPEN2", vec![(0.05, 60.0), (0.05, 240.0)]),
+        ("OPEN3", vec![(0.05, 60.0), (0.05, 61.5), (0.05, 63.0)]),
+    ] {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (200., 0.), (200., 300.), (0., 300.)],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &pts, false));
+        entities.push_str("0\nLINE\n8\n7\n10\n100\n20\n40\n30\n0\n11\n100\n21\n260\n31\n0\n");
+        let text = handmade_metric_block(name, name, &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        assert!(
+            converted.polygon.lines.is_empty(),
+            "{name} open 50 µm corridor beside outer must be dropped, got {:?}",
+            converted.polygon.lines
+        );
+        assert!(
+            converted.notes.iter().any(|n| {
+                n.contains("Internal line 1") && n.contains("too close") && n.contains("0.0500 mm")
+            }),
+            "{name} expected 'too close (0.0500 mm)' note, got {:?}",
+            converted.notes
+        );
+    }
+}
+
+/// Pairwise error attribution must never drop an innocent valid line because it happens to have
+/// a higher index or lexicographically smaller ID, and `last_convert_mesh_builds()` must reset to
+/// 0 on early-error `convert` calls.
+#[test]
+fn dxf_review_b4_l2_error_attribution_keeps_innocent_lines_and_resets_build_hook() {
+    let base = sample();
+
+    // B4 Reproducer 1: Doomed earlier Line 1 (crosses empty U-bay AND slopes 1.0°) must not
+    // cause innocent valid Line 2 (inside left wing) to be dropped.
+    {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[
+                (0., 0.),
+                (400., 0.),
+                (400., 400.),
+                (250., 400.),
+                (250., 250.),
+                (150., 250.),
+                (150., 400.),
+                (0., 400.),
+            ],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &[(50.0, 320.0), (300.0, 324.3638)], false));
+        entities.push_str(&dxf_polyline(
+            8,
+            &[(60.0, 320.8727), (140.0, 320.8727)],
+            false,
+        ));
+        entities.push_str("0\nLINE\n8\n7\n10\n50\n20\n20\n30\n0\n11\n50\n21\n200\n31\n0\n");
+        let text = handmade_metric_block("B4_R1", "B4R1", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        let kept_ids: Vec<&str> = converted
+            .polygon
+            .lines
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert_eq!(
+            kept_ids,
+            vec!["line_2"],
+            "innocent valid Line 2 must be kept while doomed Line 1 is dropped; notes: {:?}",
+            converted.notes
+        );
+        assert!(
+            converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 1") && n.contains("left out")),
+            "expected drop note for Line 1, got {:?}",
+            converted.notes
+        );
+        assert!(
+            !converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 2")),
+            "innocent Line 2 must not be dropped: {:?}",
+            converted.notes
+        );
+        let edit = template::prepare(
+            &base,
+            &file,
+            &[0],
+            &base.fabrics[0].id,
+            MeshingSettings::default(),
+            DVec3::new(3., 1.5, 0.),
+        )
+        .expect("prepare failed for B4 Reproducer 1");
+        assert!(edit.template.compile().is_ok());
+    }
+
+    // B4 Reproducer 2: Lexicographic provenance ("line_10" < "line_8") must not drop valid
+    // closed square Line 10 when bad Line 9 crosses Line 8 at 0.5°.
+    for with_extra_bad in [false, true] {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (300., 0.), (300., 300.), (0., 300.)],
+            true,
+        ));
+        // Lines 1..7: valid horizontal lines.
+        for i in 1..=7 {
+            let y = 20.0 * (i as f64);
+            entities.push_str(&dxf_polyline(8, &[(30., y), (270., y)], false));
+        }
+        // Line 8: valid horizontal line at y = 150.
+        entities.push_str(&dxf_polyline(8, &[(50., 150.), (250., 150.)], false));
+        // Line 9: bad line crossing (150, 150) at 0.5°.
+        let rad = 0.5_f64.to_radians();
+        let dx = 40.0 * rad.cos();
+        let dy = 40.0 * rad.sin();
+        entities.push_str(&dxf_polyline(
+            8,
+            &[(150. - dx, 150. - dy), (150. + dx, 150. + dy)],
+            false,
+        ));
+        // Line 10: valid closed square sharing its bottom edge with Line 8.
+        entities.push_str(&dxf_polyline(
+            8,
+            &[(50., 150.), (250., 150.), (250., 230.), (50., 230.)],
+            true,
+        ));
+        if with_extra_bad {
+            // Line 11: second unrelated bad line crossing Line 1 at 0.5°.
+            entities.push_str(&dxf_polyline(
+                8,
+                &[(150. - dx, 20. - dy), (150. + dx, 20. + dy)],
+                false,
+            ));
+        }
+        entities.push_str("0\nLINE\n8\n7\n10\n20\n20\n20\n30\n0\n11\n20\n21\n280\n31\n0\n");
+        let text = handmade_metric_block("B4_R2", "B4R2", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        let kept_ids: Vec<&str> = converted
+            .polygon
+            .lines
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert_eq!(
+            kept_ids,
+            vec![
+                "line_1", "line_2", "line_3", "line_4", "line_5", "line_6", "line_7", "line_8",
+                "line_10"
+            ],
+            "innocent Line 10 must be kept (with_extra_bad={with_extra_bad}); notes: {:?}",
+            converted.notes
+        );
+        assert!(
+            !converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 10")),
+            "innocent Line 10 must not appear in drop notes: {:?}",
+            converted.notes
+        );
+    }
+
+    // Low 2: `last_convert_mesh_builds()` must reset to 0 on early-error `convert` calls.
+    assert!(
+        template::last_convert_mesh_builds() >= 1,
+        "precondition: previous convert ran at least one mesh build"
+    );
+    let bowtie_outline = dxf_polyline(
+        1,
+        &[
+            (0., 0.),
+            (200., 0.),
+            (200., 220.),
+            (40., 260.),
+            (160., 260.),
+            (0., 220.),
+        ],
+        true,
+    );
+    let bad_text = handmade_metric_block("BOWTIE_OUT", "BowtieOut", &bowtie_outline);
+    let bad_file = read(&bad_text, ReadOptions::default()).unwrap();
+    assert!(
+        template::convert(&bad_file.pieces[0]).is_err(),
+        "bowtie outline must fail convert early"
+    );
+    assert_eq!(
+        template::last_convert_mesh_builds(),
+        0,
+        "early Err in convert_with_rules must reset last_convert_mesh_builds() to 0"
+    );
+}

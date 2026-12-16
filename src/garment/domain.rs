@@ -119,6 +119,30 @@ fn segments(points: &[DVec2], closed: bool) -> Vec<[DVec2; 2]> {
     }
     out
 }
+/// Dimensionless sine threshold (~0.000057°) for rejecting near-180° double-backs at any scale.
+const DOUBLE_BACK_SIN_TOL: f64 = 1e-6;
+/// Absolute perpendicular turn-back clearance (`1 nm`): when a sharp turn sends the shorter leg
+/// back to within `1 nm` of the previous segment, treat it as a degenerate double-back while still
+/// accepting valid micrometre-scale V-notches (e.g. `1.1 µm`-leg `48°` notches at `~823 nm`).
+const DOUBLE_BACK_DIST_M: f64 = 1e-9;
+
+pub(crate) fn is_double_back(a: DVec2, b: DVec2, d: DVec2) -> bool {
+    let u = b - a;
+    let v = d - b;
+    let lu = u.length();
+    let lv = v.length();
+    if lu <= 0.0 || lv <= 0.0 {
+        return false;
+    }
+    let u_hat = u / lu;
+    let v_hat = v / lv;
+    if u_hat.dot(v_hat) >= 0.0 {
+        return false;
+    }
+    let sin_turn = u_hat.perp_dot(v_hat).abs();
+    sin_turn < DOUBLE_BACK_SIN_TOL || lu.min(lv) * sin_turn < DOUBLE_BACK_DIST_M
+}
+
 pub(crate) fn simple(points: &[DVec2], closed: bool) -> Result<(), String> {
     if points.iter().any(|p| !p.is_finite()) {
         return Err("Coordinate must be finite".into());
@@ -130,16 +154,8 @@ pub(crate) fn simple(points: &[DVec2], closed: bool) -> Result<(), String> {
         }
         if closed || i + 1 < seg.len() {
             let d = seg[(i + 1) % seg.len()][1];
-            let u = b - a;
-            let v = d - b;
-            let lu = u.length();
-            let lv = v.length();
-            if lu > 0. && lv > 0. {
-                let u_hat = u / lu;
-                let v_hat = v / lv;
-                if u_hat.perp_dot(v_hat).abs() < 1e-9 && u_hat.dot(v_hat) < 0. {
-                    return Err("A line cannot double back over its own segment".into());
-                }
+            if is_double_back(a, b, d) {
+                return Err("A line cannot double back over its own segment".into());
             }
         }
         for (j, [c, d]) in seg.iter().copied().enumerate().skip(i + 1) {

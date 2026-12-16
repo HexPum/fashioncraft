@@ -136,24 +136,30 @@ step.
 
 **Converted with a note:**
 - Internal lines that end on or near the outline or a cutout rim stay at zero gap rather than
-  being pulled back by 1 mm: trailing exterior samples of open polylines (or outside runs of
-  closed internal shapes) that remain within `FIT_BAND_M` (`0.30 mm`, covering `0.1 mm` cubic
-  refit, `0.25 mm` flattening shift, and imperial rounding) of the fitted outline or cutout rim
-  (or within `0.15 mm` of the raw file outline) are clipped at the exact boundary hit; interior
-  open-line ends within `0.15 mm` of the outline or a cutout rim are forward-extended within
-  `0.30 mm` or orthogonally projected onto the rim. Lines that stray farther outside remain
-  rejected with a note.
-- Crossing internal lines, outline/cutout T-junctions, and sub-tolerance (`<= 10 µm`)
-  near-misses above the `2.0°` material / `1.0°` metric junction-angle floor are kept and
-  meshed in a single arrangement/mesh pass on the happy path. Internal lines that are
-  self-intersecting (e.g. bowties), leave the fabric, form a non-intersecting parallel corridor
-  in `10..100 µm` (`MIN_PARALLEL_CORRIDOR_M = 0.1 mm`, checked with a sorted-bucket `EdgeGrid`
-  pre-filter before meshing), meet another constraint below `2.0°` material / `1.0°` metric,
-  fail default 25 mm meshing, or exceed the 512-line / 32 768-sample per-panel budgets are left
-  out with a note naming the line and the reason (isolated via error attribution and
-  divide-and-conquer binary isolation when meshing rejects a subset). Shared pattern validation
-  keeps non-imported saved projects with `0.05 mm` lines compiling unchanged. Invalid cutouts are
-  left out with a note.
+  being pulled back by 1 mm: trailing exterior samples of open polylines (including two-point
+  edge-to-edge or cutout-to-outline lines protruding at both ends) and outside runs of closed
+  internal shapes that remain within `FIT_BAND_M` (`0.30 mm`, covering `0.1 mm` cubic refit,
+  `0.25 mm` flattening shift, and imperial rounding) of the fitted outline or cutout rim (or
+  within `0.15 mm` of the raw file outline) are clipped at the unique entry crossing nearest the
+  outside end; segments that exit fabric and re-enter (e.g. across a concave bay or cutout) are
+  never truncated into fragments and remain rejected with a note. Interior open-line ends within
+  `0.15 mm` of the outline or a cutout rim are forward-extended within `0.30 mm` or orthogonally
+  projected onto the rim only when the incident segment approaches the boundary without forming a
+  parallel corridor or a sub-`2.0°` wedge. Lines that stray farther outside remain rejected with
+  a note.
+- Crossing internal lines, outline/cutout T-junctions, diverging `>= 2.0°` lines, and
+  sub-tolerance (`<= 10 µm`) near-misses above the `2.0°` material / `1.0°` metric
+  junction-angle floor are kept and meshed in a single arrangement/mesh pass on the happy path.
+  Internal lines that are self-intersecting (e.g. bowties), leave the fabric, form a
+  non-intersecting parallel corridor whose overlapping stretch stays inside `10..100 µm`
+  (`MIN_PARALLEL_CORRIDOR_M = 0.1 mm`, checked with a sorted-bucket `EdgeGrid` pre-filter before
+  meshing), meet another constraint below `2.0°` material / `1.0°` metric, fail default 25 mm
+  meshing, or exceed the 512-line / 32 768-sample per-panel budgets are left out with a note
+  naming the line and the reason (isolated via verified error attribution that never drops an
+  innocent line quoted in a pairwise error, falling back to divide-and-conquer binary isolation
+  when multiple errors or unattributed errors remain). Shared pattern validation keeps
+  non-imported saved projects with `0.05 mm` lines compiling unchanged. Invalid cutouts are left
+  out with a note.
 - A piece whose own outline is self-intersecting, degenerate, or fails default 25 mm meshing
   is rejected in the review with the exact reason, matching `compile` so an approved piece
   does not fail on add with default meshing.

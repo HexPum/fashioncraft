@@ -13,6 +13,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+/// Minimum squared cross-product magnitude `|(b - a) × (c - a)|²` (`1e-24 m⁴`, i.e. triangle area
+/// `>= 5e-13 m²`) required by OGC for every initial face.
+pub(crate) const MIN_INITIAL_FACE_CROSS_SQ: f64 = 1e-24;
+
+/// Shared predicate for whether an initial triangle is rejected by OGC (`|cross|² < 1e-24 m⁴`).
+#[inline]
+pub(crate) fn initial_face_is_degenerate(a: DVec3, b: DVec3, c: DVec3) -> bool {
+    (b - a).cross(c - a).length_squared() < MIN_INITIAL_FACE_CROSS_SQ
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct DetectionProfile {
     pub refit_ms: f64,
@@ -296,7 +306,7 @@ impl OgcWorld {
         let topology = Topology::new(x.len(), triangles)?;
         for t in &topology.triangles {
             let [a, b, c] = t.map(|i| x[i]);
-            if (b - a).cross(c - a).length_squared() < 1e-24 {
+            if initial_face_is_degenerate(a, b, c) {
                 return Err("OGC degenerate initial face".into());
             }
         }

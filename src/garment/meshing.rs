@@ -443,9 +443,16 @@ pub fn triangulate_domain(
 
 fn has_degenerate_material_triangle(mesh: &TriangulatedContour) -> bool {
     mesh.faces.iter().any(|&[a, b, c]| {
-        let ab = mesh.uv[b] - mesh.uv[a];
-        let ac = mesh.uv[c] - mesh.uv[a];
-        ab.perp_dot(ac) * 0.5 <= 1e-14
+        let pa = mesh.uv[a];
+        let pb = mesh.uv[b];
+        let pc = mesh.uv[c];
+        let area = (pb - pa).perp_dot(pc - pa) * 0.5;
+        area <= 1e-14
+            || crate::ogc::initial_face_is_degenerate(
+                pa.extend(0.0),
+                pb.extend(0.0),
+                pc.extend(0.0),
+            )
     })
 }
 
@@ -941,12 +948,16 @@ fn triangulate_arrangement(
         boundaries.insert(arrangement.line_ids[l].clone(), chain);
     }
 
-    Ok(TriangulatedContour {
+    let contour = TriangulatedContour {
         uv,
         faces,
         boundaries,
         junction_vertices,
-    })
+    };
+    if has_degenerate_material_triangle(&contour) {
+        return Err("Degenerate polygon triangle".into());
+    }
+    Ok(contour)
 }
 
 /// Unmodified legacy triangulation path for boundary-only and legacy-disjoint domains
