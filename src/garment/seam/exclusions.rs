@@ -19,11 +19,15 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 pub(crate) const EPS: f64 = 1e-12;
 const MAX_EPS_ALPHA: f64 = 1e-4;
+/// Extra ULP safety margin added when mapping whole-boundary `EPS` (`1e-12`) into edge-local
+/// `alpha` space for ownership/fast-path overlap checks, absorbing 1–4 ULP rounding in
+/// `locate_edge_on_curve` (`(s - k_i) / delta_k`, `1.0 - w`, and sweep subtraction).
+pub(crate) const OVERLAP_ULP_SLACK: f64 = 8.0 * f64::EPSILON;
 /// Physical rest-length tolerance (10 µm, matching `EPS_SNAP_M`) applied to exact total
 /// cycle round-trip displacements in `co_refine_1d` and `component_has_shifted_self_cycle`,
 /// and to the non-sliver width filter in `validate_ownership` and `compute_exclusions_and_welding`.
 /// Does not snap or move cuts in `build_initial_cuts` or `build_1d_components`, and does not
-/// alter `eps_alpha` in Rules 1–2 or `find_overlapping_edges`.
+/// alter `eps_alpha` in co-refinement or `overlap_eps_alpha` in Rules 1–2 / `find_overlapping_edges`.
 pub(crate) const CO_REFINE_SNAP_M: f64 = 1e-5;
 
 /// Total-ordering wrapper for finite `f64` boundary positions (`-0.0` canonicalized to `0.0`).
@@ -136,9 +140,14 @@ struct LocatedEdge {
 /// normalized tolerances, physical rest lengths, and order-independent edge keys.
 pub(crate) struct ExtractedEdgeLinks {
     pub links: Vec<EdgeLink>,
-    /// Knot-span-scaled numerical tolerance `(1e-12 / min_delta_k).min(1e-4)` for Rules 1–2
-    /// and `find_overlapping_edges`.
+    /// Knot-span-scaled numerical tolerance `(1e-12 / min_delta_k).min(1e-4)` for cut
+    /// deduplication, 1D co-refinement, `build_1d_components`, and `PointKey` lookup.
     pub eps_alpha: BTreeMap<(usize, usize), f64>,
+    /// Ownership/fast-path overlap tolerance `eps_alpha.max((EPS + OVERLAP_ULP_SLACK) / min_delta_k
+    /// + OVERLAP_ULP_SLACK)` for Rule 1 Part B, Rule 2 Level 2, and `find_overlapping_edges`.
+    /// Never shrinks below whole-boundary `1e-12` touching slack on micro-edges (`min_delta_k < 1e-8`)
+    /// and absorbs 1–4 ULP rounding of edge-local `alpha`.
+    pub overlap_eps_alpha: BTreeMap<(usize, usize), f64>,
     /// Physical-length 10 µm tolerance `(10 µm / edge_len_m).max(eps_alpha)` for exact
     /// cycle-displacement checking in `co_refine_1d` and `component_has_shifted_self_cycle`.
     pub snap_alpha: BTreeMap<(usize, usize), f64>,
@@ -223,6 +232,15 @@ fn eps_alpha_for(min_delta_k: f64) -> f64 {
     } else {
         MAX_EPS_ALPHA
     }
+}
+
+fn overlap_eps_alpha_for(min_delta_k: f64, eps_alpha: f64) -> f64 {
+    let mapped = if min_delta_k > 0.0 {
+        (EPS + OVERLAP_ULP_SLACK) / min_delta_k + OVERLAP_ULP_SLACK
+    } else {
+        1.0
+    };
+    eps_alpha.max(mapped)
 }
 
 fn snap_alpha_for(edge_len_m: f64, eps_alpha: f64) -> f64 {
@@ -559,10 +577,13 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
             })
     });
 
-    let eps_alpha: BTreeMap<(usize, usize), f64> = min_delta_k
-        .into_iter()
-        .map(|(edge, dk)| (edge, eps_alpha_for(dk)))
-        .collect();
+    let mut eps_alpha: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    let mut overlap_eps_alpha: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    for (edge, dk) in min_delta_k {
+        let eps = eps_alpha_for(dk);
+        eps_alpha.insert(edge, eps);
+        overlap_eps_alpha.insert(edge, overlap_eps_alpha_for(dk, eps));
+    }
     let snap_alpha: BTreeMap<(usize, usize), f64> = eps_alpha
         .iter()
         .map(|(&edge, &eps)| {
@@ -573,6 +594,7 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
     ExtractedEdgeLinks {
         links,
         eps_alpha,
+        overlap_eps_alpha,
         snap_alpha,
         edge_len_m,
         edge_canon_key,
@@ -580,10 +602,10 @@ pub(crate) fn extract_edge_links(seams: &[ActiveSeamCurve<'_>]) -> ExtractedEdge
 }
 
 /// Returns all canonical mesh edges `e` that carry at least two `EdgeLink`s whose intervals
-/// strictly overlap beyond `eps_alpha(e)` (including intra-seam collinear self-overlaps).
+/// strictly overlap beyond `overlap_eps_alpha(e)` (including intra-seam collinear self-overlaps).
 pub(crate) fn find_overlapping_edges(
     links: &[EdgeLink],
-    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    overlap_eps_alpha: &BTreeMap<(usize, usize), f64>,
 ) -> BTreeSet<(usize, usize)> {
     let mut by_edge: BTreeMap<(usize, usize), Vec<[f64; 2]>> = BTreeMap::new();
     for link in links {
@@ -603,11 +625,14 @@ pub(crate) fn find_overlapping_edges(
         if spans.len() < 2 {
             continue;
         }
-        let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
+        let eps = overlap_eps_alpha
+            .get(&edge)
+            .copied()
+            .unwrap_or(EPS + OVERLAP_ULP_SLACK);
         spans.sort_by(|x, y| x[0].total_cmp(&y[0]).then_with(|| x[1].total_cmp(&y[1])));
         let mut furthest = spans[0][1];
         for span in &spans[1..] {
-            if span[0] < furthest - eps {
+            if span[0] < furthest.min(span[1]) - eps {
                 overlapping.insert(edge);
                 break;
             }
@@ -618,13 +643,13 @@ pub(crate) fn find_overlapping_edges(
 }
 
 /// Returns `true` iff any canonical mesh edge `e` carries two `EdgeLink`s whose intervals
-/// strictly overlap beyond `eps_alpha(e)`.
+/// strictly overlap beyond `overlap_eps_alpha(e)`.
 #[cfg(test)]
 pub(crate) fn has_any_edge_overlap(
     links: &[EdgeLink],
-    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    overlap_eps_alpha: &BTreeMap<(usize, usize), f64>,
 ) -> bool {
-    !find_overlapping_edges(links, eps_alpha).is_empty()
+    !find_overlapping_edges(links, overlap_eps_alpha).is_empty()
 }
 
 /// Result of 1D co-refinement across overlapping canonical mesh edges.
@@ -886,6 +911,66 @@ pub(crate) struct Component1d {
     pub link_edges: Vec<(usize, usize, usize)>,
     /// Deduplicated `(seam_idx, leaf_idx, is_b)` participating in this component.
     pub participants: Vec<(usize, usize, bool)>,
+}
+
+/// Returns the set of `(edge, cut_idx)` sub-intervals belonging to a contiguous run of
+/// qualifying sub-intervals on `edge` whose merged physical span is either a full mesh edge
+/// or strictly wider than `CO_REFINE_SNAP_M` (10 µm).
+///
+/// Using contiguous qualifying runs ensures:
+/// - Any isolated `<= 10 µm` overlap sliver (even if split into smaller sub-slices whose total
+///   span is `<= 10 µm`) is rejected identically to `component_is_non_sliver` and never leaves
+///   the fast path.
+/// - Interior `<= 10 µm` slices inside a macroscopic multi-layer stretch (e.g. nonmatching mesh
+///   vertices or staggered seam switch points) inherit the macroscopic span of their contiguous
+///   qualifying run instead of being misclassified as 2-layer stretches.
+fn non_sliver_qualifying_subs(
+    comps: &[Component1d],
+    qualifies: impl Fn(&Component1d) -> bool,
+    cuts: &BTreeMap<(usize, usize), Vec<f64>>,
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    edge_len_m: &BTreeMap<(usize, usize), f64>,
+) -> BTreeSet<((usize, usize), usize)> {
+    let mut by_edge: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for comp in comps {
+        if !qualifies(comp) {
+            continue;
+        }
+        for (&edge, &cut_idx) in comp.sub_edges.iter().zip(&comp.sub_cut_indices) {
+            by_edge.entry(edge).or_default().push(cut_idx);
+        }
+    }
+    let mut non_sliver = BTreeSet::new();
+    for (edge, mut indices) in by_edge {
+        let Some(edge_cuts) = cuts.get(&edge) else {
+            continue;
+        };
+        indices.sort_unstable();
+        indices.dedup();
+        let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
+        let len_m = edge_len_m.get(&edge).copied().unwrap_or(0.0);
+        let mut run_start = 0usize;
+        while run_start < indices.len() {
+            let mut run_end = run_start;
+            while run_end + 1 < indices.len() && indices[run_end + 1] == indices[run_end] + 1 {
+                run_end += 1;
+            }
+            let j0 = indices[run_start];
+            let j1 = indices[run_end];
+            if j1 + 1 < edge_cuts.len() {
+                let c0 = edge_cuts[j0];
+                let c1 = edge_cuts[j1 + 1];
+                let full_edge = c0 <= eps && 1.0 - c1 <= eps;
+                if full_edge || (c1 - c0) * len_m > CO_REFINE_SNAP_M {
+                    for &j in &indices[run_start..=run_end] {
+                        non_sliver.insert((edge, j));
+                    }
+                }
+            }
+            run_start = run_end + 1;
+        }
+    }
+    non_sliver
 }
 
 /// Returns `true` iff at least one sub-interval in `comp` is either a full mesh edge or
@@ -1689,16 +1774,32 @@ fn compute_weld_pairs_for_seams(
             }
         }
 
+        let mut torn_raw: Vec<[f64; 2]> = seam
+            .torn
+            .iter()
+            .copied()
+            .filter(|&[lo, hi]| hi - lo > EPS)
+            .collect();
+        torn_raw.sort_by(|x, y| x[0].total_cmp(&y[0]).then_with(|| x[1].total_cmp(&y[1])));
+        let mut torn_spans: Vec<[f64; 2]> = Vec::with_capacity(torn_raw.len());
+        for [lo, hi] in torn_raw {
+            if let Some(last) = torn_spans.last_mut()
+                && lo <= last[1] + EPS
+            {
+                last[1] = last[1].max(hi);
+            } else {
+                torn_spans.push([lo, hi]);
+            }
+        }
+
         let until = seam.until;
         let is_torn = |s: f64| {
-            seam.torn
-                .iter()
-                .any(|[lo, hi]| s > lo + EPS && s < hi - EPS)
+            let idx = torn_spans.partition_point(|span| span[0] < s - EPS);
+            idx > 0 && s < torn_spans[idx - 1][1] - EPS
         };
         let is_multilayer = |s: f64| {
-            closed_multilayer_spans
-                .iter()
-                .any(|[lo, hi]| s > lo + EPS && s < hi - EPS)
+            let idx = closed_multilayer_spans.partition_point(|span| span[0] < s - EPS);
+            idx > 0 && s < closed_multilayer_spans[idx - 1][1] - EPS
         };
         let is_closed_two_layer = |lo: f64, hi: f64| -> bool {
             if hi - lo <= EPS {
@@ -1747,7 +1848,8 @@ fn compute_weld_pairs_for_seams(
         for (idx, &s) in partition.iter().enumerate() {
             let left_ok = idx > 0 && is_closed_two_layer(partition[idx - 1], s);
             let right_ok = idx + 1 < partition.len() && is_closed_two_layer(s, partition[idx + 1]);
-            let is_joint = joints.iter().any(|&js| (s - js).abs() <= EPS);
+            let jpos = joints.partition_point(|&js| js < s - EPS);
+            let is_joint = joints.get(jpos).is_some_and(|&js| (s - js).abs() <= EPS);
             // At a chain joint (`s in joints`), `left = false` is the right-limit and must check
             // ONLY the interval to its right `(s, s + δ)`; non-joint partition points check either.
             let keep = if is_joint {
@@ -1793,10 +1895,11 @@ pub(crate) fn compute_exclusions_and_welding(
     let extracted = extract_edge_links(seams);
     let links = &extracted.links;
     let eps_alpha = &extracted.eps_alpha;
+    let overlap_eps_alpha = &extracted.overlap_eps_alpha;
     let snap_alpha = &extracted.snap_alpha;
     let edge_len_m = &extracted.edge_len_m;
     let edge_canon_key = &extracted.edge_canon_key;
-    let overlapping_edges = find_overlapping_edges(links, eps_alpha);
+    let overlapping_edges = find_overlapping_edges(links, overlap_eps_alpha);
     if junction_vertices.is_empty() && overlapping_edges.is_empty() {
         return ExclusionsAndWelding {
             extra_seam_exclusions: Vec::new(),
@@ -1831,10 +1934,23 @@ pub(crate) fn compute_exclusions_and_welding(
 
     if !overlapping_edges.is_empty() {
         let comps_all = build_1d_components(links, eps_alpha, edge_canon_key, &corefined, false);
+        let is_qualifying_1d = |comp: &Component1d| {
+            comp.sub_edges.len() >= 3 || comp.sub_link_counts.iter().any(|&c| c >= 2)
+        };
+        let non_sliver_all = non_sliver_qualifying_subs(
+            &comps_all,
+            is_qualifying_1d,
+            &corefined.cuts,
+            eps_alpha,
+            edge_len_m,
+        );
         for comp in &comps_all {
-            let qualifies_1d =
-                comp.sub_edges.len() >= 3 || comp.sub_link_counts.iter().any(|&c| c >= 2);
-            if !qualifies_1d {
+            let comp_non_sliver = comp
+                .sub_edges
+                .iter()
+                .zip(&comp.sub_cut_indices)
+                .any(|(&e, &j)| non_sliver_all.contains(&(e, j)));
+            if !is_qualifying_1d(comp) || !comp_non_sliver {
                 continue;
             }
             for (&edge, &[c0, c1]) in comp.sub_edges.iter().zip(&comp.sub_spans) {
@@ -1863,12 +1979,28 @@ pub(crate) fn compute_exclusions_and_welding(
         let id_by_seam_idx: BTreeMap<usize, &str> =
             seams.iter().map(|s| (s.seam_idx, s.seam_id)).collect();
         let comps_closed = build_1d_components(links, eps_alpha, edge_canon_key, &corefined, true);
+        let is_closed_multilayer = |comp: &Component1d| {
+            let distinct: BTreeSet<(usize, usize)> = comp.sub_edges.iter().copied().collect();
+            distinct.len() >= 3
+        };
+        let non_sliver_closed = non_sliver_qualifying_subs(
+            &comps_closed,
+            is_closed_multilayer,
+            &corefined.cuts,
+            eps_alpha,
+            edge_len_m,
+        );
         for comp in &comps_closed {
-            let distinct_layers: BTreeSet<(usize, usize)> =
-                comp.sub_edges.iter().copied().collect();
-            if distinct_layers.len() >= 3 {
-                for (&edge, &cut_idx) in comp.sub_edges.iter().zip(&comp.sub_cut_indices) {
-                    closed_multilayer_subs.insert((edge, cut_idx));
+            if is_closed_multilayer(comp) {
+                let comp_non_sliver = comp
+                    .sub_edges
+                    .iter()
+                    .zip(&comp.sub_cut_indices)
+                    .any(|(&e, &j)| non_sliver_closed.contains(&(e, j)));
+                if comp_non_sliver {
+                    for (&edge, &cut_idx) in comp.sub_edges.iter().zip(&comp.sub_cut_indices) {
+                        closed_multilayer_subs.insert((edge, cut_idx));
+                    }
                 }
                 if component_is_non_sliver(comp, eps_alpha, edge_len_m) {
                     for cycle in
@@ -1879,6 +2011,18 @@ pub(crate) fn compute_exclusions_and_welding(
                 }
             }
         }
+    }
+
+    if junction_vertices.is_empty()
+        && scope_ii_points.is_empty()
+        && raw_1d_pairs.is_empty()
+        && closed_multilayer_subs.is_empty()
+    {
+        return ExclusionsAndWelding {
+            extra_seam_exclusions: Vec::new(),
+            weld_pairs: vec![None; seams.len()],
+            redundant_cycles,
+        };
     }
 
     // Unified 0D `PointKey` union-find (Scope (i) arrangement junctions + Scope (ii) 1D cut nodes).
@@ -2436,7 +2580,7 @@ mod tests {
 
         let extracted = extract_edge_links(&active);
         assert!(
-            !has_any_edge_overlap(&extracted.links, &extracted.eps_alpha),
+            !has_any_edge_overlap(&extracted.links, &extracted.overlap_eps_alpha),
             "abutting partial seams within 0.5e-12 on Δk=5e-5 edge must not falsely overlap"
         );
     }
@@ -2592,7 +2736,7 @@ mod tests {
             },
         ];
         let extracted = extract_edge_links(&active);
-        let overlapping = find_overlapping_edges(&extracted.links, &extracted.eps_alpha);
+        let overlapping = find_overlapping_edges(&extracted.links, &extracted.overlap_eps_alpha);
         assert!(overlapping.contains(&(0, 1)));
         let corefined = co_refine_1d(
             &extracted.links,
@@ -2887,5 +3031,205 @@ mod tests {
         assert!(computed_16a.extra_seam_exclusions.contains(&[6, 10]));
         assert!(!computed_16a.extra_seam_exclusions.contains(&[5, 9]));
         assert_eq!(computed_16a.weld_pairs, vec![None, None]);
+    }
+
+    #[test]
+    fn micro_edge_below_1e8_next_to_macro_edge_keeps_1e12_touch_on_fast_path() {
+        // Host boundary of length 1.0 m with a 5e-9 micro-edge (1, 2) (delta_k = 5e-9 < 1e-8,
+        // where EPS / delta_k = 2e-4 > MAX_EPS_ALPHA = 1e-4) adjacent to 0.5 m macro-edges
+        // (0, 1) and (2, 3). Tested in both vertex orderings (v0 < v1 and v0 > v1).
+        let mesh = make_mesh(
+            vec![
+                DVec2::new(0.0, 0.0),        // 0
+                DVec2::new(0.5, 0.0),        // 1
+                DVec2::new(0.5 + 5e-9, 0.0), // 2
+                DVec2::new(1.0, 0.0),        // 3
+                DVec2::new(0.5, 0.2),        // 4 (H interior)
+                DVec2::new(0.0, 0.3),        // 5 (P1 start)
+                DVec2::new(0.5, 0.3),        // 6 (P1 end)
+                DVec2::new(0.25, 0.5),       // 7 (P1 interior)
+                DVec2::new(0.5, 0.6),        // 8 (P2 start)
+                DVec2::new(1.0, 0.6),        // 9 (P2 end)
+                DVec2::new(0.75, 0.8),       // 10 (P2 interior)
+            ],
+            vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [5, 6, 7], [8, 9, 10]],
+        );
+        let p1 = BoundaryCurve::new(&mesh, vec![5, 6], [0.0, 1.0], false).unwrap();
+        let p2 = BoundaryCurve::new(&mesh, vec![8, 9], [0.0, 1.0], false).unwrap();
+        let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let k_h = [("H".to_string(), "edge:e".to_string())];
+        let k_p1 = [("P1".to_string(), "edge:e".to_string())];
+        let k_p2 = [("P2".to_string(), "edge:e".to_string())];
+
+        for (dir_label, verts, micro_mid, micro_lo, micro_hi) in [
+            ("asc", vec![0, 1, 2, 3], 0.5 + 2.5e-9, 0.5, 0.5 + 5e-9),
+            ("desc", vec![3, 2, 1, 0], 0.5 - 2.5e-9, 0.5 - 5e-9, 0.5),
+        ] {
+            let touch_cases = [
+                ("inside_micro", micro_mid, micro_mid - 1.0e-12),
+                ("macro_micro_lo_right", micro_lo + 1.0e-12, micro_lo),
+                ("macro_micro_lo_left", micro_lo, micro_lo - 1.0e-12),
+                ("macro_micro_hi_left", micro_hi, micro_hi - 1.0e-12),
+            ];
+            for (case_label, hi1, lo2) in touch_cases {
+                assert!(
+                    lo2 >= hi1 - 1e-12,
+                    "{dir_label}/{case_label} must satisfy 71da698 touching comparator"
+                );
+                let h1 = BoundaryCurve::new(&mesh, verts.clone(), [0.0, hi1], false).unwrap();
+                let h2 = BoundaryCurve::new(&mesh, verts.clone(), [lo2, 1.0], false).unwrap();
+                let c1 =
+                    CompiledSeam::compile_until_ref(&dummy_spec("s1"), &h1, &p1, 1.0, &[]).unwrap();
+                let c2 =
+                    CompiledSeam::compile_until_ref(&dummy_spec("s2"), &h2, &p2, 1.0, &[]).unwrap();
+                let active = [
+                    ActiveSeamCurve {
+                        seam_idx: 0,
+                        seam_id: "s1",
+                        a: &h1,
+                        b: &p1,
+                        a_keys: &k_h,
+                        b_keys: &k_p1,
+                        a_is_internal_line: &[false],
+                        b_is_internal_line: &[false],
+                        knots: &knots,
+                        until: 1.0,
+                        torn: &[],
+                    },
+                    ActiveSeamCurve {
+                        seam_idx: 1,
+                        seam_id: "s2",
+                        a: &h2,
+                        b: &p2,
+                        a_keys: &k_h,
+                        b_keys: &k_p2,
+                        a_is_internal_line: &[false],
+                        b_is_internal_line: &[false],
+                        knots: &knots,
+                        until: 1.0,
+                        torn: &[],
+                    },
+                ];
+                let extracted = extract_edge_links(&active);
+                assert!(
+                    !has_any_edge_overlap(&extracted.links, &extracted.overlap_eps_alpha),
+                    "{dir_label}/{case_label}: 1e-12 touch on delta_k=5e-9 micro-edge must not overlap"
+                );
+                let computed =
+                    compute_exclusions_and_welding(&active, &mesh, &BTreeSet::new(), &[c1, c2]);
+                assert!(
+                    computed.extra_seam_exclusions.is_empty(),
+                    "{dir_label}/{case_label}: expected zero extra exclusions"
+                );
+                assert_eq!(computed.weld_pairs, vec![None, None]);
+                assert!(computed.redundant_cycles.is_empty());
+            }
+
+            // Negative control: genuine 1e-10 overlap inside the 5e-9 micro-edge MUST be detected.
+            let h1 = BoundaryCurve::new(&mesh, verts.clone(), [0.0, micro_mid], false).unwrap();
+            let h2 = BoundaryCurve::new(&mesh, verts.clone(), [micro_mid - 1.0e-10, 1.0], false)
+                .unwrap();
+            let active = [
+                ActiveSeamCurve {
+                    seam_idx: 0,
+                    seam_id: "s1",
+                    a: &h1,
+                    b: &p1,
+                    a_keys: &k_h,
+                    b_keys: &k_p1,
+                    a_is_internal_line: &[false],
+                    b_is_internal_line: &[false],
+                    knots: &knots,
+                    until: 1.0,
+                    torn: &[],
+                },
+                ActiveSeamCurve {
+                    seam_idx: 1,
+                    seam_id: "s2",
+                    a: &h2,
+                    b: &p2,
+                    a_keys: &k_h,
+                    b_keys: &k_p2,
+                    a_is_internal_line: &[false],
+                    b_is_internal_line: &[false],
+                    knots: &knots,
+                    until: 1.0,
+                    torn: &[],
+                },
+            ];
+            let extracted = extract_edge_links(&active);
+            let ov = find_overlapping_edges(&extracted.links, &extracted.overlap_eps_alpha);
+            assert!(
+                ov.contains(&(1, 2)),
+                "{dir_label}: genuine 1e-10 overlap on 5e-9 micro-edge must be detected, got {ov:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sub_10um_sliver_overlap_stays_on_fast_path_for_part_b_and_weld_pairs() {
+        // Two 2-layer seams on a 0.40 m edge overlapping by 2 um (<= 10 um sliver) must never
+        // emit Part (b) exclusions or flip weld_pairs from None to Some.
+        let mesh = make_mesh(
+            vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.4, 0.0),
+                DVec2::new(0.2, 0.2),
+                DVec2::new(0.0, 0.3),
+                DVec2::new(0.2, 0.3),
+                DVec2::new(0.1, 0.5),
+                DVec2::new(0.2, 0.6),
+                DVec2::new(0.4, 0.6),
+                DVec2::new(0.3, 0.8),
+            ],
+            vec![[0, 1, 2], [3, 4, 5], [6, 7, 8]],
+        );
+        let sliver = 2e-6 / 0.4; // 2 um in boundary parameter
+        let h1 = BoundaryCurve::new(&mesh, vec![0, 1], [0.0, 0.5], false).unwrap();
+        let h2 = BoundaryCurve::new(&mesh, vec![0, 1], [0.5 - sliver, 1.0], false).unwrap();
+        let p1 = BoundaryCurve::new(&mesh, vec![3, 4], [0.0, 1.0], false).unwrap();
+        let p2 = BoundaryCurve::new(&mesh, vec![6, 7], [0.0, 1.0], false).unwrap();
+        let c1 = CompiledSeam::compile_until_ref(&dummy_spec("s1"), &h1, &p1, 1.0, &[]).unwrap();
+        let c2 = CompiledSeam::compile_until_ref(&dummy_spec("s2"), &h2, &p2, 1.0, &[]).unwrap();
+        let knots = [[0.0, 0.0], [1.0, 1.0]];
+        let k_h = [("H".to_string(), "edge:e".to_string())];
+        let k_p1 = [("P1".to_string(), "edge:e".to_string())];
+        let k_p2 = [("P2".to_string(), "edge:e".to_string())];
+        let active = [
+            ActiveSeamCurve {
+                seam_idx: 0,
+                seam_id: "s1",
+                a: &h1,
+                b: &p1,
+                a_keys: &k_h,
+                b_keys: &k_p1,
+                a_is_internal_line: &[false],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+            ActiveSeamCurve {
+                seam_idx: 1,
+                seam_id: "s2",
+                a: &h2,
+                b: &p2,
+                a_keys: &k_h,
+                b_keys: &k_p2,
+                a_is_internal_line: &[false],
+                b_is_internal_line: &[false],
+                knots: &knots,
+                until: 1.0,
+                torn: &[],
+            },
+        ];
+        let computed = compute_exclusions_and_welding(&active, &mesh, &BTreeSet::new(), &[c1, c2]);
+        assert!(
+            computed.extra_seam_exclusions.is_empty(),
+            "2 um sliver must emit zero extra exclusions, got {:?}",
+            computed.extra_seam_exclusions
+        );
+        assert_eq!(computed.weld_pairs, vec![None, None]);
+        assert!(computed.redundant_cycles.is_empty());
     }
 }

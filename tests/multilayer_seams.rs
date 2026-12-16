@@ -467,6 +467,150 @@ fn existing_garment_contact_exclusions_unchanged() {
         assert_exclusions_unchanged("synthetic::abutting_partial_refined_midedge", &compiled);
     }
 
+    // 5a-iii. Abutting 2-layer seams at the exact 71da698 1.0e-12 boundary-parameter slack
+    // across Side::Bottom (nx=1, v0 > v1), Side::Top (nx=3, v0 < v1), same-partner, and
+    // single-seam self-fold: all must compile, audit valid, and stay on the exact fast path.
+    {
+        for (tag, side, nx, hi1, lo2) in [
+            (
+                "case_a_bottom_nx1",
+                Side::Bottom,
+                1usize,
+                0.30,
+                0.30 - 1.0e-12,
+            ),
+            ("case_b_top_nx3", Side::Top, 3usize, 0.15 + 1.0e-12, 0.15),
+        ] {
+            let mut t = base_v2_template();
+            t.panels = vec![
+                make_placed_rect_panel(
+                    "H",
+                    &fabric_id,
+                    0.20,
+                    0.20,
+                    nx,
+                    1,
+                    DVec3::new(0.0, 1.0, 0.0),
+                    DVec3::ZERO,
+                    vec![],
+                ),
+                make_placed_rect_panel(
+                    "P1",
+                    &fabric_id,
+                    0.20,
+                    0.20,
+                    1,
+                    1,
+                    DVec3::new(0.0, 1.25, 0.02),
+                    DVec3::ZERO,
+                    vec![],
+                ),
+                make_placed_rect_panel(
+                    "P2",
+                    &fabric_id,
+                    0.20,
+                    0.20,
+                    1,
+                    1,
+                    DVec3::new(0.0, 1.25, -0.02),
+                    DVec3::ZERO,
+                    vec![],
+                ),
+            ];
+            t.seams = vec![
+                make_seam(
+                    "s1",
+                    rect_ref("H", side, [0.0, hi1]),
+                    rect_ref("P1", Side::Top, [0.0, 1.0]),
+                    true,
+                ),
+                make_seam(
+                    "s2",
+                    rect_ref("H", side, [lo2, 1.0]),
+                    rect_ref("P2", Side::Top, [0.0, 1.0]),
+                    true,
+                ),
+            ];
+            let compiled = t.compile().unwrap();
+            assert!(audit_report(&t).unwrap().valid);
+            assert_exclusions_unchanged(&format!("synthetic::abutting_1e12_{tag}"), &compiled);
+            assert!(compiled.seams.iter().all(|s| s.weld_pairs.is_none()));
+        }
+        // Same-partner abutting at 1.0e-12
+        {
+            let mut t = base_v2_template();
+            t.panels = vec![
+                make_placed_rect_panel(
+                    "H",
+                    &fabric_id,
+                    0.20,
+                    0.20,
+                    3,
+                    1,
+                    DVec3::new(0.0, 1.0, 0.0),
+                    DVec3::ZERO,
+                    vec![],
+                ),
+                make_placed_rect_panel(
+                    "P",
+                    &fabric_id,
+                    0.20,
+                    0.20,
+                    2,
+                    1,
+                    DVec3::new(0.0, 1.25, 0.02),
+                    DVec3::ZERO,
+                    vec![],
+                ),
+            ];
+            t.seams = vec![
+                make_seam(
+                    "s1",
+                    rect_ref("H", Side::Top, [0.0, 0.15 + 1.0e-12]),
+                    rect_ref("P", Side::Bottom, [0.0, 0.15]),
+                    true,
+                ),
+                make_seam(
+                    "s2",
+                    rect_ref("H", Side::Top, [0.15, 1.0]),
+                    rect_ref("P", Side::Bottom, [0.15, 1.0]),
+                    true,
+                ),
+            ];
+            let compiled = t.compile().unwrap();
+            assert!(audit_report(&t).unwrap().valid);
+            assert_exclusions_unchanged("synthetic::abutting_1e12_same_partner", &compiled);
+            assert!(compiled.seams.iter().all(|s| s.weld_pairs.is_none()));
+        }
+        // Single-seam self-fold abutting at 1.0e-12
+        {
+            let mut t = base_v2_template();
+            t.panels = vec![make_placed_rect_panel(
+                "H",
+                &fabric_id,
+                0.20,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 1.0, 0.0),
+                DVec3::ZERO,
+                vec![],
+            )];
+            let mut sf = make_seam(
+                "s_fold",
+                rect_ref("H", Side::Bottom, [0.0, 0.30]),
+                rect_ref("H", Side::Bottom, [0.30 - 1.0e-12, 1.0]),
+                true,
+            );
+            sf.reverse_b = true;
+            t.seams = vec![sf];
+            let compiled = t.compile().unwrap();
+            assert!(audit_report(&t).unwrap().valid);
+            assert_exclusions_unchanged("synthetic::abutting_1e12_self_fold", &compiled);
+            assert!(compiled.seams.iter().all(|s| s.weld_pairs.is_none()));
+        }
+    }
+
     // 5b. Single-seam M:N chain across ordinary corners
     {
         let mut t = base_v2_template();
@@ -3989,11 +4133,11 @@ fn hostile_01_full_permutation_invariance_asymmetric_4_panel_stack() {
     assert!(base_audit.valid);
     assert!(base_audit.warnings.is_empty());
     assert!(
-        !base_compiled
+        base_compiled
             .warnings
             .iter()
-            .any(|w| w.contains("Redundant seam cycle")),
-        "acyclic stack must emit zero redundant-cycle warnings: {:?}",
+            .all(|w| w.contains("unequal total or notch-interval lengths")),
+        "acyclic stack must emit only expected ease warnings: {:?}",
         base_compiled.warnings
     );
 
@@ -4611,11 +4755,11 @@ fn hostile_06_alternating_zipper_4_intervals_closes_from_separated_panels() {
         audit.warnings
     );
     assert!(
-        !compiled
+        compiled
             .warnings
             .iter()
-            .any(|w| w.contains("Redundant seam cycle")),
-        "alternating zipper must emit zero redundant-cycle warnings: {:?}",
+            .all(|w| w.contains("unequal total or notch-interval lengths")),
+        "alternating zipper must emit only expected ease warnings: {:?}",
         compiled.warnings
     );
 
@@ -4821,10 +4965,12 @@ fn hostile_07_plain_3_layer_waistband_pleat_skirt_closes_with_active_interior_co
     assert!(audit.valid);
     assert!(audit.warnings.is_empty());
     assert!(
-        !compiled
+        compiled
             .warnings
             .iter()
-            .any(|w| w.contains("Redundant seam cycle"))
+            .all(|w| w.contains("unequal total or notch-interval lengths")),
+        "3-layer stack must emit only expected ease warnings: {:?}",
+        compiled.warnings
     );
 
     let skirt_r = panel_range(&compiled, "skirt");
@@ -5649,12 +5795,43 @@ fn hostile_12_mixed_vertex_edge_interior_abutting_seams_0d_1d_uf() {
                 .step(&mut state, &settings, None)
                 .unwrap_or_else(|e| panic!("{label} step {step} failed: {e}"));
         }
+        const MAX_CLOSURE_GAP_M: f64 = 0.001;
+        let mut max_gap_new = 0.0f64;
         for seam in &c.seams {
             let gap = seam.max_gap(&state.x);
             assert!(
-                gap < 0.002,
-                "{label} seam {} stalled: gap={gap:.5} m",
+                gap < MAX_CLOSURE_GAP_M,
+                "{label} seam {} stalled: gap={gap:.5} m (limit {MAX_CLOSURE_GAP_M} m)",
                 seam.id
+            );
+            max_gap_new = max_gap_new.max(gap);
+        }
+
+        // Dynamic negative control for BOTH 12a_mixed and 12b_same_host: without Part (b)
+        // exclusions, the legacy exclusion set must fail the exact same closure threshold
+        // (stalling >= 1 mm at the unexcluded OGC contact barrier, or rejecting a step).
+        let mut legacy_solver = VbdSolver::new(Arc::clone(&c), None, &c.initial_state).unwrap();
+        install_legacy_world(&c, &mut legacy_solver, &c.initial_state.x);
+        let mut legacy_state = c.initial_state.clone();
+        let mut legacy_failed = false;
+        for _ in 0..60 {
+            if legacy_solver
+                .step(&mut legacy_state, &settings, None)
+                .is_err()
+            {
+                legacy_failed = true;
+                break;
+            }
+        }
+        if !legacy_failed {
+            let max_gap_legacy = c
+                .seams
+                .iter()
+                .map(|s| s.max_gap(&legacy_state.x))
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_gap_legacy >= MAX_CLOSURE_GAP_M,
+                "{label}: expected legacy exclusions to stall >= {MAX_CLOSURE_GAP_M} m without Part (b), got legacy={max_gap_legacy:.6} m (new={max_gap_new:.6} m)"
             );
         }
     }
@@ -5662,9 +5839,15 @@ fn hostile_12_mixed_vertex_edge_interior_abutting_seams_0d_1d_uf() {
 
 #[test]
 fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
-    // Hostile Construction 13a & 13b: 2-layer abutting partial seams on a real compiled polygon
-    // edge with Δk < 1e-4 (explicit collinear vertices creating a 5e-5 normalized span at 0.61),
-    // verifying zero false Scope (ii) exclusions and weld_pairs == None.
+    // Hostile Construction 13:
+    // 13a & 13b: 2-layer abutting partial seams on a real compiled polygon edge with Δk < 1e-4
+    //            at exact touch, 5e-13, and 1.0e-12 overlap.
+    // 13c: Four review B1 cases at 1.0e-12 overlap (Side::Bottom nx=1, Side::Top nx=3,
+    //      same-partner C1, single-seam self-fold C2).
+    // 13d: Micro-edge (delta_k < 1e-8) next to a macro-edge on a compiled boundary at 1.0e-12.
+    // 13e: Full sweep over overlaps 0.5e-12..1.0e-12, nx in {1, 2, 3, 7}, all 4 sides,
+    //      asserting fast path, legacy exclusion set, and weld_pairs == None.
+    // 13f: Isolated <= 10 um sliver (2 um) between distinct partners stays on fast path.
     let mut t_base = base_v2_template();
     let fabric = t_base.fabrics[0].id.clone();
     // Build H (0.20 x 25.0 m) with nested RefineZones (outer 30 mm -> inner 2 mm) near
@@ -5694,8 +5877,8 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
         DVec3::new(0.0, scale_y, 0.0),
         vec![],
     );
-    let min_dk = |c: &CompiledGarment| -> f64 {
-        let verts = &c.panels[0].boundaries["right"];
+    let min_dk = |c: &CompiledGarment, edge_name: &str| -> f64 {
+        let verts = &c.panels[0].boundaries[edge_name];
         let mut total = 0.0;
         let mut lens = Vec::new();
         for w in verts.windows(2) {
@@ -5731,7 +5914,11 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
         vec![],
     ));
 
-    for (label, s2_lo) in [("13a_exact_0.61", 0.61), ("13b_round_5e-13", 0.61 - 5e-13)] {
+    for (label, s2_lo) in [
+        ("13a_exact_0.61", 0.61),
+        ("13b_round_5e-13", 0.61 - 5e-13),
+        ("13b_round_1e-12", 0.61 - 1.0e-12),
+    ] {
         let mut t = t_base.clone();
         t.seams.push(SeamSpec {
             id: "s1".into(),
@@ -5756,7 +5943,7 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
             allow_ease: true,
         });
         let c = t.compile().unwrap();
-        let dk = min_dk(&c);
+        let dk = min_dk(&c, "right");
         assert!(
             dk < 1e-4,
             "{label}: expected Δk < 1e-4 on H.right, got {dk:.3e}"
@@ -5770,6 +5957,293 @@ fn hostile_13_two_layer_abutting_short_refined_edge_zero_false_scope_ii() {
                 s.id
             );
         }
+    }
+
+    // 13d: Real compiled polygon panel with a micro-edge (delta_k < 1e-8) next to macro-edges
+    // on an internal line (total length 300 m, micro-segment 2e-6 m -> delta_k = 6.67e-9 < 1e-8).
+    {
+        let mut t = base_v2_template();
+        let len_x = 300.0;
+        let micro = 2.0e-6;
+        let line = InternalLine {
+            id: "micro_line".into(),
+            points: vec![
+                DVec2::new(1.0, 0.25),
+                DVec2::new(150.0, 0.25),
+                DVec2::new(150.0 + micro, 0.25),
+                DVec2::new(len_x - 1.0, 0.25),
+            ],
+            tangents: vec![DVec2::ZERO; 4],
+            closed: false,
+            group: None,
+        };
+        let coarse = MeshingSettings {
+            target_edge_m: 0.50,
+            anisotropy: 4.0,
+            min_angle_degrees: 15.0,
+            max_vertices: 50_000,
+            ..Default::default()
+        };
+        t.panels.push(rect_panel(
+            "H",
+            &fabric,
+            len_x,
+            0.50,
+            coarse,
+            DVec3::new(0.0, 1.0, 0.0),
+            vec![line],
+        ));
+        t.panels.push(make_placed_rect_panel(
+            "P1",
+            &fabric,
+            1.0,
+            0.20,
+            1,
+            1,
+            DVec3::new(0.0, 1.5, 0.02),
+            DVec3::ZERO,
+            vec![],
+        ));
+        t.panels.push(make_placed_rect_panel(
+            "P2",
+            &fabric,
+            1.0,
+            0.20,
+            1,
+            1,
+            DVec3::new(2.0, 1.5, -0.02),
+            DVec3::ZERO,
+            vec![],
+        ));
+        let split = (149.0 + 0.5 * micro) / (len_x - 2.0);
+        t.seams = vec![
+            make_seam(
+                "s1",
+                edge_ref("H", "micro_line", [0.0, split]),
+                rect_ref("P1", Side::Top, [0.0, 1.0]),
+                true,
+            ),
+            make_seam(
+                "s2",
+                edge_ref("H", "micro_line", [split - 1.0e-12, 1.0]),
+                rect_ref("P2", Side::Top, [0.0, 1.0]),
+                true,
+            ),
+        ];
+        let c = t.compile().expect("13d micro-edge panel must compile");
+        let dk = min_dk(&c, "micro_line");
+        assert!(
+            dk < 1e-8,
+            "13d: expected micro-edge delta_k < 1e-8, got {dk:.3e}"
+        );
+        assert!(audit_report(&t).unwrap().valid);
+        assert_exclusions_unchanged("13d_micro_edge_1e12", &c);
+        assert!(c.seams.iter().all(|s| s.weld_pairs.is_none()));
+    }
+
+    // 13e: Sweep over overlaps 0.5e-12..1.0e-12 and nx in {1, 2, 3, 7} on all four sides
+    // asserting compile Ok, audit valid, fast path, legacy exclusion set, and weld_pairs == None.
+    let sweep_overlaps = [0.5e-12, 0.75e-12, 0.9e-12, 1.0e-12];
+    let sweep_splits = [0.15, 0.25, 0.30, 0.40, 0.50, 0.61];
+    for side in [Side::Top, Side::Bottom, Side::Left, Side::Right] {
+        for nx in [1usize, 2, 3, 7] {
+            for &c in &sweep_splits {
+                for &ov in &sweep_overlaps {
+                    for (dir_tag, hi1, lo2) in [("minus", c, c - ov), ("plus", c + ov, c)] {
+                        if lo2 < hi1 - 1e-12 {
+                            continue;
+                        }
+                        let tag = format!("13e_{side:?}_nx{nx}_c{c}_{dir_tag}_ov{ov:.2e}");
+                        // Different partners:
+                        let mut t = base_v2_template();
+                        t.panels = vec![
+                            make_placed_rect_panel(
+                                "H",
+                                &fabric,
+                                0.20,
+                                0.20,
+                                nx,
+                                nx,
+                                DVec3::new(0.0, 1.0, 0.0),
+                                DVec3::ZERO,
+                                vec![],
+                            ),
+                            make_placed_rect_panel(
+                                "P1",
+                                &fabric,
+                                0.20,
+                                0.20,
+                                1,
+                                1,
+                                DVec3::new(0.0, 1.3, 0.02),
+                                DVec3::ZERO,
+                                vec![],
+                            ),
+                            make_placed_rect_panel(
+                                "P2",
+                                &fabric,
+                                0.20,
+                                0.20,
+                                1,
+                                1,
+                                DVec3::new(0.0, 1.3, -0.02),
+                                DVec3::ZERO,
+                                vec![],
+                            ),
+                        ];
+                        t.seams = vec![
+                            make_seam(
+                                "s1",
+                                rect_ref("H", side, [0.0, hi1]),
+                                rect_ref("P1", Side::Top, [0.0, 1.0]),
+                                true,
+                            ),
+                            make_seam(
+                                "s2",
+                                rect_ref("H", side, [lo2, 1.0]),
+                                rect_ref("P2", Side::Top, [0.0, 1.0]),
+                                true,
+                            ),
+                        ];
+                        let compiled = t.compile().unwrap_or_else(|e| panic!("{tag}: {e}"));
+                        assert!(audit_report(&t).unwrap().valid, "{tag}: audit invalid");
+                        assert_exclusions_unchanged(&tag, &compiled);
+                        assert!(
+                            compiled.seams.iter().all(|s| s.weld_pairs.is_none()),
+                            "{tag}: weld_pairs must be None"
+                        );
+
+                        // Same partner (Rule 2 Level 2):
+                        let mut t1 = base_v2_template();
+                        t1.panels = vec![
+                            make_placed_rect_panel(
+                                "H",
+                                &fabric,
+                                0.20,
+                                0.20,
+                                nx,
+                                nx,
+                                DVec3::new(0.0, 1.0, 0.0),
+                                DVec3::ZERO,
+                                vec![],
+                            ),
+                            make_placed_rect_panel(
+                                "P",
+                                &fabric,
+                                0.20,
+                                0.20,
+                                2,
+                                2,
+                                DVec3::new(0.0, 1.3, 0.02),
+                                DVec3::ZERO,
+                                vec![],
+                            ),
+                        ];
+                        t1.seams = vec![
+                            make_seam(
+                                "s1",
+                                rect_ref("H", side, [0.0, hi1]),
+                                rect_ref("P", Side::Top, [0.0, c]),
+                                true,
+                            ),
+                            make_seam(
+                                "s2",
+                                rect_ref("H", side, [lo2, 1.0]),
+                                rect_ref("P", Side::Top, [c, 1.0]),
+                                true,
+                            ),
+                        ];
+                        let c1 = t1.compile().unwrap_or_else(|e| panic!("{tag}_c1: {e}"));
+                        assert!(audit_report(&t1).unwrap().valid, "{tag}_c1: audit invalid");
+                        assert_exclusions_unchanged(&format!("{tag}_c1"), &c1);
+                        assert!(c1.seams.iter().all(|s| s.weld_pairs.is_none()));
+
+                        // Self-fold (Rule 1 Part B):
+                        let mut t2 = base_v2_template();
+                        t2.panels = vec![make_placed_rect_panel(
+                            "H",
+                            &fabric,
+                            0.20,
+                            0.20,
+                            nx,
+                            nx,
+                            DVec3::new(0.0, 1.0, 0.0),
+                            DVec3::ZERO,
+                            vec![],
+                        )];
+                        let mut sf = make_seam(
+                            "s_fold",
+                            rect_ref("H", side, [0.0, hi1]),
+                            rect_ref("H", side, [lo2, 1.0]),
+                            true,
+                        );
+                        sf.reverse_b = true;
+                        t2.seams = vec![sf];
+                        let c2 = t2.compile().unwrap_or_else(|e| panic!("{tag}_c2: {e}"));
+                        assert!(audit_report(&t2).unwrap().valid, "{tag}_c2: audit invalid");
+                        assert_exclusions_unchanged(&format!("{tag}_c2"), &c2);
+                        assert!(c2.seams.iter().all(|s| s.weld_pairs.is_none()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 13f: A 2 um (<= 10 um) sliver overlap between two 2-layer seams on distinct partners
+    // must still stay on the fast path (zero extra exclusions, weld_pairs == None, bit-identical VBD).
+    {
+        let mut t = base_v2_template();
+        t.panels = vec![
+            make_placed_rect_panel(
+                "H",
+                &fabric,
+                0.20,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 1.0, 0.0),
+                DVec3::ZERO,
+                vec![Corner::BottomLeft, Corner::BottomRight],
+            ),
+            make_placed_rect_panel(
+                "P1",
+                &fabric,
+                0.10,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 1.21, 0.002),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "P2",
+                &fabric,
+                0.10,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.10, 1.21, -0.002),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ];
+        let sliver = 2.0e-6 / 0.20;
+        t.seams = vec![
+            make_seam(
+                "s1",
+                rect_ref("H", Side::Top, [0.0, 0.5]),
+                rect_ref("P1", Side::Bottom, [0.0, 1.0]),
+                true,
+            ),
+            make_seam(
+                "s2",
+                rect_ref("H", Side::Top, [0.5 - sliver, 1.0]),
+                rect_ref("P2", Side::Bottom, [0.0, 1.0]),
+                true,
+            ),
+        ];
+        assert_fast_path_and_bit_identical_vbd("13f_sliver_2um_fast_path", &t, 10);
     }
 }
 
@@ -8373,5 +8847,440 @@ fn hostile_32_v1_legacy_rectangle_stack_and_multicomponent_cycles_reversed_leaf(
             p3b_top,
             q3b_top
         ));
+    }
+}
+
+fn assert_fast_path_and_bit_identical_vbd(label: &str, t: &GarmentTemplate, steps: usize) {
+    let compiled = Arc::new(
+        t.compile()
+            .unwrap_or_else(|e| panic!("{label}: compile failed: {e}")),
+    );
+    let audit = audit_report(t).unwrap_or_else(|e| panic!("{label}: audit failed: {e}"));
+    assert!(
+        audit.valid,
+        "{label}: audit must be valid, got seams={:?}",
+        audit.seams
+    );
+    assert!(
+        audit.warnings.is_empty(),
+        "{label}: audit warnings must be empty, got {:?}",
+        audit.warnings
+    );
+    assert_exclusions_unchanged(label, &compiled);
+    for seam in &compiled.seams {
+        assert_eq!(
+            seam.weld_pairs, None,
+            "{label}: seam {} must stay on fast path (weld_pairs == None)",
+            seam.id
+        );
+    }
+
+    let settings = VbdSettings {
+        dt: 1.0 / 60.0,
+        iterations: 15,
+        damping: 2.0,
+        gravity: DVec3::new(0.0, -9.81, 0.0),
+        ..Default::default()
+    };
+    let mut solver_new = VbdSolver::new(Arc::clone(&compiled), None, &compiled.initial_state)
+        .unwrap_or_else(|e| panic!("{label}: VbdSolver::new failed: {e}"));
+    let mut state_new = compiled.initial_state.clone();
+
+    let mut solver_legacy = VbdSolver::new(Arc::clone(&compiled), None, &compiled.initial_state)
+        .unwrap_or_else(|e| panic!("{label}: legacy VbdSolver::new failed: {e}"));
+    install_legacy_world(&compiled, &mut solver_legacy, &compiled.initial_state.x);
+    let mut state_legacy = compiled.initial_state.clone();
+
+    for step in 0..steps {
+        solver_new
+            .step(&mut state_new, &settings, None)
+            .unwrap_or_else(|e| panic!("{label}: new step {step} failed: {e}"));
+        solver_legacy
+            .step(&mut state_legacy, &settings, None)
+            .unwrap_or_else(|e| panic!("{label}: legacy step {step} failed: {e}"));
+    }
+    for (i, (xn, xl)) in state_new.x.iter().zip(&state_legacy.x).enumerate() {
+        assert_eq!(
+            [xn.x.to_bits(), xn.y.to_bits(), xn.z.to_bits()],
+            [xl.x.to_bits(), xl.y.to_bits(), xl.z.to_bits()],
+            "{label}: vertex {i} position diverged from legacy after {steps} VBD steps ({xn:?} vs {xl:?})"
+        );
+    }
+    for (i, (vn, vl)) in state_new.v.iter().zip(&state_legacy.v).enumerate() {
+        assert_eq!(
+            [vn.x.to_bits(), vn.y.to_bits(), vn.z.to_bits()],
+            [vl.x.to_bits(), vl.y.to_bits(), vl.z.to_bits()],
+            "{label}: vertex {i} velocity diverged from legacy after {steps} VBD steps ({vn:?} vs {vl:?})"
+        );
+    }
+}
+
+#[test]
+fn b1_case_a_side_bottom_nx1_abutting_1e12_keeps_fast_path_and_bit_identical_vbd() {
+    // Review B1 Case A (v0 > v1 on Side::Bottom, nx = 1):
+    // H (0.20 x 0.20, 1x1) sewn to P1 and P2 along H.Bottom with exact 71da698-valid 1e-12 touch.
+    // Includes both c = 0.30 (1.0 - (0.30 - 1e-12) rounds up by +1 ULP to 1.0000889e-12 > 1e-12)
+    // and c = 0.40 (matching the review's geometry).
+    for (tag, hi1, lo2, w1, w2) in [
+        ("c0.30", 0.30, 0.30 - 1.0e-12, 0.06, 0.14),
+        ("c0.40", 0.40, 0.40 - 1.0e-12, 0.08, 0.12),
+    ] {
+        assert!(
+            lo2 >= hi1 - 1e-12,
+            "{tag} must satisfy 71da698 touching comparator"
+        );
+        let mut t = base_v2_template();
+        let fabric = t.fabrics[0].id.clone();
+        t.panels = vec![
+            make_placed_rect_panel(
+                "H",
+                &fabric,
+                0.20,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 1.20, 0.0),
+                DVec3::ZERO,
+                vec![Corner::TopLeft, Corner::TopRight],
+            ),
+            make_placed_rect_panel(
+                "P1",
+                &fabric,
+                w1,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.20 - w1, 0.99, 0.002),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "P2",
+                &fabric,
+                w2,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 0.99, -0.002),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ];
+        t.seams = vec![
+            make_seam(
+                "s1",
+                rect_ref("H", Side::Bottom, [0.0, hi1]),
+                rect_ref("P1", Side::Top, [0.0, 1.0]),
+                true,
+            ),
+            make_seam(
+                "s2",
+                rect_ref("H", Side::Bottom, [lo2, 1.0]),
+                rect_ref("P2", Side::Top, [0.0, 1.0]),
+                true,
+            ),
+        ];
+        assert_fast_path_and_bit_identical_vbd(&format!("b1_case_a_{tag}"), &t, 10);
+    }
+}
+
+#[test]
+fn b1_case_b_side_top_nx3_abutting_1e12_keeps_fast_path_and_bit_identical_vbd() {
+    // Review B1 Case B (v0 < v1 on Side::Top, nx = 3):
+    // H (0.20 x 0.20, 3x2) sewn to P1 and P2 along H.Top with exact 71da698-valid 1e-12 touch.
+    // Includes c = 0.15 + 1e-12 vs 0.15 (ULP-amplified above 3e-12 on nx=3 Side::Top) and c = 0.50.
+    for (tag, hi1, lo2, w1, w2) in [
+        ("c0.15", 0.15 + 1.0e-12, 0.15, 0.03, 0.17),
+        ("c0.50", 0.50, 0.50 - 1.0e-12, 0.10, 0.10),
+    ] {
+        assert!(
+            lo2 >= hi1 - 1e-12,
+            "{tag} must satisfy 71da698 touching comparator"
+        );
+        let mut t = base_v2_template();
+        let fabric = t.fabrics[0].id.clone();
+        t.panels = vec![
+            make_placed_rect_panel(
+                "H",
+                &fabric,
+                0.20,
+                0.20,
+                3,
+                2,
+                DVec3::new(0.0, 1.0, 0.0),
+                DVec3::ZERO,
+                vec![Corner::BottomLeft, Corner::BottomRight],
+            ),
+            make_placed_rect_panel(
+                "P1",
+                &fabric,
+                w1,
+                0.20,
+                1,
+                1,
+                DVec3::new(0.0, 1.21, 0.002),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "P2",
+                &fabric,
+                w2,
+                0.20,
+                1,
+                1,
+                DVec3::new(w1, 1.21, -0.002),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ];
+        t.seams = vec![
+            make_seam(
+                "s1",
+                rect_ref("H", Side::Top, [0.0, hi1]),
+                rect_ref("P1", Side::Bottom, [0.0, 1.0]),
+                true,
+            ),
+            make_seam(
+                "s2",
+                rect_ref("H", Side::Top, [lo2, 1.0]),
+                rect_ref("P2", Side::Bottom, [0.0, 1.0]),
+                true,
+            ),
+        ];
+        assert_fast_path_and_bit_identical_vbd(&format!("b1_case_b_{tag}"), &t, 10);
+    }
+}
+
+#[test]
+fn b1_case_c1_same_partner_abutting_1e12_compiles_and_keeps_fast_path() {
+    // Review B1 Case C1 (same partner on 71da698 limit):
+    // H sewn to the SAME partner P along two abutting stretches within 1e-12.
+    // Tested on both Side::Bottom (nx=1, c=0.30) and Side::Top (nx=3, c=0.15 and nx=1, c=0.50).
+    for (tag, side, nx, hi1, lo2) in [
+        (
+            "bottom_nx1_c0.30",
+            Side::Bottom,
+            1usize,
+            0.30,
+            0.30 - 1.0e-12,
+        ),
+        ("top_nx3_c0.15", Side::Top, 3usize, 0.15 + 1.0e-12, 0.15),
+        ("top_nx1_c0.50", Side::Top, 1usize, 0.50, 0.50 - 1.0e-12),
+    ] {
+        assert!(
+            lo2 >= hi1 - 1e-12,
+            "{tag} must satisfy 71da698 touching comparator"
+        );
+        let mut t = base_v2_template();
+        let fabric = t.fabrics[0].id.clone();
+        t.panels = vec![
+            make_placed_rect_panel(
+                "H",
+                &fabric,
+                0.20,
+                0.20,
+                nx,
+                1,
+                DVec3::new(0.0, 1.0, 0.0),
+                DVec3::ZERO,
+                vec![Corner::BottomLeft, Corner::BottomRight],
+            ),
+            make_placed_rect_panel(
+                "P",
+                &fabric,
+                0.20,
+                0.20,
+                2,
+                1,
+                DVec3::new(0.0, 1.21, 0.002),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ];
+        t.seams = vec![
+            make_seam(
+                "s1",
+                rect_ref("H", side, [0.0, hi1]),
+                rect_ref("P", Side::Bottom, [0.0, hi1]),
+                true,
+            ),
+            make_seam(
+                "s2",
+                rect_ref("H", side, [lo2, 1.0]),
+                rect_ref("P", Side::Bottom, [hi1, 1.0]),
+                true,
+            ),
+        ];
+        assert_fast_path_and_bit_identical_vbd(&format!("b1_case_c1_{tag}"), &t, 10);
+
+        // Also verify Rule 2 Level 2 passes C1 when an unrelated 3-layer stack forces
+        // `overlapping_edges` to be non-empty.
+        t.panels.extend([
+            make_placed_rect_panel(
+                "S_H",
+                &fabric,
+                0.15,
+                0.15,
+                1,
+                1,
+                DVec3::new(0.5, 1.0, 0.0),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "S_A",
+                &fabric,
+                0.15,
+                0.15,
+                1,
+                1,
+                DVec3::new(0.5, 1.0, 0.01),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "S_B",
+                &fabric,
+                0.15,
+                0.15,
+                1,
+                1,
+                DVec3::new(0.5, 1.0, -0.01),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ]);
+        t.seams.extend([
+            make_seam(
+                "s_sa",
+                rect_ref("S_H", Side::Top, [0.0, 1.0]),
+                rect_ref("S_A", Side::Top, [0.0, 1.0]),
+                false,
+            ),
+            make_seam(
+                "s_sb",
+                rect_ref("S_H", Side::Top, [0.0, 1.0]),
+                rect_ref("S_B", Side::Top, [0.0, 1.0]),
+                false,
+            ),
+        ]);
+        let with_stack = t
+            .compile()
+            .unwrap_or_else(|e| panic!("b1_case_c1_{tag} with active stack failed: {e}"));
+        assert!(audit_report(&t).unwrap().valid);
+        for id in ["s1", "s2"] {
+            let seam = with_stack.seams.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(
+                seam.weld_pairs, None,
+                "b1_case_c1_{tag}: {id} weld_pairs must stay None"
+            );
+        }
+    }
+}
+
+#[test]
+fn b1_case_c2_single_seam_self_fold_1e12_compiles_and_keeps_fast_path() {
+    // Review B1 Case C2 (single-seam self-fold on 71da698 limit):
+    // Single seam folding one boundary onto itself with exact 1e-12 touch (reverse_b = true).
+    for (tag, side, nx, hi1, lo2) in [
+        (
+            "bottom_nx1_c0.30",
+            Side::Bottom,
+            1usize,
+            0.30,
+            0.30 - 1.0e-12,
+        ),
+        ("top_nx3_c0.15", Side::Top, 3usize, 0.15 + 1.0e-12, 0.15),
+        ("top_nx1_c0.50", Side::Top, 1usize, 0.50, 0.50 - 1.0e-12),
+    ] {
+        assert!(
+            lo2 >= hi1 - 1e-12,
+            "{tag} must satisfy 71da698 touching comparator"
+        );
+        let mut t = base_v2_template();
+        let fabric = t.fabrics[0].id.clone();
+        t.panels = vec![make_placed_rect_panel(
+            "H",
+            &fabric,
+            0.20,
+            0.20,
+            nx,
+            1,
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::ZERO,
+            vec![Corner::BottomLeft, Corner::BottomRight],
+        )];
+        let mut sf = make_seam(
+            "s_fold",
+            rect_ref("H", side, [0.0, hi1]),
+            rect_ref("H", side, [lo2, 1.0]),
+            true,
+        );
+        sf.reverse_b = true;
+        sf.stiffness = 1_000.0;
+        t.seams = vec![sf];
+        assert_fast_path_and_bit_identical_vbd(&format!("b1_case_c2_{tag}"), &t, 10);
+
+        // Also verify Rule 1 Part B passes C2 when an unrelated 3-layer stack forces
+        // `overlapping_edges` to be non-empty.
+        t.panels.extend([
+            make_placed_rect_panel(
+                "S_H",
+                &fabric,
+                0.15,
+                0.15,
+                1,
+                1,
+                DVec3::new(0.5, 1.0, 0.0),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "S_A",
+                &fabric,
+                0.15,
+                0.15,
+                1,
+                1,
+                DVec3::new(0.5, 1.0, 0.01),
+                DVec3::ZERO,
+                vec![],
+            ),
+            make_placed_rect_panel(
+                "S_B",
+                &fabric,
+                0.15,
+                0.15,
+                1,
+                1,
+                DVec3::new(0.5, 1.0, -0.01),
+                DVec3::ZERO,
+                vec![],
+            ),
+        ]);
+        t.seams.extend([
+            make_seam(
+                "s_sa",
+                rect_ref("S_H", Side::Top, [0.0, 1.0]),
+                rect_ref("S_A", Side::Top, [0.0, 1.0]),
+                false,
+            ),
+            make_seam(
+                "s_sb",
+                rect_ref("S_H", Side::Top, [0.0, 1.0]),
+                rect_ref("S_B", Side::Top, [0.0, 1.0]),
+                false,
+            ),
+        ]);
+        let with_stack = t
+            .compile()
+            .unwrap_or_else(|e| panic!("b1_case_c2_{tag} with active stack failed: {e}"));
+        assert!(audit_report(&t).unwrap().valid);
+        let fold = with_stack.seams.iter().find(|s| s.id == "s_fold").unwrap();
+        assert_eq!(
+            fold.weld_pairs, None,
+            "b1_case_c2_{tag}: s_fold weld_pairs must stay None"
+        );
     }
 }

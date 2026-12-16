@@ -94,11 +94,12 @@ distinct partner boundaries, subject to four structural rules:
    edge.
 2. No two distinct seams joining the same corresponding boundary pair (Level 1
    exact leaf-pair correspondence) or canonical compiled mesh-edge pair (Level 2
-   with knot-span-scaled `eps_alpha(e)`) with overlapping intervals on either
-   side; touching intervals remain allowed. (Known limit: a closed ring whose
-   ends overlap when both ends are sewn to the same partner edge — overlap on
-   one side, touching on the other — is rejected by Rule 2, matching
-   `tests/sewing_audit.rs:146-169`.)
+   preserving the whole-boundary `1e-12` touching slack mapped onto each edge
+   without clamping below it on micro-edges and absorbing edge-local ULP
+   rounding) with overlapping intervals on either side; touching intervals
+   remain allowed. (Known limit: a closed ring whose ends overlap when both ends
+   are sewn to the same partner edge — overlap on one side, touching on the
+   other — is rejected by Rule 2, matching `tests/sewing_audit.rs:146-169`.)
 3. At most 8 distinct cloth layers (`MAX_LAYERS_PER_POINT = 8`) transitively
    sewn together at any 1D seam point (with an $O(M \log M)$ per-boundary fast
    pre-filter).

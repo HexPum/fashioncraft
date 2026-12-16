@@ -6,9 +6,9 @@
 use super::{
     BoundaryCurve, BoundaryRef, MAX_CUTS_PER_EDGE, MAX_LAYERS_PER_POINT,
     exclusions::{
-        ActiveSeamCurve, EPS, build_1d_components, co_refine_1d, component_has_shifted_self_cycle,
-        component_is_non_sliver, extract_cycle_seam_sets, extract_edge_links,
-        find_overlapping_edges,
+        ActiveSeamCurve, EPS, OVERLAP_ULP_SLACK, build_1d_components, co_refine_1d,
+        component_has_shifted_self_cycle, component_is_non_sliver, extract_cycle_seam_sets,
+        extract_edge_links, find_overlapping_edges,
     },
     interpolate,
 };
@@ -151,12 +151,12 @@ fn sweep_distinct_seam_overlaps<T: Copy>(
     for (lo, hi, seam_pos, tag) in spans {
         if let Some((end1, owner1, tag1)) = furthest_1 {
             if owner1 != seam_pos {
-                if lo < end1 - eps {
+                if lo < end1.min(hi) - eps {
                     on_conflict(seam_pos, tag);
                     on_conflict(owner1, tag1);
                 }
             } else if let Some((end2, owner2, tag2)) = furthest_2
-                && lo < end2 - eps
+                && lo < end2.min(hi) - eps
             {
                 on_conflict(seam_pos, tag);
                 on_conflict(owner2, tag2);
@@ -213,7 +213,7 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
             spans.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
             let mut furthest = spans[0][1];
             for span in &spans[1..] {
-                if span[0] < furthest - EPS {
+                if span[0] < furthest.min(span[1]) - EPS {
                     let key_owned = key.clone();
                     report.record_conflict(seam.seam_idx, key_owned, || {
                         format!("Overlapping seam ownership on {} / {}", key.0, key.1)
@@ -410,10 +410,11 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
     let extracted = extract_edge_links(&active_curves);
     let links = extracted.links;
     let eps_alpha = extracted.eps_alpha;
+    let overlap_eps_alpha = extracted.overlap_eps_alpha;
     let snap_alpha = extracted.snap_alpha;
     let edge_len_m = extracted.edge_len_m;
     let edge_canon_key = extracted.edge_canon_key;
-    let overlapping_edges = find_overlapping_edges(&links, &eps_alpha);
+    let overlapping_edges = find_overlapping_edges(&links, &overlap_eps_alpha);
     if overlapping_edges.is_empty() {
         return report;
     }
@@ -438,11 +439,14 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         if spans.len() < 2 {
             continue;
         }
-        let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
+        let eps = overlap_eps_alpha
+            .get(&edge)
+            .copied()
+            .unwrap_or(EPS + OVERLAP_ULP_SLACK);
         spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         let mut furthest = (spans[0].1, spans[0].2, spans[0].3);
         for &(lo, hi, leaf_idx, is_b) in &spans[1..] {
-            if lo < furthest.0 - eps {
+            if lo < furthest.0.min(hi) - eps {
                 let seam = &seams[pos];
                 if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
                     report.record_conflict(seam.seam_idx, key.clone(), || {
@@ -484,7 +488,10 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
             .push((b0.min(b1), b0.max(b1), link.seam_idx, (link.leaf_b, true)));
     }
     for ((_, _, side_edge), spans) in edge_pair_map {
-        let eps = eps_alpha.get(&side_edge).copied().unwrap_or(EPS);
+        let eps = overlap_eps_alpha
+            .get(&side_edge)
+            .copied()
+            .unwrap_or(EPS + OVERLAP_ULP_SLACK);
         sweep_distinct_seam_overlaps(spans, eps, |pos, (leaf_idx, is_b)| {
             let seam = &seams[pos];
             if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
@@ -1069,5 +1076,198 @@ mod tests {
             report.compile_error
         );
         assert!(report.boundary_conflicts.is_empty());
+    }
+
+    #[test]
+    fn micro_edge_below_1e8_1e12_touch_passes_rule1b_and_rule2_level2_even_with_active_stack() {
+        // Host boundary of length 1.0 m has a delta_k = 5e-9 micro-edge (1, 2) next to 0.5 m
+        // macro-edges (0, 1) and (2, 3), plus an unrelated 3-layer stack on (8, 9)/(10, 11)/(12, 13)
+        // forcing Rule 1 Part B and Rule 2 Level 2 to execute on every edge.
+        let mesh = mesh_from_uvs(&[
+            [0.0, 0.0],        // 0
+            [0.5, 0.0],        // 1
+            [0.5 + 5e-9, 0.0], // 2
+            [1.0, 0.0],        // 3
+            [0.0, 0.1],        // 4 (P start)
+            [0.5, 0.1],        // 5 (P mid)
+            [1.0, 0.1],        // 6 (P end)
+            [0.0, 0.2],        // 7 (unused spacer)
+            [0.0, 0.3],        // 8 (S_host start)
+            [0.4, 0.3],        // 9 (S_host end)
+            [0.0, 0.4],        // 10 (S_a start)
+            [0.4, 0.4],        // 11 (S_a end)
+            [0.0, 0.5],        // 12 (S_b start)
+            [0.4, 0.5],        // 13 (S_b end)
+        ]);
+        let s_host = BoundaryCurve::new(&mesh, vec![8, 9], [0.0, 1.0], false).unwrap();
+        let s_a = BoundaryCurve::new(&mesh, vec![10, 11], [0.0, 1.0], false).unwrap();
+        let s_b = BoundaryCurve::new(&mesh, vec![12, 13], [0.0, 1.0], false).unwrap();
+        let refs_sa = vec![(key("SH", "e"), [0.0, 1.0]), (key("SA", "e"), [0.0, 1.0])];
+        let a_sa = vec![key("SH", "e")];
+        let b_sa = vec![key("SA", "e")];
+        let refs_sb = vec![(key("SH", "e"), [0.0, 1.0]), (key("SB", "e"), [0.0, 1.0])];
+        let a_sb = vec![key("SH", "e")];
+        let b_sb = vec![key("SB", "e")];
+
+        for (dir_label, verts, split) in [
+            ("asc", vec![0, 1, 2, 3], 0.5 + 2.5e-9),
+            ("desc", vec![3, 2, 1, 0], 0.5 - 2.5e-9),
+        ] {
+            // 1. Rule 2 Level 2 (same partner P, 1.0e-12 touch inside 5e-9 micro-edge).
+            let h1 = BoundaryCurve::new(&mesh, verts.clone(), [0.0, split], false).unwrap();
+            let h2 =
+                BoundaryCurve::new(&mesh, verts.clone(), [split - 1.0e-12, 1.0], false).unwrap();
+            let p1 = BoundaryCurve::new(&mesh, vec![4, 5, 6], [0.0, split], false).unwrap();
+            let p2 = BoundaryCurve::new(&mesh, vec![4, 5, 6], [split, 1.0], false).unwrap();
+            let refs0 = vec![(key("H", "e"), [0.0, split]), (key("P", "e"), [0.0, split])];
+            let refs1 = vec![
+                (key("H", "e"), [split - 1.0e-12, 1.0]),
+                (key("P", "e"), [split, 1.0]),
+            ];
+            let a_h = vec![key("H", "e")];
+            let b_p = vec![key("P", "e")];
+            let ok_c1 = validate_ownership(&[
+                OwnershipSeam {
+                    seam_idx: 0,
+                    id: "s0",
+                    valid_refs: &refs0,
+                    a_keys: &a_h,
+                    b_keys: &b_p,
+                    curves: Some((&h1, &p1)),
+                    notches: &[],
+                },
+                OwnershipSeam {
+                    seam_idx: 1,
+                    id: "s1",
+                    valid_refs: &refs1,
+                    a_keys: &a_h,
+                    b_keys: &b_p,
+                    curves: Some((&h2, &p2)),
+                    notches: &[],
+                },
+                OwnershipSeam {
+                    seam_idx: 2,
+                    id: "sa",
+                    valid_refs: &refs_sa,
+                    a_keys: &a_sa,
+                    b_keys: &b_sa,
+                    curves: Some((&s_host, &s_a)),
+                    notches: &[],
+                },
+                OwnershipSeam {
+                    seam_idx: 3,
+                    id: "sb",
+                    valid_refs: &refs_sb,
+                    a_keys: &a_sb,
+                    b_keys: &b_sb,
+                    curves: Some((&s_host, &s_b)),
+                    notches: &[],
+                },
+            ]);
+            assert!(
+                ok_c1.compile_error.is_none(),
+                "{dir_label}: C1 1e-12 touch on delta_k=5e-9 micro-edge must pass Rule 2 Level 2: {:?}",
+                ok_c1.compile_error
+            );
+
+            // 2. Rule 1 Part B (single-seam self-fold, 1.0e-12 touch inside 5e-9 micro-edge).
+            let h2_rev =
+                BoundaryCurve::new(&mesh, verts.clone(), [split - 1.0e-12, 1.0], true).unwrap();
+            let refs_fold = vec![
+                (key("H", "e"), [0.0, split]),
+                (key("H", "e"), [split - 1.0e-12, 1.0]),
+            ];
+            let ok_c2 = validate_ownership(&[
+                OwnershipSeam {
+                    seam_idx: 0,
+                    id: "fold",
+                    valid_refs: &refs_fold,
+                    a_keys: &a_h,
+                    b_keys: &a_h,
+                    curves: Some((&h1, &h2_rev)),
+                    notches: &[],
+                },
+                OwnershipSeam {
+                    seam_idx: 1,
+                    id: "sa",
+                    valid_refs: &refs_sa,
+                    a_keys: &a_sa,
+                    b_keys: &b_sa,
+                    curves: Some((&s_host, &s_a)),
+                    notches: &[],
+                },
+                OwnershipSeam {
+                    seam_idx: 2,
+                    id: "sb",
+                    valid_refs: &refs_sb,
+                    a_keys: &a_sb,
+                    b_keys: &b_sb,
+                    curves: Some((&s_host, &s_b)),
+                    notches: &[],
+                },
+            ]);
+            assert!(
+                ok_c2.compile_error.is_none(),
+                "{dir_label}: C2 1e-12 touch on delta_k=5e-9 micro-edge must pass Rule 1 Part B: {:?}",
+                ok_c2.compile_error
+            );
+
+            // 3. Negative control: genuine 1e-10 overlap on collinear lines over the 5e-9 micro-edge
+            // MUST still be rejected by Rule 2 Level 2 (and Rule 1 Part B).
+            let h2_bad =
+                BoundaryCurve::new(&mesh, verts.clone(), [split - 1.0e-10, 1.0], false).unwrap();
+            let a_l1 = vec![key("H", "L1")];
+            let a_l2 = vec![key("H", "L2")];
+            let refs0_col = vec![
+                (key("H", "L1"), [0.0, split]),
+                (key("P", "e"), [0.0, split]),
+            ];
+            let refs1_bad = vec![
+                (key("H", "L2"), [split - 1.0e-10, 1.0]),
+                (key("P", "e"), [split, 1.0]),
+            ];
+            let bad_c1 = validate_ownership(&[
+                OwnershipSeam {
+                    seam_idx: 0,
+                    id: "s0",
+                    valid_refs: &refs0_col,
+                    a_keys: &a_l1,
+                    b_keys: &b_p,
+                    curves: Some((&h1, &p1)),
+                    notches: &[],
+                },
+                OwnershipSeam {
+                    seam_idx: 1,
+                    id: "s1",
+                    valid_refs: &refs1_bad,
+                    a_keys: &a_l2,
+                    b_keys: &b_p,
+                    curves: Some((&h2_bad, &p2)),
+                    notches: &[],
+                },
+            ]);
+            assert!(
+                bad_c1.compile_error.is_some(),
+                "{dir_label}: genuine 1e-10 overlap on 5e-9 micro-edge must be rejected by Rule 2 Level 2"
+            );
+
+            let refs_fold_bad = vec![
+                (key("H", "L1"), [0.0, split]),
+                (key("H", "L2"), [split - 1.0e-10, 1.0]),
+            ];
+            let bad_c2 = validate_ownership(&[OwnershipSeam {
+                seam_idx: 0,
+                id: "fold_bad",
+                valid_refs: &refs_fold_bad,
+                a_keys: &a_l1,
+                b_keys: &a_l2,
+                curves: Some((&h1, &h2_bad)),
+                notches: &[],
+            }]);
+            assert!(
+                bad_c2.compile_error.is_some(),
+                "{dir_label}: genuine 1e-10 self-overlap on 5e-9 micro-edge must be rejected by Rule 1 Part B"
+            );
+        }
     }
 }
