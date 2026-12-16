@@ -3203,11 +3203,7 @@ impl Atelier {
                     }
                     self.authoring.selected = Some(id.clone());
                     let drag_t = match &hit.part {
-                        Part::Path(name)
-                            if polygon
-                                .as_ref()
-                                .is_some_and(|p| p.lines.iter().any(|l| &l.id == name)) =>
-                        {
+                        Part::Path(name) if is_inner_boundary(polygon.as_ref(), name) => {
                             let reference = BoundaryRef {
                                 reversed: false,
                                 panel: id.clone(),
@@ -6028,6 +6024,15 @@ pub(super) fn apply_board_context_menu_hit(
     selected_line_on_panel || selected_seam_on_panel
 }
 
+/// Whether `name` is an internal line or a hole edge of `polygon`: a named boundary that
+/// `board_hit` reports as [`Part::Path`] rather than as a contour [`Part::Edge`].
+pub(super) fn is_inner_boundary(polygon: Option<&PolygonPattern>, name: &str) -> bool {
+    polygon.is_some_and(|p| {
+        p.lines.iter().any(|l| l.id == name)
+            || p.holes.iter().any(|h| h.edges.iter().any(|e| e == name))
+    })
+}
+
 pub(super) fn focus_edit_drag_for_part(
     template: &fashioncraft::garment::GarmentTemplate,
     authoring: &mut AuthoringUi,
@@ -6042,12 +6047,10 @@ pub(super) fn focus_edit_drag_for_part(
             authoring.selection.seam_card = None;
             authoring.selection.board_menu = None;
         }
-        Part::Path(name)
-            if panel
-                .polygon
-                .as_ref()
-                .is_some_and(|p| p.lines.iter().any(|l| l.id == *name)) =>
-        {
+        // Pressing an internal line or a hole edge selects that boundary, as a click would, so
+        // a boundary or seam selected earlier (even on another piece) never stays the Delete
+        // target. A hole edge does not move with the drag.
+        Part::Path(name) if is_inner_boundary(panel.polygon.as_ref(), name) => {
             let already_selected = authoring
                 .edge
                 .as_ref()
@@ -7769,6 +7772,7 @@ mod tests {
                     );
                 }
             }
+            Part::Path(name) if poly.holes.iter().any(|h| h.edges.contains(name)) => {}
             Part::Path(name) => {
                 assert!(
                     !template.internal_lines_locked,
@@ -7776,7 +7780,7 @@ mod tests {
                 );
                 assert!(
                     poly.lines.iter().any(|l| &l.id == name),
-                    "expected internal line {name} on panel {}",
+                    "expected internal line or hole edge {name} on panel {}",
                     panel.id
                 );
             }
@@ -7801,12 +7805,7 @@ mod tests {
         }
         authoring.selected = Some(id.clone());
         let drag_t = match part {
-            Part::Path(name)
-                if panel
-                    .polygon
-                    .as_ref()
-                    .is_some_and(|p| p.lines.iter().any(|l| &l.id == name)) =>
-            {
+            Part::Path(name) if is_inner_boundary(panel.polygon.as_ref(), name) => {
                 let reference = BoundaryRef {
                     reversed: false,
                     panel: id,
@@ -8349,6 +8348,218 @@ mod tests {
         assert!(
             matches!(&res_sewn, DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == &seam_c)),
             "Delete after dragging unselected sewn line must remove seam {seam_c}; got {res_sewn:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_hole_edge_selects_it_and_clears_stale_seam() {
+        use super::super::selection::{DeleteResolution, resolve_delete_for};
+        use fashioncraft::authoring::{self, Command};
+        use fashioncraft::garment::domain::Hole;
+        use fashioncraft::garment::meshing::MeshingSettings;
+        // Three pieces: panel_a and panel_b joined by seam_ab; panel_c has an unsewn hole and
+        // a hole whose first edge is sewn to panel_b by seam_hole.
+        let mut template = fashioncraft::garment::GarmentTemplate::two_panel_demo();
+        let fabric = template.fabrics[0].id.clone();
+        for (k, x0) in [0.0, 0.6, 1.2].into_iter().enumerate() {
+            template = authoring::apply(
+                &template,
+                Command::Polygon {
+                    points: vec![
+                        DVec2::new(x0, 0.0),
+                        DVec2::new(x0 + 0.4, 0.0),
+                        DVec2::new(x0 + 0.4, 0.4),
+                        DVec2::new(x0, 0.4),
+                    ],
+                    tangents: vec![],
+                    meshing: MeshingSettings {
+                        target_edge_m: 0.05,
+                        ..Default::default()
+                    },
+                    fabric: fabric.clone(),
+                    replace: k == 0,
+                },
+            )
+            .unwrap()
+            .template;
+        }
+        let panel_a = template.panels[0].id.clone();
+        let panel_b = template.panels[1].id.clone();
+        let panel_c = template.panels[2].id.clone();
+        let seam_edge_a = BoundaryRef {
+            reversed: false,
+            panel: panel_a.clone(),
+            side: Side::Top,
+            edge: Some(template.panels[0].polygon.as_ref().unwrap().edges[1].clone()),
+            range: [0., 1.],
+        };
+        template = authoring::apply(
+            &template,
+            Command::Sew {
+                a: seam_edge_a.clone(),
+                b: BoundaryRef {
+                    reversed: false,
+                    panel: panel_b.clone(),
+                    side: Side::Top,
+                    edge: Some(template.panels[1].polygon.as_ref().unwrap().edges[3].clone()),
+                    range: [0., 1.],
+                },
+                reverse: true,
+                ease: false,
+            },
+        )
+        .unwrap()
+        .template;
+        let seam_ab = template.seams[0].id.clone();
+        // Clockwise 0.1 m holes in panel_c's own material frame; edge 0 runs up the left side.
+        let base = template.panels[2]
+            .polygon
+            .as_ref()
+            .unwrap()
+            .points
+            .iter()
+            .fold(DVec2::splat(f64::INFINITY), |lo, p| lo.min(*p));
+        let hole = |corner: DVec2, name: &str| Hole {
+            points: vec![
+                corner,
+                corner + DVec2::new(0., 0.1),
+                corner + DVec2::new(0.1, 0.1),
+                corner + DVec2::new(0.1, 0.),
+            ],
+            edges: (0..4).map(|i| format!("{name}_{i}")).collect(),
+        };
+        let free_corner = base + DVec2::new(0.08, 0.08);
+        let sewn_corner = base + DVec2::new(0.22, 0.22);
+        let holes = &mut template.panels[2].polygon.as_mut().unwrap().holes;
+        holes.push(hole(free_corner, "hole_free"));
+        holes.push(hole(sewn_corner, "hole_sewn"));
+        let b_top = template.panels[1].polygon.as_ref().unwrap().edges[0].clone();
+        template = authoring::apply(
+            &template,
+            Command::Sew {
+                a: BoundaryRef {
+                    reversed: false,
+                    panel: panel_c.clone(),
+                    side: Side::Top,
+                    edge: Some("hole_sewn_0".into()),
+                    range: [0., 1.],
+                },
+                b: BoundaryRef {
+                    reversed: false,
+                    panel: panel_b,
+                    side: Side::Top,
+                    edge: Some(b_top),
+                    range: [0., 0.25],
+                },
+                reverse: false,
+                ease: false,
+            },
+        )
+        .unwrap()
+        .template;
+        let seam_hole = template.seams[1].id.clone();
+        let garment = template.compile().unwrap();
+        let board = Board::default();
+        let rect = canvas(800., 600.);
+        let origin_c = board_origin_in(&template, &board, 2);
+        let angle_c = board_angle_in(&template, &board, 2);
+        let screen_c = |uv: DVec2| board.screen(rect, origin_c + authoring::rotate_2d(uv, angle_c));
+        let stale = || {
+            let mut authoring = AuthoringUi {
+                tool: Tool::Edit,
+                selected: Some(panel_a.clone()),
+                edge: Some(seam_edge_a.clone()),
+                ..Default::default()
+            };
+            authoring.selection.seam = Some(seam_ab.clone());
+            authoring.selection.seam_card = Some(egui::pos2(20., 20.));
+            authoring.selection.board_menu = Some((egui::pos2(30., 30.), 1));
+            authoring
+        };
+        let selected_edge = |authoring: &AuthoringUi| {
+            authoring
+                .edge
+                .as_ref()
+                .map(|e| (e.panel.clone(), e.edge.clone()))
+        };
+
+        // 1. Stale seam_ab selected on panel_a; press an unsewn hole edge on panel_c: the hole
+        //    edge is selected, and Delete no longer removes seam_ab.
+        let mut authoring = stale();
+        simulate_edit_press(
+            &template,
+            &garment,
+            rect,
+            &mut authoring,
+            2,
+            &Part::Path("hole_free_0".into()),
+            Some(screen_c(free_corner + DVec2::new(0., 0.05))),
+        );
+        assert_eq!(authoring.selected.as_deref(), Some(panel_c.as_str()));
+        assert_eq!(
+            selected_edge(&authoring),
+            Some((panel_c.clone(), Some("hole_free_0".into()))),
+            "pressing a hole edge on another piece must select that hole edge"
+        );
+        assert!(
+            authoring.selection.seam.is_none(),
+            "pressing an unsewn hole edge must clear stale seam {seam_ab}"
+        );
+        assert!(authoring.selection.seam_card.is_none());
+        assert!(authoring.selection.board_menu.is_none());
+        let res_free =
+            resolve_delete_for(&template, &authoring, true, true, i18n::Language::English);
+        assert!(
+            matches!(res_free, DeleteResolution::Blocked(_)),
+            "Delete after pressing an unsewn hole edge must refuse, not remove seam {seam_ab}; got {res_free:?}"
+        );
+
+        // 2. Stale seam_ab selected on panel_a; press the sewn hole edge on panel_c: the hole
+        //    edge and its own seam are selected, and Delete removes that seam.
+        let mut authoring = stale();
+        simulate_edit_press(
+            &template,
+            &garment,
+            rect,
+            &mut authoring,
+            2,
+            &Part::Path("hole_sewn_0".into()),
+            Some(screen_c(sewn_corner + DVec2::new(0., 0.05))),
+        );
+        assert_eq!(
+            selected_edge(&authoring),
+            Some((panel_c.clone(), Some("hole_sewn_0".into()))),
+            "pressing a sewn hole edge must select that hole edge"
+        );
+        assert_eq!(
+            authoring.selection.seam.as_deref(),
+            Some(seam_hole.as_str()),
+            "pressing a sewn hole edge must select its seam via seam_at_boundary"
+        );
+        let res_sewn =
+            resolve_delete_for(&template, &authoring, true, true, i18n::Language::English);
+        assert!(
+            matches!(&res_sewn, DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == &seam_hole)),
+            "Delete after pressing a sewn hole edge must remove seam {seam_hole}; got {res_sewn:?}"
+        );
+
+        // 3. Pressing the already selected hole edge keeps the boundary and seam selection.
+        simulate_edit_press(
+            &template,
+            &garment,
+            rect,
+            &mut authoring,
+            2,
+            &Part::Path("hole_sewn_0".into()),
+            Some(screen_c(sewn_corner + DVec2::new(0., 0.05))),
+        );
+        assert_eq!(
+            selected_edge(&authoring),
+            Some((panel_c, Some("hole_sewn_0".into())))
+        );
+        assert_eq!(
+            authoring.selection.seam.as_deref(),
+            Some(seam_hole.as_str())
         );
     }
 

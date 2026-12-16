@@ -946,7 +946,7 @@ project as it was then.
   - A concave corner graded only on the cut line (layer 1) can snap to an adjacent curve sample. A probe measured 0.725 mm, with its allowances lost.
   - A layer-1 rule off the outer cut ring is projected onto the sew outline without a note.
 - **Limitations of the Delete rounds** (separate review of `c73f851`):
-  - Dragging the edge of a hole (`Part::Path` on a hole) leaves an earlier boundary and seam selected, even from another piece. Delete then removes that seam. Ctrl+Z restores it.
+  - Fixed after v0.2.8: dragging the edge of a hole (`Part::Path` on a hole) left an earlier boundary and seam selected, even from another piece, and Delete then removed that seam. `focus_edit_drag_for_part` now treats hole edges like internal lines (`board::is_inner_boundary`): pressing one selects it and the seam under the cursor. Test: `board::tests::dragging_hole_edge_selects_it_and_clears_stale_seam`.
   - Dragging an already selected internal line keeps an open 2D context menu or seam card. While the menu is open, it blocks Delete and the other shortcuts until Esc or a click elsewhere.
 - **Resuming reverted work in v0.2.9:** the reverted commits stay ancestors of this branch. Merging `t3/v028-dxf-r7` or `t3/v028-d2-r4` as they are would apply only their last delta. Revert `d8c2a99` or `da07fd6` first, or rebuild those branches on the new base.
 - **Verification (13 December 2026, macOS arm64, CPU, at `7d79a7c`):**
