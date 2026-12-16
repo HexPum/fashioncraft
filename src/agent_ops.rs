@@ -1052,7 +1052,7 @@ fn seam_side(
             };
             let from = optional(item, "from_cm")?.map_or(0., cm_to_t);
             let to = optional(item, "to_cm")?.map_or(1., cm_to_t);
-            if !(0. ..1.).contains(&from) || !(0. ..=1.).contains(&to) || to - from < 0.01 {
+            if !(0. ..1.).contains(&from) || !(0. ..=1.).contains(&to) || to - from < 0.01 - 1e-12 {
                 return Err(format!(
                     "from_cm/to_cm must lie within {}.{segment}, which is {:.1} cm long",
                     panel.id,
@@ -3429,5 +3429,125 @@ mod tests {
         .err()
         .expect("negative from_cm must fail");
         assert!(too_low.contains("must lie within"), "{too_low}");
+    }
+
+    #[test]
+    fn seam_side_minimum_span_slack_accepts_exact_one_percent_and_rejects_smaller() {
+        // Review L1 reproducers: exact 1% decimal spans (e.g. [20%, 21%] where binary64
+        // 0.21 - 0.20 = 0.009999999999999981 < 0.01) must succeed and compile cleanly.
+        for (edge_m, from_cm, to_cm) in [(0.40, 8.0, 8.4), (0.10, 2.0, 2.1), (0.10, 5.6, 5.7)] {
+            let span_m = (to_cm - from_cm) / 100.0;
+            let mut t = make_v2_template(&[
+                ("host", edge_m, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+                ("tab", span_m, 0.10, DVec3::new(0.0, 1.0, 0.01)),
+            ]);
+            let mut history = authoring::History::default();
+            let p = apply_agent_step(
+                &mut t,
+                &mut history,
+                "sew",
+                json!({
+                    "a": {"piece": "host", "segment": "edge_1", "from_cm": from_cm, "to_cm": to_cm},
+                    "b": {"piece": "tab", "segment": "edge_1"}
+                }),
+            )
+            .unwrap_or_else(|e| {
+                panic!("edge={edge_m} m, {from_cm}..{to_cm} cm exact 1% span must succeed: {e}")
+            });
+            let expected_from = from_cm / (edge_m * 100.0);
+            let expected_to = to_cm / (edge_m * 100.0);
+            match p.command {
+                Command::Sew { a, .. } => {
+                    assert!(
+                        (a.range[0] - expected_from).abs() <= 1e-12
+                            && (a.range[1] - expected_to).abs() <= 1e-12
+                            && ((a.range[1] - a.range[0]) - 0.01).abs() <= 1e-12,
+                        "edge={edge_m} m, {from_cm}..{to_cm} cm: unexpected range {:?}",
+                        a.range
+                    );
+                }
+                other => panic!("expected Command::Sew, got {}", other.name()),
+            }
+            assert_eq!(t.seams.len(), 1);
+        }
+
+        // Sweep 100..=1000 mm in 1 mm steps across all 100 exact-1% intervals [p%, (p+1)%]:
+        // every exact-1% span must be accepted, and every span strictly below 1% by more than
+        // 1e-12 must still be rejected.
+        let mut sweep = make_v2_template(&[
+            ("a", 0.10, 0.10, DVec3::new(0.0, 1.0, 0.0)),
+            ("b", 0.10, 0.10, DVec3::new(0.0, 1.0, 0.01)),
+        ]);
+        for mm in 100..=1000 {
+            let length_m = mm as f64 / 1000.0;
+            let length_cm = mm as f64 / 10.0;
+            sweep.panels[0].polygon.as_mut().unwrap().points = rect_poly(length_m, 0.10);
+            for p in 0..100usize {
+                let t0 = p as f64 / 100.0;
+                let t1 = (p + 1) as f64 / 100.0;
+
+                // Exact rational decimal cm for [p%, (p+1)%].
+                let dec_from = (mm * p) as f64 / 1000.0;
+                let dec_to = (mm * (p + 1)) as f64 / 1000.0;
+                let side_dec = json!({
+                    "piece": "a", "segment": "edge_1",
+                    "from_cm": dec_from, "to_cm": dec_to
+                });
+                let refs = seam_side(&sweep, &side_dec, "a", false).unwrap_or_else(|e| {
+                    panic!("mm={mm}, p={p}% ({dec_from}..{dec_to} cm) rejected: {e}")
+                });
+                assert_eq!(refs.len(), 1);
+                assert!(
+                    (refs[0].range[0] - t0).abs() <= 1e-12
+                        && (refs[0].range[1] - t1).abs() <= 1e-12,
+                    "mm={mm}, p={p}%: range {:?} drifted from [{t0}, {t1}]",
+                    refs[0].range
+                );
+
+                // Product-form exact 1% cm.
+                let side_prod = json!({
+                    "piece": "a", "segment": "edge_1",
+                    "from_cm": length_cm * t0, "to_cm": length_cm * t1
+                });
+                seam_side(&sweep, &side_prod, "a", false).unwrap_or_else(|e| {
+                    panic!("mm={mm}, p={p}% product-form 1% span rejected: {e}")
+                });
+
+                // Truly below 1% by more than 1e-12 (just past the slack threshold).
+                let below_to_cm = length_cm * (t0 + (0.01 - 2e-12));
+                let side_below = json!({
+                    "piece": "a", "segment": "edge_1",
+                    "from_cm": dec_from, "to_cm": below_to_cm
+                });
+                let err = seam_side(&sweep, &side_below, "a", false)
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("mm={mm}, p={p}% span (0.01 - 2e-12) must be rejected")
+                    });
+                assert!(err.contains("must lie within"), "mm={mm}, p={p}%: {err}");
+            }
+
+            // Additional sub-1% checks per length: 1.01e-12 below 1%, 0.99%, 0.5%, zero, reversed.
+            for (label, from_cm, to_cm) in [
+                (
+                    "tight_below",
+                    length_cm * 0.20,
+                    length_cm * (0.21 - 1.01e-12),
+                ),
+                ("sub_099", length_cm * 0.20, length_cm * 0.2099),
+                ("sub_050", length_cm * 0.50, length_cm * 0.505),
+                ("zero_width", length_cm * 0.25, length_cm * 0.25),
+                ("reversed", length_cm * 0.30, length_cm * 0.20),
+            ] {
+                let side = json!({
+                    "piece": "a", "segment": "edge_1",
+                    "from_cm": from_cm, "to_cm": to_cm
+                });
+                let err = seam_side(&sweep, &side, "a", false)
+                    .err()
+                    .unwrap_or_else(|| panic!("mm={mm}, {label} must be rejected"));
+                assert!(err.contains("must lie within"), "mm={mm}, {label}: {err}");
+            }
+        }
     }
 }

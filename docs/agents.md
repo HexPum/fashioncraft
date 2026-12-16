@@ -396,7 +396,7 @@ answers have the window's shapes, because the tools reuse `agent_ops`, `agent_ch
 | `add_dart` | An edge dart cut and sewn into a straight unsewn segment, or a diamond dart inside the piece. |
 | `add_pleats` | Knife, box or inverted box pleats along a segment, tacked or not. |
 | `piece_edit` | Renames, duplicates, mirrors (a linked copy), deletes a piece, sets its grain or a segment's seam allowance. |
-| `sew` | Sews segments 1:1 or M:N, whole or a stretch, with or without ease. Unless told, it sews the way that does not twist the seam, judged from where the pieces are placed. |
+| `sew` | Sews segments 1:1 or M:N, whole or a stretch, with or without ease. Unless told, it sews the way that does not twist the seam, judged from where the pieces are placed. Pass `stack: true` to add another layer to an already-sewn stretch (`false` by default). |
 | `seam_edit` | Removes a seam, or allows or forbids ease on it. |
 | `place_piece` | Places a piece on an arrangement point of the avatar (wrapped or flat, at a clearance), after checking it starts clear of the body. |
 | `open_attachment` | Opens a pattern or 3D model the person attached in FashionCraft's importer, for the person to check and confirm. |
