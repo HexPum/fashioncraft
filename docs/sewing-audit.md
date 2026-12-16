@@ -142,10 +142,14 @@ emit one deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings`
 (omitted from JSON when empty) without flipping `valid`. Step 2 computes Part (b)
 1D multi-layer contact exclusions, unified 0D+1D `PointKey` union-find exclusions
 (`CompiledGarment::extra_seam_exclusions`), per-seam sub-interval
-`CompiledSeam.weld_pairs` (skipping closed `>= 3`-layer stretches while keeping
-2-layer seams at `None`), and active closed-cycle warnings on
-`CompiledGarment.warnings`; wiring `src/weld.rs` to `CompiledSeam::weld_pairs()`
-and coplanar importer separation remain Step 3.
+`CompiledSeam.weld_pairs` (skipping closed `>= 3`-layer stretches and isolated
+torn endpoints on multi-layer seams while keeping 2-layer seams at `None`), and
+active closed-cycle warnings on `CompiledGarment.warnings`. `src/weld.rs`
+consumes `CompiledSeam::weld_pairs()` so 2-layer stretches weld cleanly while
+`>= 3`-layer stretches stay 2-manifold unwelded (non-manifold $N$-way export
+welding is deferred), and `garment::spec_json_import` separates positive-area
+coplanar overlaps within multi-layer stacks in `Panel.placement.translation`
+(`ImportOptions.separate_coplanar_stacks_m`, default `0.004` m).
 
 ## Implementation and validation
 

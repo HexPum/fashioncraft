@@ -20,7 +20,8 @@ use crate::model::Pattern;
 use glam::{DQuat, DVec2, DVec3, EulerRot};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     f64::consts::{FRAC_PI_2, TAU},
     io::Read,
     path::Path,
@@ -29,6 +30,13 @@ use std::{
 /// Largest specification JSON accepted by the importer (8 MiB).
 pub const MAX_SPEC_BYTES: usize = 8 * 1024 * 1024;
 const BOARD_GAP_M: f64 = 0.06;
+/// Default normal separation (metres) applied between positive-area coplanar
+/// overlapping panels in multi-layer seam stacks (strictly above 3 mm default OGC radius).
+const DEFAULT_COPLANAR_STACK_SEPARATION_M: f64 = 0.004;
+const COPLANAR_PARALLEL_DOT: f64 = 1.0 - 1e-4;
+const COPLANAR_OVERLAP_AREA_MIN_M2: f64 = 1e-6;
+const COPLANAR_OUTWARD_EPS_M: f64 = 1e-9;
+const SEAM_OVERLAP_EPS: f64 = 1e-12;
 
 /// Options controlling how a parametric pattern specification is converted into
 /// a [`GarmentTemplate`] v2.
@@ -42,6 +50,11 @@ pub struct ImportOptions {
     /// Minimum initial world-space Y coordinate (metres) enforced when
     /// `shift_above_floor` is enabled.
     pub min_floor_clearance_m: f64,
+    /// Minimum normal separation (metres) applied in `Panel.placement.translation`
+    /// between positive-area coplanar overlapping panels that belong to a
+    /// multi-layer seam stack. Defaults to `0.004` m (4 mm). Set to `0.0` to
+    /// disable automatic coplanar stack separation.
+    pub separate_coplanar_stacks_m: f64,
 }
 
 impl Default for ImportOptions {
@@ -50,6 +63,7 @@ impl Default for ImportOptions {
             default_fabric_id: "woven-reference".into(),
             shift_above_floor: true,
             min_floor_clearance_m: 0.05,
+            separate_coplanar_stacks_m: DEFAULT_COPLANAR_STACK_SEPARATION_M,
         }
     }
 }
@@ -200,6 +214,11 @@ pub fn from_slice_with_options(
     }
 
     let seams = build_seams(&pattern.stitches, &built_panels, &panel_index)?;
+    separate_coplanar_stacks(
+        &mut built_panels,
+        &seams,
+        options.separate_coplanar_stacks_m,
+    );
     let panels = built_panels.into_iter().map(|b| b.panel).collect();
 
     let template = GarmentTemplate {
@@ -331,6 +350,9 @@ fn validate_options(options: &ImportOptions) -> Result<(), String> {
         && (!options.min_floor_clearance_m.is_finite() || options.min_floor_clearance_m < 0.0)
     {
         return Err("min_floor_clearance_m must be finite and non-negative".into());
+    }
+    if !options.separate_coplanar_stacks_m.is_finite() || options.separate_coplanar_stacks_m < 0.0 {
+        return Err("separate_coplanar_stacks_m must be finite and non-negative".into());
     }
     Ok(())
 }
@@ -1181,4 +1203,574 @@ fn build_seams(
     }
 
     Ok(seams)
+}
+
+struct PanelPlaneGeom {
+    normal: DVec3,
+    world_pts: Vec<DVec3>,
+    centroid: DVec3,
+}
+
+/// Separate positive-area coplanar overlapping panels belonging to a multi-layer
+/// seam stack along their shared plane normal by multiples of `step_m`, persisted
+/// directly in `Panel.placement.translation`.
+///
+/// Runs strictly after `build_seams` so `reverse_b` inference sees raw placements,
+/// never mutates 2D rest geometry (`Mesh.uv` / `PolygonPattern`), and makes zero
+/// mutations when `step_m <= 0.0` or when no boundary interval is shared by `>= 2`
+/// distinct seams.
+fn separate_coplanar_stacks(built_panels: &mut [BuiltPanel], seams: &[SeamSpec], step_m: f64) {
+    if step_m <= 0.0 || seams.len() < 2 || built_panels.len() < 2 {
+        return;
+    }
+
+    let panel_id_to_idx: BTreeMap<&str, usize> = built_panels
+        .iter()
+        .enumerate()
+        .map(|(idx, bp)| (bp.panel.id.as_str(), idx))
+        .collect();
+
+    // Step 1: Identify seams touching any boundary interval shared by >= 2 distinct seams.
+    type BoundarySpanKey<'a> = (&'a str, Option<&'a str>, u8);
+    let mut by_boundary: BTreeMap<BoundarySpanKey<'_>, Vec<(f64, f64, usize)>> = BTreeMap::new();
+    for (seam_idx, seam) in seams.iter().enumerate() {
+        for r in seam.references() {
+            let lo = r.range[0].min(r.range[1]);
+            let hi = r.range[0].max(r.range[1]);
+            if lo.is_finite() && hi.is_finite() && hi > lo {
+                let side_id = match r.side {
+                    Side::Top => 0,
+                    Side::Right => 1,
+                    Side::Bottom => 2,
+                    Side::Left => 3,
+                };
+                by_boundary
+                    .entry((r.panel.as_str(), r.edge.as_deref(), side_id))
+                    .or_default()
+                    .push((lo, hi, seam_idx));
+            }
+        }
+    }
+
+    let mut multi_layer_seams = BTreeSet::<usize>::new();
+    for mut spans in by_boundary.into_values() {
+        if spans.len() < 2 {
+            continue;
+        }
+        spans.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut furthest_1: Option<(f64, usize)> = None;
+        let mut furthest_2: Option<(f64, usize)> = None;
+        for (lo, hi, seam_idx) in spans {
+            if let Some((end1, owner1)) = furthest_1 {
+                if owner1 != seam_idx {
+                    if lo < end1.min(hi) - SEAM_OVERLAP_EPS {
+                        multi_layer_seams.insert(seam_idx);
+                        multi_layer_seams.insert(owner1);
+                    }
+                } else if let Some((end2, owner2)) = furthest_2
+                    && lo < end2.min(hi) - SEAM_OVERLAP_EPS
+                {
+                    multi_layer_seams.insert(seam_idx);
+                    multi_layer_seams.insert(owner2);
+                }
+            }
+            match furthest_1 {
+                None => furthest_1 = Some((hi, seam_idx)),
+                Some((end1, owner1)) if owner1 == seam_idx => {
+                    if hi > end1 {
+                        furthest_1 = Some((hi, seam_idx));
+                    }
+                }
+                Some((end1, owner1)) => {
+                    if hi > end1 {
+                        furthest_2 = Some((end1, owner1));
+                        furthest_1 = Some((hi, seam_idx));
+                    } else if furthest_2.is_none_or(|(end2, _)| hi > end2) {
+                        furthest_2 = Some((hi, seam_idx));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut multi_layer_panels = BTreeSet::<usize>::new();
+    for &seam_idx in &multi_layer_seams {
+        for r in seams[seam_idx].references() {
+            if let Some(&p_idx) = panel_id_to_idx.get(r.panel.as_str()) {
+                multi_layer_panels.insert(p_idx);
+            }
+        }
+    }
+    if multi_layer_panels.len() < 2 {
+        return;
+    }
+
+    // Compute garment 3D bounding-box centroid across all panels (world-space sampled contours).
+    let mut bbox_min = DVec3::splat(f64::INFINITY);
+    let mut bbox_max = DVec3::splat(f64::NEG_INFINITY);
+    for bp in built_panels.iter() {
+        for &uv in &bp.sampled_uv {
+            let w = bp.panel.placement.transform(DVec3::new(uv.x, -uv.y, 0.0));
+            bbox_min = bbox_min.min(w);
+            bbox_max = bbox_max.max(w);
+        }
+    }
+    let c_garment_bbox = 0.5 * (bbox_min + bbox_max);
+
+    // Step 2: Build plane geometry strictly for candidate panels in `multi_layer_panels`.
+    let candidates: Vec<usize> = multi_layer_panels.into_iter().collect();
+    let mut geoms: BTreeMap<usize, PanelPlaneGeom> = BTreeMap::new();
+    for &p_idx in &candidates {
+        let bp = &built_panels[p_idx];
+        let normal = (bp.panel.placement.rotation() * DVec3::Z).normalize_or_zero();
+        let world_pts: Vec<DVec3> = bp
+            .sampled_uv
+            .iter()
+            .map(|&uv| bp.panel.placement.transform(DVec3::new(uv.x, -uv.y, 0.0)))
+            .collect();
+        let c_uv = polygon_centroid_2d(&bp.sampled_uv);
+        let centroid = bp
+            .panel
+            .placement
+            .transform(DVec3::new(c_uv.x, -c_uv.y, 0.0));
+        geoms.insert(
+            p_idx,
+            PanelPlaneGeom {
+                normal,
+                world_pts,
+                centroid,
+            },
+        );
+    }
+
+    // Build undirected positive-area coplanar overlap graph G_ov over `candidates`.
+    let mut adj: BTreeMap<usize, BTreeSet<usize>> =
+        candidates.iter().map(|&p| (p, BTreeSet::new())).collect();
+    for i in 0..candidates.len() {
+        let p = candidates[i];
+        let gp = &geoms[&p];
+        if gp.normal.length_squared() < 0.5 {
+            continue;
+        }
+        for &q in &candidates[(i + 1)..] {
+            let gq = &geoms[&q];
+            if gq.normal.length_squared() < 0.5 {
+                continue;
+            }
+            if gp.normal.dot(gq.normal).abs() < COPLANAR_PARALLEL_DOT {
+                continue;
+            }
+            let plane_sep = 0.5
+                * (gp.normal.dot(gq.centroid - gp.centroid).abs()
+                    + gq.normal.dot(gp.centroid - gq.centroid).abs());
+            if plane_sep >= step_m {
+                continue;
+            }
+            if coplanar_overlap_exceeds_min_area(
+                &gp.world_pts,
+                &gq.world_pts,
+                gp.normal,
+                gp.centroid,
+                COPLANAR_OVERLAP_AREA_MIN_M2,
+            ) {
+                adj.entry(p).or_default().insert(q);
+                adj.entry(q).or_default().insert(p);
+            }
+        }
+    }
+
+    // Count sewn degree per panel (number of distinct seams referencing that panel).
+    let mut sewn_degree = vec![0usize; built_panels.len()];
+    for seam in seams {
+        let mut touched = BTreeSet::<usize>::new();
+        for r in seam.references() {
+            if let Some(&p_idx) = panel_id_to_idx.get(r.panel.as_str()) {
+                touched.insert(p_idx);
+            }
+        }
+        for p_idx in touched {
+            sewn_degree[p_idx] += 1;
+        }
+    }
+
+    // Step 3: Connected components of G_ov -> deterministic ordering, outward n_ref with
+    // `n_first` fallback, and greedy graph coloring persisted into `Panel.placement.translation`.
+    let mut visited = BTreeSet::<usize>::new();
+    for &start in &candidates {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            if let Some(neighbors) = adj.get(&u) {
+                for &v in neighbors {
+                    if visited.insert(v) {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        if comp.len() < 2 {
+            continue;
+        }
+        comp.sort_by_key(|&p| (Reverse(sewn_degree[p]), p));
+
+        let n_first = geoms[&comp[0]].normal;
+        let c_cluster = comp
+            .iter()
+            .map(|&p| geoms[&p].centroid)
+            .fold(DVec3::ZERO, |acc, c| acc + c)
+            / (comp.len() as f64);
+        let signed_dist = n_first.dot(c_cluster - c_garment_bbox);
+        let n_ref = if signed_dist < -COPLANAR_OUTWARD_EPS_M {
+            -n_first
+        } else {
+            n_first
+        };
+
+        let mut color = BTreeMap::<usize, usize>::new();
+        for &p in &comp {
+            let used: BTreeSet<usize> = adj[&p]
+                .iter()
+                .filter_map(|q| color.get(q).copied())
+                .collect();
+            let mut c = 0usize;
+            while used.contains(&c) {
+                c += 1;
+            }
+            color.insert(p, c);
+        }
+
+        for &p in &comp {
+            let c = color[&p];
+            if c > 0 {
+                built_panels[p].panel.placement.translation += n_ref * (c as f64 * step_m);
+            }
+        }
+    }
+}
+
+fn plane_basis(n: DVec3) -> (DVec3, DVec3) {
+    let ref_axis = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+    let e1 = n.cross(ref_axis).normalize();
+    let e2 = n.cross(e1).normalize();
+    (e1, e2)
+}
+
+fn signed_area_2d(pts: &[DVec2]) -> f64 {
+    let m = pts.len();
+    if m < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..m {
+        let a = pts[i];
+        let b = pts[(i + 1) % m];
+        sum += a.perp_dot(b);
+    }
+    0.5 * sum
+}
+
+fn polygon_centroid_2d(pts: &[DVec2]) -> DVec2 {
+    let m = pts.len();
+    if m == 0 {
+        return DVec2::ZERO;
+    }
+    let mut area2 = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for i in 0..m {
+        let a = pts[i];
+        let b = pts[(i + 1) % m];
+        let cross = a.perp_dot(b);
+        area2 += cross;
+        cx += (a.x + b.x) * cross;
+        cy += (a.y + b.y) * cross;
+    }
+    if area2.abs() > 1e-16 {
+        DVec2::new(cx / (3.0 * area2), cy / (3.0 * area2))
+    } else {
+        pts.iter().copied().fold(DVec2::ZERO, |acc, p| acc + p) / (m as f64)
+    }
+}
+
+fn clean_ccw_polygon_2d(mut pts: Vec<DVec2>) -> Vec<DVec2> {
+    // Drop consecutive near-duplicate vertices.
+    let mut dedup: Vec<DVec2> = Vec::with_capacity(pts.len());
+    for p in pts.drain(..) {
+        if dedup
+            .last()
+            .is_none_or(|&prev| prev.distance_squared(p) > 1e-24)
+        {
+            dedup.push(p);
+        }
+    }
+    while dedup.len() > 1 && dedup[0].distance_squared(*dedup.last().unwrap_or(&dedup[0])) <= 1e-24
+    {
+        dedup.pop();
+    }
+    if dedup.len() < 3 {
+        return Vec::new();
+    }
+    let area = signed_area_2d(&dedup);
+    if area.abs() <= 1e-16 {
+        return Vec::new();
+    }
+    if area < 0.0 {
+        dedup.reverse();
+    }
+    // Remove strictly straight-through 180-degree collinear vertices along straight boundaries.
+    let mut changed = true;
+    while changed && dedup.len() > 3 {
+        changed = false;
+        let len = dedup.len();
+        for i in 0..len {
+            let prev = dedup[(i + len - 1) % len];
+            let curr = dedup[i];
+            let next = dedup[(i + 1) % len];
+            let d1 = curr - prev;
+            let d2 = next - curr;
+            let l1 = d1.length();
+            let l2 = d2.length();
+            if l1 > 0.0 && l2 > 0.0 && d1.perp_dot(d2).abs() <= 1e-12 * l1 * l2 && d1.dot(d2) > 0.0
+            {
+                dedup.remove(i);
+                changed = true;
+                break;
+            }
+        }
+    }
+    dedup
+}
+
+fn point_in_ccw_triangle(p: DVec2, a: DVec2, b: DVec2, c: DVec2, tol: f64) -> bool {
+    let c0 = (b - a).perp_dot(p - a);
+    let c1 = (c - b).perp_dot(p - b);
+    let c2 = (a - c).perp_dot(p - c);
+    c0 >= -tol && c1 >= -tol && c2 >= -tol
+}
+
+/// Exact ear-clipping triangulation of a cleaned simple CCW 2D polygon (including
+/// non-convex contours).
+fn triangulate_simple_ccw_2d(poly: &[DVec2]) -> Vec<[DVec2; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![[poly[0], poly[1], poly[2]]];
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::with_capacity(n - 2);
+    let mut scale_sq = 0.0_f64;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        scale_sq = scale_sq.max(a.distance_squared(b));
+    }
+    let area_tol = 1e-14 * scale_sq.max(1e-12);
+
+    while idx.len() > 3 {
+        let m = idx.len();
+        let mut ear_pos = None;
+
+        // Pass 1: strict convex ear with zero other vertices inside or on its boundary.
+        for i in 0..m {
+            let ip = idx[(i + m - 1) % m];
+            let ic = idx[i];
+            let inx = idx[(i + 1) % m];
+            let (a, b, c) = (poly[ip], poly[ic], poly[inx]);
+            let cross = (b - a).perp_dot(c - a);
+            if cross <= area_tol {
+                continue;
+            }
+            let mut blocked = false;
+            for (j, &ij) in idx.iter().enumerate() {
+                if j == (i + m - 1) % m || j == i || j == (i + 1) % m {
+                    continue;
+                }
+                let q = poly[ij];
+                if q.distance_squared(a) <= 1e-24
+                    || q.distance_squared(b) <= 1e-24
+                    || q.distance_squared(c) <= 1e-24
+                {
+                    continue;
+                }
+                if point_in_ccw_triangle(q, a, b, c, area_tol) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                ear_pos = Some(i);
+                break;
+            }
+        }
+
+        // Pass 2: relaxed fallback (strictly interior check) if numerical degeneracy prevents Pass 1.
+        if ear_pos.is_none() {
+            let mut best: Option<(usize, f64)> = None;
+            for i in 0..m {
+                let ip = idx[(i + m - 1) % m];
+                let ic = idx[i];
+                let inx = idx[(i + 1) % m];
+                let (a, b, c) = (poly[ip], poly[ic], poly[inx]);
+                let cross = (b - a).perp_dot(c - a);
+                if cross <= 0.0 {
+                    continue;
+                }
+                let mut blocked = false;
+                for (j, &ij) in idx.iter().enumerate() {
+                    if j == (i + m - 1) % m || j == i || j == (i + 1) % m {
+                        continue;
+                    }
+                    if point_in_ccw_triangle(poly[ij], a, b, c, -area_tol) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if !blocked && best.is_none_or(|(_, bc)| cross > bc) {
+                    best = Some((i, cross));
+                }
+            }
+            ear_pos = best.map(|(i, _)| i);
+        }
+
+        // Pass 3: guaranteed termination fallback (largest positive cross).
+        let chosen = ear_pos.unwrap_or_else(|| {
+            (0..m)
+                .max_by(|&i, &j| {
+                    let ci = (poly[idx[i]] - poly[idx[(i + m - 1) % m]])
+                        .perp_dot(poly[idx[(i + 1) % m]] - poly[idx[(i + m - 1) % m]]);
+                    let cj = (poly[idx[j]] - poly[idx[(j + m - 1) % m]])
+                        .perp_dot(poly[idx[(j + 1) % m]] - poly[idx[(j + m - 1) % m]]);
+                    ci.total_cmp(&cj)
+                })
+                .unwrap_or(0)
+        });
+
+        let ip = idx[(chosen + m - 1) % m];
+        let ic = idx[chosen];
+        let inx = idx[(chosen + 1) % m];
+        let (a, b, c) = (poly[ip], poly[ic], poly[inx]);
+        if (b - a).perp_dot(c - a) > 1e-18 {
+            tris.push([a, b, c]);
+        }
+        idx.remove(chosen);
+    }
+
+    let (a, b, c) = (poly[idx[0]], poly[idx[1]], poly[idx[2]]);
+    if (b - a).perp_dot(c - a) > 1e-18 {
+        tris.push([a, b, c]);
+    }
+    tris
+}
+
+fn aabb_2d(pts: &[DVec2]) -> (DVec2, DVec2) {
+    let mut lo = DVec2::splat(f64::INFINITY);
+    let mut hi = DVec2::splat(f64::NEG_INFINITY);
+    for &p in pts {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    (lo, hi)
+}
+
+/// Exact intersection area of two CCW 2D triangles via Sutherland–Hodgman clipping.
+fn tri_tri_intersection_area_2d(t1: [DVec2; 3], t2: [DVec2; 3]) -> f64 {
+    let (lo1, hi1) = aabb_2d(&t1);
+    let (lo2, hi2) = aabb_2d(&t2);
+    if hi1.x <= lo2.x || hi2.x <= lo1.x || hi1.y <= lo2.y || hi2.y <= lo1.y {
+        return 0.0;
+    }
+    let mut poly = [DVec2::ZERO; 8];
+    let mut next = [DVec2::ZERO; 8];
+    poly[0] = t1[0];
+    poly[1] = t1[1];
+    poly[2] = t1[2];
+    let mut len = 3usize;
+
+    for e in 0..3 {
+        let e0 = t2[e];
+        let e1 = t2[(e + 1) % 3];
+        let edge = e1 - e0;
+        let mut out_len = 0usize;
+        for i in 0..len {
+            let a = poly[i];
+            let b = poly[(i + 1) % len];
+            let da = edge.perp_dot(a - e0);
+            let db = edge.perp_dot(b - e0);
+            let a_in = da >= 0.0;
+            let b_in = db >= 0.0;
+            if a_in {
+                next[out_len] = a;
+                out_len += 1;
+            }
+            if a_in != b_in {
+                let denom = da - db;
+                if denom.abs() > 0.0 {
+                    let t = (da / denom).clamp(0.0, 1.0);
+                    next[out_len] = a + (b - a) * t;
+                    out_len += 1;
+                }
+            }
+        }
+        if out_len < 3 {
+            return 0.0;
+        }
+        poly[..out_len].copy_from_slice(&next[..out_len]);
+        len = out_len;
+    }
+    signed_area_2d(&poly[..len]).abs()
+}
+
+/// Returns `true` iff projecting `w_p` and `w_q` onto the plane `(origin, normal)` yields
+/// an exact 2D polygon intersection area strictly greater than `min_area_m2`.
+fn coplanar_overlap_exceeds_min_area(
+    w_p: &[DVec3],
+    w_q: &[DVec3],
+    normal: DVec3,
+    origin: DVec3,
+    min_area_m2: f64,
+) -> bool {
+    let (e1, e2) = plane_basis(normal);
+    let project = |pts: &[DVec3]| -> Vec<DVec2> {
+        pts.iter()
+            .map(|&p| {
+                let d = p - origin;
+                DVec2::new(d.dot(e1), d.dot(e2))
+            })
+            .collect()
+    };
+    let poly_p = clean_ccw_polygon_2d(project(w_p));
+    let poly_q = clean_ccw_polygon_2d(project(w_q));
+    if poly_p.len() < 3 || poly_q.len() < 3 {
+        return false;
+    }
+    let (lo_p, hi_p) = aabb_2d(&poly_p);
+    let (lo_q, hi_q) = aabb_2d(&poly_q);
+    let dx = hi_p.x.min(hi_q.x) - lo_p.x.max(lo_q.x);
+    let dy = hi_p.y.min(hi_q.y) - lo_p.y.max(lo_q.y);
+    if dx <= 0.0 || dy <= 0.0 || dx * dy <= min_area_m2 {
+        return false;
+    }
+    let tris_p = triangulate_simple_ccw_2d(&poly_p);
+    let tris_q = triangulate_simple_ccw_2d(&poly_q);
+    let mut area = 0.0;
+    for &tp in &tris_p {
+        for &tq in &tris_q {
+            area += tri_tri_intersection_area_2d(tp, tq);
+            if area > min_area_m2 {
+                return true;
+            }
+        }
+    }
+    area > min_area_m2
 }

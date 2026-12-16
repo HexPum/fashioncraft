@@ -1704,8 +1704,9 @@ fn compute_weld_pairs_for_seams(
     eps_alpha: &BTreeMap<(usize, usize), f64>,
     cuts: &BTreeMap<(usize, usize), Vec<f64>>,
     closed_multilayer_subs: &BTreeSet<((usize, usize), usize)>,
+    torn_multilayer_seams: &BTreeSet<usize>,
 ) -> Vec<Option<Vec<StitchGuide>>> {
-    if closed_multilayer_subs.is_empty() {
+    if closed_multilayer_subs.is_empty() && torn_multilayer_seams.is_empty() {
         return vec![None; seams.len()];
     }
 
@@ -1769,7 +1770,7 @@ fn compute_weld_pairs_for_seams(
     let mut out = Vec::with_capacity(seams.len());
     for (seam_pos, seam) in seams.iter().enumerate() {
         let mut raw = std::mem::take(&mut raw_spans_by_pos[seam_pos]);
-        if raw.is_empty() {
+        if raw.is_empty() && !torn_multilayer_seams.contains(&seam.seam_idx) {
             out.push(None);
             continue;
         }
@@ -1940,9 +1941,15 @@ pub(crate) fn compute_exclusions_and_welding(
     let mut raw_1d_pairs: Vec<[usize; 2]> = Vec::new();
     let mut candidate_vertices: HashSet<usize> = HashSet::new();
     let mut closed_multilayer_subs: BTreeSet<((usize, usize), usize)> = BTreeSet::new();
+    let mut torn_multilayer_seams: BTreeSet<usize> = BTreeSet::new();
     let mut redundant_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
 
     if !overlapping_edges.is_empty() {
+        let torn_seam_idxs: BTreeSet<usize> = seams
+            .iter()
+            .filter(|s| !s.torn.is_empty())
+            .map(|s| s.seam_idx)
+            .collect();
         let comps_all = build_1d_components(links, eps_alpha, edge_canon_key, &corefined, false);
         let is_qualifying_1d = |comp: &Component1d| {
             comp.sub_edges.len() >= 3 || comp.sub_link_counts.iter().any(|&c| c >= 2)
@@ -1962,6 +1969,11 @@ pub(crate) fn compute_exclusions_and_welding(
                 .any(|(&e, &j)| non_sliver_all.contains(&(e, j)));
             if !is_qualifying_1d(comp) || !comp_non_sliver {
                 continue;
+            }
+            for &(s_idx, _, _) in &comp.participants {
+                if torn_seam_idxs.contains(&s_idx) {
+                    torn_multilayer_seams.insert(s_idx);
+                }
             }
             for (&edge, &[c0, c1]) in comp.sub_edges.iter().zip(&comp.sub_spans) {
                 scope_ii_points.insert(point_key(edge, c0, &corefined.cuts, eps_alpha));
@@ -2201,6 +2213,7 @@ pub(crate) fn compute_exclusions_and_welding(
         eps_alpha,
         &corefined.cuts,
         &closed_multilayer_subs,
+        &torn_multilayer_seams,
     );
 
     ExclusionsAndWelding {

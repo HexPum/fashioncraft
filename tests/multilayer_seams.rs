@@ -5228,7 +5228,10 @@ fn hostile_09_torn_third_layer_uf_all_vs_uf_closed_and_ogc_continuity() {
         let c = t.compile().unwrap();
         assert_global_exclusion_invariants("hostile_09a_full", &c);
         assert_eq!(c.seams[0].weld_pairs, None);
-        assert_eq!(c.seams[1].weld_pairs, None);
+        // loop_in is 100% torn over a multi-layer overlap: its weld_pairs must be Some([])
+        // so its isolated torn endpoints (s=0.0, s=1.0 in raw `pairs`) never pinch belt_loop
+        // onto the welded 2-layer side seam.
+        assert_eq!(c.seams[1].weld_pairs, Some(vec![]));
         let back_r = panel_range(&c, "back");
         let loop_r = panel_range(&c, "belt_loop");
         assert!(
