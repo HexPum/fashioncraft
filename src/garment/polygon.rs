@@ -392,7 +392,13 @@ impl PolygonPattern {
             let dm = DMat2::from_cols(rest[1] - rest[0], rest[2] - rest[0]);
             let area = dm.determinant() * 0.5;
             if area <= 1e-14 {
-                return Err("Degenerate polygon triangle".into());
+                let verts = BTreeSet::from(vertices);
+                return Err(meshing::format_degenerate_triangle_error(
+                    &verts,
+                    vertices,
+                    &mesh.uv,
+                    boundaries.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+                ));
             }
             for i in vertices {
                 mesh.rest_area[i] += area / 3.0;

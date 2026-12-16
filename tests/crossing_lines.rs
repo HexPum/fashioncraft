@@ -5420,5 +5420,86 @@ fn arrangement_slit_and_narrow_slot_hole_do_not_refine_empty_space() {
     );
 }
 
+#[test]
+fn legacy_fallback_near_outline_rounding_point_does_not_panic_spade() {
+    let poly: PolygonPattern = serde_json::from_str(
+        r#"{"points": [[0.009768151027767616, 0.1613648095684813], [-0.17340991738952244, 0.10560508341223446], [-0.13795693444935916, -0.02415955815842538], [-0.16664118135131134, -0.14314799402119563], [0.034915180283403936, -0.13538085316509474], [0.12148370863705303, -0.13847852874844915], [0.14114148461839301, 0.024415966490346663], [0.10229236221711432, 0.15853823987250779]], "edges": ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7"], "subdivisions": 0, "meshing": {"target_edge_m": 0.025, "anisotropy": 1.0, "axis_degrees": 0.0, "min_angle_degrees": 25.0, "max_vertices": 20000}, "lines": [{"id": "L0", "points": [[-0.16347930736419705, -0.13003185953079335], [-0.005820865569519076, 0.016231091035554552]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}]}"#,
+    )
+    .expect("item 1 polygon json parses");
+
+    // 1. validate_geometry
+    let outer = poly
+        .validate_geometry()
+        .expect("validate_geometry must succeed without panicking");
+    // 2. grading::apply::check
+    fashioncraft::garment::grading::apply::check(&poly)
+        .expect("grading::apply::check must succeed without panicking");
+    // 3. meshing::triangulate_domain
+    let contour = meshing::triangulate_domain(
+        &outer,
+        &poly.edges,
+        &poly.holes,
+        &poly.lines,
+        &poly.meshing_settings(),
+    )
+    .expect("triangulate_domain must fall back to arrangement without panicking");
+    assert!(!contour.faces.is_empty());
+    assert!(contour.boundaries.get("L0").is_some_and(|c| c.len() >= 2));
+
+    // 4. PolygonPattern::build (plus manifold, area, and OGC sanity)
+    let built = poly
+        .build(&Material::default())
+        .expect("build must fall back to arrangement without panicking");
+    assert_manifold_and_ccw(&built.mesh);
+    let total_area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+    let expected_area = fashioncraft::garment::domain::area(&outer);
+    assert!(
+        (total_area - expected_area).abs() < 1e-10,
+        "area mismatch: {total_area} vs {expected_area}"
+    );
+    assert!(built.boundaries.get("L0").is_some_and(|c| c.len() >= 2));
+    let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+    let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+    OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+        .expect("OgcWorld::new accepts arrangement fallback mesh");
+}
+
+#[test]
+fn degenerate_triangle_error_names_incident_lines() {
+    let poly: PolygonPattern = serde_json::from_str(
+        r#"{"points": [[0.10096479774108946, -0.11660887746695513], [0.1121623964498919, 0.07560455428372065], [-0.04112350452746238, 0.1877426080633806], [-0.17208811861032428, -0.004922261973849216], [-0.073742032687786, -0.13057524224193245]], "edges": ["e0", "e1", "e2", "e3", "e4"], "subdivisions": 0, "meshing": {"target_edge_m": 0.025, "anisotropy": 1.0, "axis_degrees": 0.0, "min_angle_degrees": 25.0, "max_vertices": 20000}, "lines": [{"id": "L1", "points": [[-0.0031352982662383737, 0.009724064545985534], [-0.12494782470414746, 0.0644268416947492]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}, {"id": "L2", "points": [[-0.02874672895683927, 0.06107369927092588], [-0.028609437240985816, 0.015763630871715336]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}, {"id": "L3", "points": [[-0.10364256888463874, 0.09576946330533534], [-0.007946462014180925, 0.0006109586121301085]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}]}"#,
+    )
+    .expect("item 2 polygon json parses");
+
+    let build_err = poly
+        .build(&Material::default())
+        .err()
+        .expect("near-concurrent triple crossing must refuse degenerate triangle");
+    assert!(
+        build_err.contains("Degenerate polygon triangle"),
+        "unexpected error: {build_err}"
+    );
+    let named_lines = ["L1", "L2", "L3"]
+        .into_iter()
+        .filter(|name| build_err.contains(name))
+        .count();
+    assert!(
+        named_lines >= 2,
+        "degenerate triangle error must name the incident lines (got {build_err})"
+    );
+
+    let outer = poly.outer_points().expect("outer_points");
+    let tri_err = meshing::triangulate_domain(
+        &outer,
+        &poly.edges,
+        &poly.holes,
+        &poly.lines,
+        &poly.meshing_settings(),
+    )
+    .err()
+    .expect("triangulate_domain must also refuse degenerate triangle");
+    assert_eq!(tri_err, build_err);
+}
+
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;

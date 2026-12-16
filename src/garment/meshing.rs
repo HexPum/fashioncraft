@@ -442,13 +442,41 @@ pub fn triangulate_domain(
     triangulate_validated(points, names, holes, lines, settings, domain)
 }
 
+fn collect_degenerate_material_vertices(
+    mesh: &TriangulatedContour,
+    check_ogc: bool,
+) -> Option<(BTreeSet<usize>, [usize; 3])> {
+    let mut first = None;
+    let mut verts = BTreeSet::new();
+    for &tri in &mesh.faces {
+        let [a, b, c] = tri;
+        let pa = mesh.uv[a];
+        let pb = mesh.uv[b];
+        let pc = mesh.uv[c];
+        let area = (pb - pa).perp_dot(pc - pa) * 0.5;
+        if area <= 1e-14
+            || (check_ogc
+                && crate::ogc::initial_face_is_degenerate(
+                    pa.extend(0.0),
+                    pb.extend(0.0),
+                    pc.extend(0.0),
+                ))
+        {
+            if first.is_none() {
+                first = Some(tri);
+            }
+            verts.extend(tri);
+        }
+    }
+    first.map(|tri| (verts, tri))
+}
+
 fn has_legacy_degenerate_triangle(mesh: &TriangulatedContour) -> bool {
     mesh.faces.iter().any(|&[a, b, c]| {
         let pa = mesh.uv[a];
         let pb = mesh.uv[b];
         let pc = mesh.uv[c];
-        let area = (pb - pa).perp_dot(pc - pa) * 0.5;
-        area <= 1e-14
+        (pb - pa).perp_dot(pc - pa) * 0.5 <= 1e-14
     })
 }
 
@@ -461,8 +489,48 @@ fn has_ogc_degenerate_triangle(mesh: &TriangulatedContour) -> bool {
     })
 }
 
-fn has_degenerate_material_triangle(mesh: &TriangulatedContour) -> bool {
-    has_legacy_degenerate_triangle(mesh) || has_ogc_degenerate_triangle(mesh)
+/// Format a degenerate-triangle refusal naming the incident semantic lines or boundaries.
+pub(crate) fn format_degenerate_triangle_error<'a>(
+    verts: &BTreeSet<usize>,
+    fallback_tri: [usize; 3],
+    uv: &[DVec2],
+    named_chains: impl Iterator<Item = (&'a str, &'a [usize])>,
+) -> String {
+    let mut names: BTreeSet<&'a str> = BTreeSet::new();
+    for (name, chain) in named_chains {
+        if chain.iter().any(|v| verts.contains(v)) {
+            names.insert(name);
+        }
+    }
+    if !names.is_empty() {
+        let list = names
+            .into_iter()
+            .map(|n| format!("'{n}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("Degenerate polygon triangle near {list}");
+    }
+    let c = (uv[fallback_tri[0]] + uv[fallback_tri[1]] + uv[fallback_tri[2]]) / 3.0;
+    format!("Degenerate polygon triangle at ({:.4}, {:.4}) m", c.x, c.y)
+}
+
+/// Faces outside the single simple outer constraint loop of a boundary-only legacy CDT,
+/// matching Spade's `exclude_outer_faces(true)` peel from the convex hull.
+fn legacy_outer_faces(cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>) -> BTreeSet<usize> {
+    let mut outer = BTreeSet::new();
+    let mut stack: Vec<_> = cdt.convex_hull().map(|e| e.rev()).collect();
+    while let Some(edge) = stack.pop() {
+        if edge.is_constraint_edge() {
+            continue;
+        }
+        if let Some(inner) = edge.face().as_inner()
+            && outer.insert(inner.index())
+        {
+            stack.push(edge.prev().rev());
+            stack.push(edge.next().rev());
+        }
+    }
+    outer
 }
 
 pub(crate) fn triangulate_validated(
@@ -494,8 +562,16 @@ pub(crate) fn triangulate_validated_with_ogc_fallback(
     match validated {
         ValidatedDomain::LegacyDisjoint => {
             let mesh = triangulate_domain_legacy(points, names, holes, lines, settings)?;
-            if has_legacy_degenerate_triangle(&mesh) {
-                return Err("Degenerate polygon triangle".into());
+            if let Some((verts, tri)) = collect_degenerate_material_vertices(&mesh, false) {
+                return Err(format_degenerate_triangle_error(
+                    &verts,
+                    tri,
+                    &mesh.uv,
+                    mesh.boundaries
+                        .iter()
+                        .filter(|(k, _)| !k.starts_with("@part_"))
+                        .map(|(k, v)| (k.as_str(), v.as_slice())),
+                ));
             }
             Ok((mesh, false))
         }
@@ -841,12 +917,23 @@ fn mul_norm2_exact(e: &[f64], pt: Point2<f64>, sign: f64) -> Vec<f64> {
 
 /// Exact sign of the 4x4 lifted in-circle determinant for CCW `(v1, v2, v3)` using
 /// non-overlapping IEEE-754 floating-point expansions (Shewchuk 1997).
+///
+/// Precondition: every input coordinate must lie in Spade's valid domain (`0.0` or
+/// `|x| in [2^-142, 2^201]`, i.e., `spade::validate_vertex(&pt).is_ok()`), which
+/// `refine_arrangement_material` guarantees via `spade::mitigate_underflow` and
+/// `spade::validate_vertex`. Outside that range, subnormal rescaling can overflow.
 fn in_circumcircle_ccw_exact(
     mut v1: Point2<f64>,
     mut v2: Point2<f64>,
     mut v3: Point2<f64>,
     mut p: Point2<f64>,
 ) -> bool {
+    for pt in [v1, v2, v3, p] {
+        debug_assert!(
+            spade::validate_vertex(&pt).is_ok(),
+            "in_circumcircle_ccw_exact requires Spade-valid coordinates [2^-142, 2^201] or 0.0: {pt:?}"
+        );
+    }
     let max_abs = [v1.x, v1.y, v2.x, v2.y, v3.x, v3.y, p.x, p.y]
         .into_iter()
         .map(f64::abs)
@@ -875,7 +962,18 @@ fn in_circumcircle_ccw_exact(
 /// Adaptive-precision in-circle predicate for CCW triangle `(v1, v2, v3)`: returns `true` iff `p`
 /// lies strictly inside the circumcircle of `(v1, v2, v3)`. Uses a fast `f64` filter with
 /// Shewchuk's error bound and falls back to exact expansion arithmetic near co-circularity.
+///
+/// Precondition: every input coordinate must lie in Spade's valid domain (`0.0` or
+/// `|x| in [2^-142, 2^201]`, i.e., `spade::validate_vertex(&pt).is_ok()`), which
+/// `refine_arrangement_material` guarantees via `spade::mitigate_underflow` and
+/// `spade::validate_vertex`. Outside that range, degree-4 error-bound products can underflow.
 fn in_circumcircle_ccw(v1: Point2<f64>, v2: Point2<f64>, v3: Point2<f64>, p: Point2<f64>) -> bool {
+    for pt in [v1, v2, v3, p] {
+        debug_assert!(
+            spade::validate_vertex(&pt).is_ok(),
+            "in_circumcircle_ccw requires Spade-valid coordinates [2^-142, 2^201] or 0.0: {pt:?}"
+        );
+    }
     let ax = v1.x - p.x;
     let ay = v1.y - p.y;
     let bx = v2.x - p.x;
@@ -1145,8 +1243,8 @@ impl<'a> SlabPolygon<'a> {
 
     fn new(poly: &'a [DVec2], bb: (DVec2, DVec2)) -> Self {
         let span = bb.1.y - bb.0.y;
-        let slabs = if poly.len() > 32 && span > 0.0 && span.is_finite() {
-            let inv_h = Self::SLAB_COUNT as f64 / span;
+        let inv_h = Self::SLAB_COUNT as f64 / span;
+        let slabs = if poly.len() > 32 && span > 0.0 && span.is_finite() && inv_h.is_finite() {
             let mut buckets = vec![Vec::new(); Self::SLAB_COUNT];
             let max_idx = (Self::SLAB_COUNT - 1) as isize;
             for i in 0..poly.len() {
@@ -1821,8 +1919,18 @@ fn triangulate_arrangement(
         boundaries,
         junction_vertices,
     };
-    if has_degenerate_material_triangle(&contour) {
-        return Err("Degenerate polygon triangle".into());
+    if let Some((verts, tri)) = collect_degenerate_material_vertices(&contour, true) {
+        return Err(format_degenerate_triangle_error(
+            &verts,
+            tri,
+            &contour.uv,
+            atomic_chains.iter().enumerate().flat_map(|(e_idx, chain)| {
+                arrangement.edges[e_idx]
+                    .provenance
+                    .iter()
+                    .map(move |&prov| (arrangement.semantic_name(prov), chain.as_slice()))
+            }),
+        ));
     }
     Ok(contour)
 }
@@ -1948,6 +2056,26 @@ pub(crate) fn triangulate_domain_legacy(
     let mut excluded = BTreeSet::new();
     let mut complete = false;
     for _ in 0..8 {
+        // Spade's `refine` computes each skinny face's circumcenter in plain `f64`
+        // (`1 / (2 * cross)`) without validating finiteness before `locate_with_hint`.
+        // When exact `orient2d` keeps a collinear-in-`f64` sliver face, `circumcenter()`
+        // returns non-finite/out-of-range coordinates and `locate_with_hint` spins until
+        // panicking. Reject it before calling `refine` so `LegacyDisjointWithFallback`
+        // hands off to the arrangement (or a clean `Err` is returned).
+        let pre_excluded = if legacy {
+            legacy_outer_faces(&cdt)
+        } else {
+            BTreeSet::new()
+        };
+        if cdt.inner_faces().any(|f| {
+            !pre_excluded.contains(&f.index())
+                && spade::validate_vertex(&spade::mitigate_underflow(f.circumcenter())).is_err()
+        }) {
+            return Err(
+                "Delaunay refinement cannot start on a degenerate initial triangulation face"
+                    .into(),
+            );
+        }
         let parameters = RefinementParameters::new()
             .exclude_outer_faces(legacy)
             .with_max_allowed_area(max_area)
@@ -2160,6 +2288,26 @@ mod tests {
                 );
                 assert_eq!(slab.winding_number(q), winding_number(q, &poly));
             }
+        }
+    }
+
+    #[test]
+    fn slab_polygon_subnormal_span_falls_back_without_overflow() {
+        let poly: Vec<DVec2> = (0..33)
+            .map(|i| {
+                let t = std::f64::consts::TAU * (i as f64) / 33.0;
+                DVec2::new(0.1 * t.cos(), 1e-310 * (1.0 + t.sin()))
+            })
+            .collect();
+        let bb = poly_aabb(&poly);
+        let slab = SlabPolygon::new(&poly, bb);
+        assert!(slab.slabs.is_none());
+        for q in [
+            DVec2::new(0.0, 1e-310),
+            DVec2::new(0.2, 1e-310),
+            DVec2::new(0.0, 0.0),
+        ] {
+            assert_eq!(slab.winding_number(q), winding_number(q, &poly));
         }
     }
 }
