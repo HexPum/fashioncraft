@@ -480,6 +480,11 @@ impl Atelier {
                             }
                         });
                     }
+                    if let Some(edge) = self.authoring.edge.clone()
+                        && ui.small_button(i18n::tr(ui_lang, "+ Add layer")).clicked()
+                    {
+                        self.begin_add_seam_layer(edge, at);
+                    }
                     ui.small(super::keymap::shown(i18n::tr(
                         ui_lang,
                         "Del removes the selected seam · Cmd+Z restores it",
@@ -702,21 +707,6 @@ impl Atelier {
             perspective_w,
             snap_corners.then_some(super::board::SNAP_POINT_PX),
         )
-    }
-
-    /// Whether `edge` references a closed internal shape on its panel.
-    fn is_closed_internal_line(&self, edge: &BoundaryRef) -> bool {
-        let Some(name) = edge.edge.as_deref() else {
-            return false;
-        };
-        self.project
-            .template
-            .panels
-            .iter()
-            .find(|p| p.id == edge.panel)
-            .and_then(|p| p.polygon.as_ref())
-            .and_then(|poly| poly.lines.iter().find(|l| l.id == name))
-            .is_some_and(|line| line.closed)
     }
 
     /// True if `pointer` on the 2D board lies within [`super::board::SNAP_POINT_PX`] of any
@@ -946,132 +936,41 @@ impl Atelier {
         }
     }
     pub(super) fn sewing_sides(&self) -> [Vec<BoundaryRef>; 2] {
-        if self.authoring.sewing.chain_mode {
-            self.authoring.sewing.sides.clone()
-        } else {
-            [
-                self.authoring.ends.first().cloned().into_iter().collect(),
-                self.authoring.ends.get(1).cloned().into_iter().collect(),
-            ]
-        }
-    }
-    /// Which way the two picked edges meet, as a person means it: a click near an end of each
-    /// edge joins those ends (as segment sewing does in other garment tools); clicks near the
-    /// middles join the ends that lie nearer each other in 3D. Without this a seam between a
-    /// piece and a mirrored one came out twisted, its start sewn to the other's end.
-    fn natural_direction(&self) -> bool {
-        if let [ta, tb] = self.authoring.ends_t[..]
-            && (ta - 0.5).abs() > 0.2
-            && (tb - 0.5).abs() > 0.2
-        {
-            return (ta < 0.5) != (tb < 0.5);
-        }
-        let [a, b] = self.sewing_sides();
-        let (Some(ca), Some(cb)) = (self.sewing_curve(&a, false), self.sewing_curve(&b, false))
-        else {
-            return self.authoring.reverse;
-        };
-        let x = &self.scene.state.x;
-        let at = |c: &fashioncraft::garment::seam::BoundaryCurve, t: f64| -> glam::DVec3 {
-            c.point(t)
-                .iter()
-                .filter_map(|(v, w)| x.get(*v).map(|p| *p * *w))
-                .sum()
-        };
-        let (a0, a1, b0, b1) = (at(&ca, 0.), at(&ca, 1.), at(&cb, 0.), at(&cb, 1.));
-        a0.distance(b1) + a1.distance(b0) < a0.distance(b0) + a1.distance(b1)
+        sewing_sides_in(&self.authoring)
     }
     pub(super) fn sewing_curve(
         &self,
         refs: &[BoundaryRef],
         reverse: bool,
     ) -> Option<BoundaryCurve> {
-        BoundaryCurve::concatenate(
-            refs.iter()
-                .map(|r| self.display_boundary(r, false))
-                .collect::<Option<Vec<_>>>()?,
-            reverse,
-        )
-        .ok()
+        sewing_curve_in(&self.project.template, &self.scene.garment, refs, reverse)
+    }
+    pub(super) fn begin_add_seam_layer(&mut self, edge: BoundaryRef, at: egui::Pos2) {
+        self.cancel_preview();
+        start_add_seam_layer(&mut self.authoring, edge, at);
     }
     pub(super) fn pick_sewing_boundary(
         &mut self,
-        mut edge: BoundaryRef,
+        edge: BoundaryRef,
         t: f64,
         pointer: egui::Pos2,
+        shift_held: bool,
     ) {
-        let ui_lang = self.prefs.language;
-        self.authoring.sewing.card = Some(pointer);
-        self.authoring.selection.seam_card = Some(pointer);
-        self.authoring.selection.seam = self
-            .project
-            .template
-            .seams
-            .iter()
-            .find(|s| {
-                s.references()
-                    .any(|r| same_edge(r, &edge) && t >= r.range[0] && t <= r.range[1])
-            })
-            .map(|s| s.id.clone());
-        if self.authoring.tool == Tool::Sew
-            && self.authoring.ends.is_empty()
-            && !self.authoring.sewing.chain_mode
-            && !self.authoring.sewing.partial
-            && self.authoring.selection.seam.is_some()
-        {
+        let cancel_preview = pick_sewing_boundary_in(
+            &self.project.template,
+            &self.scene.garment,
+            &self.scene.state.x,
+            &mut self.authoring,
+            &mut self.status,
+            self.prefs.language,
+            edge,
+            t,
+            pointer,
+            shift_held,
+        );
+        if cancel_preview {
             self.cancel_preview();
-            self.authoring.selected = Some(edge.panel.clone());
-            self.authoring.edge = Some(edge);
-            self.authoring.anchor = None;
-            self.authoring.board.selection.clear();
-            self.authoring.board.point_groups.clear();
-            self.authoring.board.selection_panel = None;
-            return;
         }
-        if self.authoring.tool == Tool::Sew && self.authoring.sewing.partial {
-            if let Some((start, s)) = self.authoring.sewing.start.take() {
-                if !same_edge(&start, &edge) {
-                    self.authoring.sewing.start = Some((edge, t));
-                    self.status =
-                        i18n::tr(ui_lang, "Start moved to this boundary · click its end").into();
-                    return;
-                }
-                let closed_loop = self.is_closed_internal_line(&edge);
-                let Some((range, reversed)) = resolve_partial_range(s, t, closed_loop) else {
-                    self.status =
-                        i18n::tr(ui_lang, "Choose two different positions on the boundary").into();
-                    return;
-                };
-                edge.range = range;
-                edge.reversed = reversed;
-            } else {
-                self.authoring.sewing.start = Some((edge, t));
-                self.status = i18n::tr(
-                    ui_lang,
-                    "Partial sewing · click the other endpoint on this boundary",
-                )
-                .into();
-                return;
-            }
-        }
-        self.authoring.error = None;
-        self.select_boundary(edge);
-        // A partial range already runs the way its two clicks went: keep that direction.
-        if !self.authoring.sewing.chain_mode && !self.authoring.sewing.partial {
-            self.authoring
-                .ends_t
-                .truncate(self.authoring.ends.len().saturating_sub(1));
-            self.authoring.ends_t.push(t);
-            if self.authoring.ends.len() == 2 {
-                self.authoring.reverse = self.natural_direction();
-            }
-        }
-        self.status = if self.sewing_sides().iter().all(|s| !s.is_empty()) {
-            "Seam preview ready · click Sew beside the cursor or press Enter"
-        } else {
-            "First edge selected · click the second edge in either view"
-        }
-        .into();
     }
     /// Sewing › Auto sewing: sew the unsewn segments that pair up on the pieces as they are
     /// laid around the body; openings the body passes through stay open.
@@ -1363,37 +1262,237 @@ impl Atelier {
     }
     pub(super) fn commit_seam(&mut self) -> bool {
         let ui_lang = self.prefs.language;
-        let [a, b] = self.sewing_sides();
-        if a.is_empty() || b.is_empty() {
+        let Some(command) = build_commit_seam_command(
+            &self.project.template,
+            &self.scene.garment,
+            &mut self.authoring,
+            ui_lang,
+        ) else {
             return false;
-        }
-        let lengths = [&a, &b].map(|side| self.sewing_curve(side, false).map_or(0., |c| c.length));
-        if needs_easing(lengths) && !self.authoring.ease {
-            self.authoring.error = Some(
-                i18n::tr(ui_lang, "These edges have different lengths. Click Sew with easing to gather the longer side, or adjust the ranges.").into()
-            );
-            return false;
-        }
-        if self.edit(Command::SewChain {
-            seam: self.authoring.sewing.editing.clone(),
-            a,
-            b,
-            reverse: self.authoring.reverse,
-            ease: self.authoring.ease,
-        }) {
-            self.authoring.ends.clear();
-            self.authoring.sewing = Default::default();
-            self.authoring.selection.seam_card = None;
-            self.status = i18n::tr(
-                ui_lang,
-                "Seam created · pick two more edges, or press Space to simulate",
-            )
-            .into();
+        };
+        if self.edit(command) {
+            finish_commit_seam_in(&mut self.authoring, &mut self.status, ui_lang);
             true
         } else {
             false
         }
     }
+}
+
+pub(super) fn is_closed_internal_line_in(
+    template: &fashioncraft::garment::GarmentTemplate,
+    edge: &BoundaryRef,
+) -> bool {
+    let Some(name) = edge.edge.as_deref() else {
+        return false;
+    };
+    template
+        .panels
+        .iter()
+        .find(|p| p.id == edge.panel)
+        .and_then(|p| p.polygon.as_ref())
+        .and_then(|poly| poly.lines.iter().find(|l| l.id == name))
+        .is_some_and(|line| line.closed)
+}
+
+pub(super) fn sewing_sides_in(authoring: &AuthoringUi) -> [Vec<BoundaryRef>; 2] {
+    if authoring.sewing.chain_mode {
+        authoring.sewing.sides.clone()
+    } else {
+        [
+            authoring.ends.first().cloned().into_iter().collect(),
+            authoring.ends.get(1).cloned().into_iter().collect(),
+        ]
+    }
+}
+
+pub(super) fn sewing_curve_in(
+    template: &fashioncraft::garment::GarmentTemplate,
+    garment: &fashioncraft::garment::CompiledGarment,
+    refs: &[BoundaryRef],
+    reverse: bool,
+) -> Option<BoundaryCurve> {
+    BoundaryCurve::concatenate(
+        refs.iter()
+            .map(|r| super::seam_links::display_boundary_in(template, garment, r, false))
+            .collect::<Option<Vec<_>>>()?,
+        reverse,
+    )
+    .ok()
+}
+
+pub(super) fn natural_direction_in(
+    template: &fashioncraft::garment::GarmentTemplate,
+    garment: &fashioncraft::garment::CompiledGarment,
+    x: &[glam::DVec3],
+    authoring: &AuthoringUi,
+) -> bool {
+    if let [ta, tb] = authoring.ends_t[..]
+        && (ta - 0.5).abs() > 0.2
+        && (tb - 0.5).abs() > 0.2
+    {
+        return (ta < 0.5) != (tb < 0.5);
+    }
+    let [a, b] = sewing_sides_in(authoring);
+    let (Some(ca), Some(cb)) = (
+        sewing_curve_in(template, garment, &a, false),
+        sewing_curve_in(template, garment, &b, false),
+    ) else {
+        return authoring.reverse;
+    };
+    let at = |c: &fashioncraft::garment::seam::BoundaryCurve, t: f64| -> glam::DVec3 {
+        c.point(t)
+            .iter()
+            .filter_map(|(v, w)| x.get(*v).map(|p| *p * *w))
+            .sum()
+    };
+    let (a0, a1, b0, b1) = (at(&ca, 0.), at(&ca, 1.), at(&cb, 0.), at(&cb, 1.));
+    a0.distance(b1) + a1.distance(b0) < a0.distance(b0) + a1.distance(b1)
+}
+
+pub(super) fn start_add_seam_layer(authoring: &mut AuthoringUi, edge: BoundaryRef, at: egui::Pos2) {
+    authoring.tool = Tool::Sew;
+    authoring.ends.clear();
+    authoring.ends_t.clear();
+    authoring.sewing = Default::default();
+    authoring.selection.seam = None;
+    authoring.reverse = false;
+    authoring.ease = false;
+    authoring.error = None;
+    authoring.sewing.card = Some(at);
+    super::board::select_boundary_in(authoring, edge);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_sewing_boundary_in(
+    template: &fashioncraft::garment::GarmentTemplate,
+    garment: &fashioncraft::garment::CompiledGarment,
+    x: &[glam::DVec3],
+    authoring: &mut AuthoringUi,
+    status: &mut String,
+    ui_lang: i18n::Language,
+    mut edge: BoundaryRef,
+    t: f64,
+    pointer: egui::Pos2,
+    shift_held: bool,
+) -> bool {
+    authoring.sewing.card = Some(pointer);
+    authoring.selection.seam_card = Some(pointer);
+    let matches = super::board::seams_at_boundary(template, &edge, t);
+    authoring.selection.seam = if matches.len() == 1 {
+        Some(matches[0].clone())
+    } else {
+        None
+    };
+    if authoring.tool == Tool::Sew
+        && authoring.ends.is_empty()
+        && !authoring.sewing.chain_mode
+        && !authoring.sewing.partial
+        && !matches.is_empty()
+        && !shift_held
+    {
+        authoring.selection.panels.clear();
+        authoring.selected = Some(edge.panel.clone());
+        authoring.edge = Some(edge);
+        authoring.anchor = None;
+        authoring.board.selection.clear();
+        authoring.board.point_groups.clear();
+        authoring.board.selection_panel = None;
+        return true;
+    }
+    if authoring.tool == Tool::Sew && authoring.sewing.partial {
+        if let Some((start, s)) = authoring.sewing.start.take() {
+            if !same_edge(&start, &edge) {
+                authoring.sewing.start = Some((edge, t));
+                *status = i18n::tr(ui_lang, "Start moved to this boundary · click its end").into();
+                return false;
+            }
+            let closed_loop = is_closed_internal_line_in(template, &edge);
+            let Some((range, reversed)) = resolve_partial_range(s, t, closed_loop) else {
+                *status =
+                    i18n::tr(ui_lang, "Choose two different positions on the boundary").into();
+                return false;
+            };
+            edge.range = range;
+            edge.reversed = reversed;
+        } else {
+            authoring.sewing.start = Some((edge, t));
+            *status = i18n::tr(
+                ui_lang,
+                "Partial sewing · click the other endpoint on this boundary",
+            )
+            .into();
+            return false;
+        }
+    }
+    authoring.error = None;
+    super::board::select_boundary_in(authoring, edge);
+    if authoring.tool == Tool::Sew {
+        // A partial range already runs the way its two clicks went: keep that direction.
+        if !authoring.sewing.chain_mode && !authoring.sewing.partial {
+            authoring
+                .ends_t
+                .truncate(authoring.ends.len().saturating_sub(1));
+            authoring.ends_t.push(t);
+            if authoring.ends.len() == 2 {
+                authoring.reverse = natural_direction_in(template, garment, x, authoring);
+            }
+        }
+        *status = if sewing_sides_in(authoring).iter().all(|s| !s.is_empty()) {
+            "Seam preview ready · click Sew beside the cursor or press Enter"
+        } else {
+            "First edge selected · click the second edge in either view"
+        }
+        .into();
+    }
+    true
+}
+
+pub(super) fn build_commit_seam_command(
+    template: &fashioncraft::garment::GarmentTemplate,
+    garment: &fashioncraft::garment::CompiledGarment,
+    authoring: &mut AuthoringUi,
+    ui_lang: i18n::Language,
+) -> Option<Command> {
+    let [a, b] = sewing_sides_in(authoring);
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let lengths = [&a, &b]
+        .map(|side| sewing_curve_in(template, garment, side, false).map_or(0., |c| c.length));
+    if needs_easing(lengths) && !authoring.ease {
+        authoring.error = Some(
+            i18n::tr(
+                ui_lang,
+                "These edges have different lengths. Click Sew with easing to gather the longer side, or adjust the ranges.",
+            )
+            .into(),
+        );
+        return None;
+    }
+    Some(Command::SewChain {
+        seam: authoring.sewing.editing.clone(),
+        a,
+        b,
+        reverse: authoring.reverse,
+        ease: authoring.ease,
+    })
+}
+
+pub(super) fn finish_commit_seam_in(
+    authoring: &mut AuthoringUi,
+    status: &mut String,
+    ui_lang: i18n::Language,
+) {
+    authoring.ends.clear();
+    authoring.ends_t.clear();
+    authoring.sewing = Default::default();
+    authoring.selection.seam_card = None;
+    *status = i18n::tr(
+        ui_lang,
+        "Seam created · pick two more edges, or press Space to simulate",
+    )
+    .into();
 }
 
 /// Authored corner vertices along a compiled boundary `ids`, paired with their exact normalized
@@ -2029,5 +2128,1311 @@ mod tests {
             (snapped - expected_t).abs() < 1e-4,
             "interior click {snapped} != expected {expected_t}"
         );
+    }
+
+    // ----- Step 4 multi-layer seams hostile tests (Constructions 14, 17-19, 22) -------------
+
+    fn a4_sewing_template(
+        specs: &[(&str, f64, f64, glam::DVec3, glam::DVec3)],
+    ) -> fashioncraft::garment::GarmentTemplate {
+        use fashioncraft::authoring::{self, Command};
+        use fashioncraft::garment::{
+            GarmentTemplate, meshing::MeshingSettings, template::Placement,
+        };
+        use glam::DVec2;
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        t.panels.clear();
+        t.seams.clear();
+        let fabric = t.fabrics[0].id.clone();
+        for (i, &(name, w, h, pos, rot)) in specs.iter().enumerate() {
+            let edit = authoring::apply(
+                &t,
+                Command::Polygon {
+                    points: vec![
+                        DVec2::new(0.0, 0.0),
+                        DVec2::new(w, 0.0),
+                        DVec2::new(w, h),
+                        DVec2::new(0.0, h),
+                    ],
+                    tangents: vec![],
+                    meshing: MeshingSettings::default(),
+                    fabric: fabric.clone(),
+                    replace: false,
+                },
+            )
+            .unwrap();
+            t = edit.template;
+            let p = t.panels.last_mut().unwrap();
+            p.id = name.into();
+            p.name = name.into();
+            p.layout_2d = Some(DVec2::new(i as f64 * 0.6, 0.0));
+            p.placement = Placement {
+                translation: pos,
+                rotation_degrees: rot,
+            };
+        }
+        t
+    }
+
+    fn a4_same_ref(a: &BoundaryRef, b: &BoundaryRef) -> bool {
+        a.panel == b.panel
+            && a.side == b.side
+            && a.edge == b.edge
+            && a.reversed == b.reversed
+            && (a.range[0] - b.range[0]).abs() < 1e-12
+            && (a.range[1] - b.range[1]).abs() < 1e-12
+    }
+
+    fn a4_assert_blocked(res: super::super::selection::DeleteResolution, expected: &str) {
+        match res {
+            super::super::selection::DeleteResolution::Blocked(msg) => {
+                assert_eq!(msg, expected);
+            }
+            other => panic!("expected Blocked({expected:?}), got {other:?}"),
+        }
+    }
+
+    fn a4_ref(panel: &str, edge: &str, range: [f64; 2]) -> BoundaryRef {
+        BoundaryRef {
+            panel: panel.into(),
+            side: fashioncraft::garment::seam::Side::Top,
+            edge: Some(edge.into()),
+            range,
+            reversed: false,
+        }
+    }
+
+    fn a4_seam_spec(
+        id: &str,
+        a: BoundaryRef,
+        b: BoundaryRef,
+        reverse_b: bool,
+        allow_ease: bool,
+    ) -> fashioncraft::garment::seam::SeamSpec {
+        fashioncraft::garment::seam::SeamSpec {
+            id: id.into(),
+            a,
+            a_tail: vec![],
+            b,
+            b_tail: vec![],
+            reverse_b,
+            allow_ease,
+            notches: vec![],
+            stiffness: fashioncraft::garment::seam::DEFAULT_SEAM_STIFFNESS,
+        }
+    }
+
+    #[test]
+    fn hostile_a4_14_3d_viewport_boundary_picking_stacked_delete_block_and_shift_new_layer() {
+        use super::super::gizmo;
+        use super::super::selection::resolve_delete_for;
+        use fashioncraft::authoring;
+        use glam::{DVec3, Vec3};
+
+        let mut t = a4_sewing_template(&[
+            ("host", 0.40, 0.30, DVec3::new(0.0, 1.0, 0.0), DVec3::ZERO),
+            (
+                "partner_a",
+                0.40,
+                0.30,
+                DVec3::new(0.40, 1.0, 0.005),
+                DVec3::ZERO,
+            ),
+            (
+                "partner_b",
+                0.40,
+                0.30,
+                DVec3::new(0.40, 1.0, 0.010),
+                DVec3::ZERO,
+            ),
+            (
+                "partner_c",
+                0.40,
+                0.30,
+                DVec3::new(0.40, 1.0, 0.015),
+                DVec3::ZERO,
+            ),
+        ]);
+        t.seams = vec![
+            a4_seam_spec(
+                "seam_a",
+                a4_ref("host", "edge_2", [0.0, 1.0]),
+                a4_ref("partner_a", "edge_4", [0.0, 1.0]),
+                false,
+                false,
+            ),
+            a4_seam_spec(
+                "seam_b",
+                a4_ref("host", "edge_2", [0.0, 1.0]),
+                a4_ref("partner_b", "edge_4", [0.0, 1.0]),
+                false,
+                false,
+            ),
+        ];
+        let garment = t.compile().unwrap();
+        let x = &garment.initial_state.x;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800., 600.));
+        let cam = fashioncraft::render::Camera {
+            target: Vec3::new(0.4, 0.85, 0.0),
+            distance: 1.4,
+            yaw: 0.0,
+            pitch: 0.0,
+            ..Default::default()
+        };
+        let matrix = cam.matrix(800.0 / 600.0);
+
+        let host_e2 = a4_ref("host", "edge_2", [0.0, 1.0]);
+        let ids_h = &garment.panels[0].boundaries["edge_2"];
+        let mid_3d = 0.5 * (x[ids_h[0]] + x[*ids_h.last().unwrap()]);
+        let pointer_3d = gizmo::project_matrix(matrix, rect, mid_3d).unwrap();
+        let t_3d = boundary_parameter_for(
+            &t.panels[0],
+            &host_e2,
+            ids_h,
+            &garment.mesh.uv,
+            pointer_3d,
+            |id| gizmo::project_matrix(matrix, rect, x[id]),
+            |id| Some((matrix * x[id].as_vec3().extend(1.0)).w),
+            None,
+        );
+        assert!((t_3d - 0.5).abs() < 0.05, "t_3d={t_3d}");
+
+        // 14a: 3D click without Shift in Tool::Edit and Tool::Sew blocks Delete.
+        for tool in [Tool::Edit, Tool::Sew] {
+            let mut authoring = AuthoringUi {
+                tool,
+                ..Default::default()
+            };
+            let mut status = String::new();
+            pick_sewing_boundary_in(
+                &t,
+                &garment,
+                x,
+                &mut authoring,
+                &mut status,
+                i18n::Language::English,
+                host_e2.clone(),
+                t_3d,
+                pointer_3d,
+                false,
+            );
+            assert!(
+                authoring
+                    .edge
+                    .as_ref()
+                    .is_some_and(|e| a4_same_ref(e, &host_e2))
+            );
+            assert_eq!(authoring.selection.seam, None);
+            assert!(authoring.ends.is_empty());
+            a4_assert_blocked(
+                resolve_delete_for(&t, &authoring, false, false, i18n::Language::English),
+                "Select one seam in the seam list to delete it",
+            );
+            a4_assert_blocked(
+                resolve_delete_for(&t, &authoring, true, false, i18n::Language::Chinese),
+                i18n::tr(
+                    i18n::Language::Chinese,
+                    "Select one seam in the seam list to delete it",
+                ),
+            );
+        }
+
+        // 14b: 3D Shift+click in Tool::Sew starts a new layer directly, then second 3D click commits.
+        let mut authoring = AuthoringUi {
+            tool: Tool::Sew,
+            ..Default::default()
+        };
+        let mut status = String::new();
+        pick_sewing_boundary_in(
+            &t,
+            &garment,
+            x,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            host_e2.clone(),
+            t_3d,
+            pointer_3d,
+            true,
+        );
+        assert_eq!(authoring.ends.len(), 1);
+        assert!(a4_same_ref(&authoring.ends[0], &host_e2));
+        assert_eq!(authoring.ends_t, vec![t_3d]);
+
+        let pc_e4 = a4_ref("partner_c", "edge_4", [0.0, 1.0]);
+        let ids_c = &garment.panels[3].boundaries["edge_4"];
+        let mid_c_3d = 0.5 * (x[ids_c[0]] + x[*ids_c.last().unwrap()]);
+        let pointer_c_3d = gizmo::project_matrix(matrix, rect, mid_c_3d).unwrap();
+        let t_c_3d = boundary_parameter_for(
+            &t.panels[3],
+            &pc_e4,
+            ids_c,
+            &garment.mesh.uv,
+            pointer_c_3d,
+            |id| gizmo::project_matrix(matrix, rect, x[id]),
+            |id| Some((matrix * x[id].as_vec3().extend(1.0)).w),
+            None,
+        );
+        pick_sewing_boundary_in(
+            &t,
+            &garment,
+            x,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            pc_e4,
+            t_c_3d,
+            pointer_c_3d,
+            false,
+        );
+        let cmd = build_commit_seam_command(&t, &garment, &mut authoring, i18n::Language::English)
+            .expect("commit command ready");
+        t = authoring::apply(&t, cmd).unwrap().template;
+        finish_commit_seam_in(&mut authoring, &mut status, i18n::Language::English);
+        assert_eq!(t.seams.len(), 3);
+        assert!(t.compile().is_ok());
+    }
+
+    #[test]
+    fn hostile_a4_17_add_layer_from_edit_and_sew_cleans_stale_draft_and_preserves_3d_direction() {
+        use fashioncraft::authoring::{self, History};
+        use glam::DVec3;
+
+        let mut t = a4_sewing_template(&[
+            ("host", 0.40, 0.30, DVec3::new(0.0, 1.0, 0.0), DVec3::ZERO),
+            ("p_a", 0.40, 0.30, DVec3::new(0.40, 1.0, 0.005), DVec3::ZERO),
+            // Rotated 180 deg around Y -> p_b.edge_4 runs bottom-to-top while host.edge_2 runs top-to-bottom.
+            (
+                "p_b",
+                0.40,
+                0.30,
+                DVec3::new(0.40, 1.0, 0.005),
+                DVec3::new(0.0, 180.0, 0.0),
+            ),
+            ("p_c", 0.40, 0.30, DVec3::new(0.40, 1.0, 0.015), DVec3::ZERO),
+        ]);
+        t.seams = vec![a4_seam_spec(
+            "seam_1",
+            a4_ref("host", "edge_2", [0.0, 1.0]),
+            a4_ref("p_a", "edge_4", [0.0, 1.0]),
+            true,
+            false,
+        )];
+        let snap1 = serde_json::to_value(&t).unwrap();
+        let mut history = History::default();
+        let host_e2 = a4_ref("host", "edge_2", [0.0, 1.0]);
+        let at = egui::pos2(220., 180.);
+
+        // 17a: From Tool::Edit on 1-seam edge, with stale ends_t = [0.05, 0.05] trap.
+        let g1 = t.compile().unwrap();
+        let mut authoring = AuthoringUi {
+            tool: Tool::Edit,
+            ..Default::default()
+        };
+        let mut status = String::new();
+        pick_sewing_boundary_in(
+            &t,
+            &g1,
+            &g1.initial_state.x,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            host_e2.clone(),
+            0.5,
+            at,
+            false,
+        );
+        assert!(authoring.tool == Tool::Edit);
+        assert!(
+            authoring
+                .edge
+                .as_ref()
+                .is_some_and(|e| a4_same_ref(e, &host_e2))
+        );
+        assert_eq!(authoring.selection.seam.as_deref(), Some("seam_1"));
+        authoring.ends_t = vec![0.05, 0.05];
+        authoring.ease = true;
+        authoring.error = Some("stale".into());
+
+        start_add_seam_layer(&mut authoring, host_e2.clone(), at);
+        assert!(authoring.tool == Tool::Sew);
+        assert_eq!(authoring.selection.seam, None);
+        assert_eq!(authoring.ends.len(), 1);
+        assert!(a4_same_ref(&authoring.ends[0], &host_e2));
+        let [sa, sb] = sewing_sides_in(&authoring);
+        assert_eq!(sa.len(), 1);
+        assert!(a4_same_ref(&sa[0], &host_e2));
+        assert!(sb.is_empty());
+        assert_eq!(authoring.sewing.card, Some(at));
+        assert_eq!(authoring.sewing.editing, None);
+        assert!(!authoring.sewing.chain_mode);
+        assert!(!authoring.sewing.partial);
+        assert!(authoring.sewing.start.is_none());
+        assert!(authoring.ends_t.is_empty());
+
+        // Click p_b.edge_4 near t = 0.05: without stale ends_t[0], natural_direction uses 3D -> reverse = true.
+        // Wait: check 3D endpoints of host.edge_2 vs p_b.edge_4:
+        // host.edge_2: (0.40, 1.0, 0) -> (0.40, 0.70, 0)
+        // p_b.edge_4 rotated 180 deg Y at (0.40, 1.0, 0.005): local (0,-0.3,0) -> (0,0,0) => (0.40, 0.70, 0.005) -> (0.40, 1.0, 0.005)
+        // a0=(0.40,1.0,0) is near b1=(0.40,1.0,0.005), a1=(0.40,0.70,0) is near b0=(0.40,0.70,0.005) -> reverse == true!
+        let pb_e4 = a4_ref("p_b", "edge_4", [0.0, 1.0]);
+        pick_sewing_boundary_in(
+            &t,
+            &g1,
+            &g1.initial_state.x,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            pb_e4,
+            0.05,
+            egui::pos2(360., 180.),
+            false,
+        );
+        assert!(
+            authoring.reverse,
+            "natural_direction must use 3D placement (reverse=true), not stale ends_t"
+        );
+        let cmd2 = build_commit_seam_command(&t, &g1, &mut authoring, i18n::Language::English)
+            .expect("seam_2 command");
+        history.record(t.clone());
+        t = authoring::apply(&t, cmd2).unwrap().template;
+        finish_commit_seam_in(&mut authoring, &mut status, i18n::Language::English);
+        assert_eq!(t.seams.len(), 2);
+        assert_eq!(t.seams[0].id, "seam_1");
+        assert!(t.seams[1].reverse_b);
+
+        // 17b: From BOTH Tool::Sew and Tool::Edit on 2-seam stacked edge with poisoned sewing.editing.
+        let g2 = t.compile().unwrap();
+        for start_tool in [Tool::Sew, Tool::Edit] {
+            let mut a = AuthoringUi {
+                tool: start_tool,
+                ..Default::default()
+            };
+            a.sewing.editing = Some("seam_1".into());
+            a.sewing.chain_mode = true;
+            a.sewing.partial = true;
+            a.sewing.start = Some((host_e2.clone(), 0.2));
+            start_add_seam_layer(&mut a, host_e2.clone(), at);
+            assert_eq!(a.sewing.editing, None);
+            assert!(!a.sewing.chain_mode);
+            assert!(!a.sewing.partial);
+            assert!(a.sewing.start.is_none());
+            assert_eq!(a.selection.seam, None);
+            assert!(a.tool == Tool::Sew);
+            assert_eq!(a.ends.len(), 1);
+            assert!(a4_same_ref(&a.ends[0], &host_e2));
+        }
+        // Commit 3rd layer from poisoned Tool::Sew state.
+        let mut a3 = AuthoringUi {
+            tool: Tool::Sew,
+            ..Default::default()
+        };
+        a3.sewing.editing = Some("seam_1".into());
+        a3.sewing.chain_mode = true;
+        a3.sewing.partial = true;
+        a3.sewing.start = Some((host_e2.clone(), 0.2));
+        start_add_seam_layer(&mut a3, host_e2, at);
+        pick_sewing_boundary_in(
+            &t,
+            &g2,
+            &g2.initial_state.x,
+            &mut a3,
+            &mut status,
+            i18n::Language::English,
+            a4_ref("p_c", "edge_4", [0.0, 1.0]),
+            0.5,
+            egui::pos2(360., 180.),
+            false,
+        );
+        let cmd3 = build_commit_seam_command(&t, &g2, &mut a3, i18n::Language::English)
+            .expect("seam_3 command");
+        history.record(t.clone());
+        t = authoring::apply(&t, cmd3).unwrap().template;
+        finish_commit_seam_in(&mut a3, &mut status, i18n::Language::English);
+        assert_eq!(t.seams.len(), 3);
+        assert_eq!(t.seams[0].id, "seam_1");
+        assert!(t.compile().is_ok());
+        let snap3 = serde_json::to_value(&t).unwrap();
+
+        // 17c: Undo twice -> [seam_1], Redo twice -> [seam_1, seam_2, seam_3].
+        t = history.restore(&t, false).unwrap().template;
+        t = history.restore(&t, false).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap1);
+        t = history.restore(&t, true).unwrap().template;
+        t = history.restore(&t, true).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap3);
+    }
+
+    #[test]
+    fn hostile_a4_18_shift_click_in_tool_sew_starts_new_layer_and_partial_corner_snap() {
+        use fashioncraft::authoring::{self, History};
+        use glam::DVec3;
+
+        let mut t = a4_sewing_template(&[
+            ("host", 0.40, 0.30, DVec3::new(0.0, 1.0, 0.0), DVec3::ZERO),
+            ("p_a", 0.40, 0.30, DVec3::new(0.40, 1.0, 0.005), DVec3::ZERO),
+            ("p_b", 0.40, 0.30, DVec3::new(0.40, 1.0, 0.010), DVec3::ZERO),
+            ("p_c", 0.40, 0.30, DVec3::new(0.40, 1.0, 0.015), DVec3::ZERO),
+        ]);
+        t.seams = vec![
+            a4_seam_spec(
+                "seam_1",
+                a4_ref("host", "edge_2", [0.0, 1.0]),
+                a4_ref("p_a", "edge_4", [0.0, 1.0]),
+                true,
+                false,
+            ),
+            a4_seam_spec(
+                "seam_2",
+                a4_ref("host", "edge_2", [0.0, 1.0]),
+                a4_ref("p_b", "edge_4", [0.0, 1.0]),
+                true,
+                false,
+            ),
+        ];
+        let g = t.compile().unwrap();
+        let snap_before = serde_json::to_value(&t).unwrap();
+        let mut history = History::default();
+        let host_e2 = a4_ref("host", "edge_2", [0.0, 1.0]);
+        let pa_e4 = a4_ref("p_a", "edge_4", [0.0, 1.0]);
+        let pb_e4 = a4_ref("p_b", "edge_4", [0.0, 1.0]);
+        let pc_e4 = a4_ref("p_c", "edge_4", [0.0, 1.0]);
+        let pos_a = egui::pos2(120., 120.);
+        let pos_c = egui::pos2(260., 120.);
+
+        // 18a: Shift+click on 2-seam stacked host.edge_2 in Tool::Sew, then plain click p_c.edge_4.
+        let mut authoring = AuthoringUi {
+            tool: Tool::Sew,
+            ..Default::default()
+        };
+        let mut status = String::new();
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            host_e2.clone(),
+            0.5,
+            pos_a,
+            true,
+        );
+        assert_eq!(authoring.ends.len(), 1);
+        assert!(a4_same_ref(&authoring.ends[0], &host_e2));
+        assert_eq!(authoring.ends_t, vec![0.5]);
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            pc_e4.clone(),
+            0.5,
+            pos_c,
+            false,
+        );
+        assert_eq!(authoring.ends.len(), 2);
+        assert!(a4_same_ref(&authoring.ends[0], &host_e2));
+        assert!(a4_same_ref(&authoring.ends[1], &pc_e4));
+        let cmd =
+            build_commit_seam_command(&t, &g, &mut authoring, i18n::Language::English).unwrap();
+        history.record(t.clone());
+        t = authoring::apply(&t, cmd).unwrap().template;
+        finish_commit_seam_in(&mut authoring, &mut status, i18n::Language::English);
+        assert_eq!(t.seams.len(), 3);
+        let snap_after = serde_json::to_value(&t).unwrap();
+
+        // 18b: Shift+click 1-seam p_a.edge_4, then plain click already-sewn p_b.edge_4 as side B.
+        let mut a18b = AuthoringUi {
+            tool: Tool::Sew,
+            ..Default::default()
+        };
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut a18b,
+            &mut status,
+            i18n::Language::English,
+            pa_e4.clone(),
+            0.5,
+            pos_a,
+            true,
+        );
+        assert_eq!(a18b.ends.len(), 1);
+        assert!(a4_same_ref(&a18b.ends[0], &pa_e4));
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut a18b,
+            &mut status,
+            i18n::Language::English,
+            pb_e4.clone(),
+            0.5,
+            pos_c,
+            false,
+        );
+        assert_eq!(a18b.ends.len(), 2);
+        assert!(a4_same_ref(&a18b.ends[0], &pa_e4));
+        assert!(a4_same_ref(&a18b.ends[1], &pb_e4));
+
+        // 18c: Partial-range two-click sewing on stacked host.edge_2 (corner snap t=1.0, both shift=true/false).
+        for second_shift in [true, false] {
+            let mut a18c = AuthoringUi {
+                tool: Tool::Sew,
+                ..Default::default()
+            };
+            a18c.sewing.partial = true;
+            pick_sewing_boundary_in(
+                &t,
+                &g,
+                &g.initial_state.x,
+                &mut a18c,
+                &mut status,
+                i18n::Language::English,
+                host_e2.clone(),
+                0.25,
+                pos_a,
+                false,
+            );
+            assert!(
+                a18c.sewing
+                    .start
+                    .as_ref()
+                    .is_some_and(|(r, s)| a4_same_ref(r, &host_e2) && (*s - 0.25).abs() < 1e-12)
+            );
+            pick_sewing_boundary_in(
+                &t,
+                &g,
+                &g.initial_state.x,
+                &mut a18c,
+                &mut status,
+                i18n::Language::English,
+                host_e2.clone(),
+                1.0,
+                pos_c,
+                second_shift,
+            );
+            assert_eq!(a18c.ends.len(), 1);
+            assert_eq!(a18c.ends[0].range, [0.25, 1.0]);
+            assert!(!a18c.ends[0].reversed);
+        }
+
+        // 18d: Undo/Redo of 18a.
+        t = history.restore(&t, false).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap_before);
+        t = history.restore(&t, true).unwrap().template;
+        assert_eq!(serde_json::to_value(&t).unwrap(), snap_after);
+    }
+
+    #[test]
+    fn hostile_a4_19_shift_held_without_tool_sew_never_starts_draft() {
+        use super::super::selection::{DeleteResolution, resolve_delete_for};
+        use fashioncraft::authoring::Command;
+        use glam::DVec3;
+
+        let mut t = a4_sewing_template(&[
+            ("host", 0.40, 0.30, DVec3::new(0.0, 1.0, 0.0), DVec3::ZERO),
+            ("p_a", 0.40, 0.30, DVec3::new(0.40, 1.0, 0.005), DVec3::ZERO),
+            ("p_b", 0.40, 0.30, DVec3::new(0.40, 1.0, 0.010), DVec3::ZERO),
+        ]);
+        t.seams = vec![
+            a4_seam_spec(
+                "seam_1",
+                a4_ref("host", "edge_2", [0.0, 1.0]),
+                a4_ref("p_a", "edge_4", [0.0, 1.0]),
+                true,
+                false,
+            ),
+            a4_seam_spec(
+                "seam_2",
+                a4_ref("host", "edge_2", [0.0, 1.0]),
+                a4_ref("p_b", "edge_4", [0.0, 1.0]),
+                true,
+                false,
+            ),
+            a4_seam_spec(
+                "seam_top",
+                a4_ref("host", "edge_1", [0.0, 1.0]),
+                a4_ref("p_a", "edge_1", [0.0, 1.0]),
+                false,
+                false,
+            ),
+        ];
+        let g = t.compile().unwrap();
+        let pos = egui::pos2(100., 100.);
+        let mut status = String::new();
+
+        // 19a: Tool::Edit + Shift+click on stacked host.edge_2.
+        let host_e2 = a4_ref("host", "edge_2", [0.0, 1.0]);
+        let mut a = AuthoringUi {
+            tool: Tool::Edit,
+            ..Default::default()
+        };
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut a,
+            &mut status,
+            i18n::Language::English,
+            host_e2.clone(),
+            0.5,
+            pos,
+            true,
+        );
+        assert!(a.tool == Tool::Edit);
+        assert!(a.ends.is_empty());
+        assert!(a.edge.as_ref().is_some_and(|e| a4_same_ref(e, &host_e2)));
+        assert_eq!(a.selection.seam, None);
+        a4_assert_blocked(
+            resolve_delete_for(&t, &a, true, true, i18n::Language::English),
+            "Select one seam in the seam list to delete it",
+        );
+
+        // 19b: Tool::Edit + Shift+click on 1-seam host.edge_1 and unsewn host.edge_3.
+        let host_e1 = a4_ref("host", "edge_1", [0.0, 1.0]);
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut a,
+            &mut status,
+            i18n::Language::English,
+            host_e1,
+            0.5,
+            pos,
+            true,
+        );
+        assert!(a.tool == Tool::Edit);
+        assert!(a.ends.is_empty());
+        assert_eq!(a.selection.seam.as_deref(), Some("seam_top"));
+        assert!(matches!(
+            resolve_delete_for(&t, &a, true, true, i18n::Language::English),
+            DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == "seam_top")
+        ));
+
+        let host_e3 = a4_ref("host", "edge_3", [0.0, 1.0]);
+        pick_sewing_boundary_in(
+            &t,
+            &g,
+            &g.initial_state.x,
+            &mut a,
+            &mut status,
+            i18n::Language::English,
+            host_e3,
+            0.5,
+            pos,
+            true,
+        );
+        assert!(a.tool == Tool::Edit);
+        assert!(a.ends.is_empty());
+        assert_eq!(a.selection.seam, None);
+        a4_assert_blocked(
+            resolve_delete_for(&t, &a, true, true, i18n::Language::English),
+            "An outer contour edge cannot be deleted directly",
+        );
+
+        // 19c: Tool::Edit + Shift+click additive point selection unchanged.
+        a.board.select_point("host".into(), 0, false);
+        a.board.select_point("host".into(), 2, true);
+        assert_eq!(a.board.point_count(), 2);
+        assert!(a.tool == Tool::Edit);
+        assert!(a.ends.is_empty());
+    }
+
+    #[test]
+    fn hostile_a4_22_agent_vs_desktop_ui_template_and_physics_equivalence() {
+        use super::super::seams_ui::select_seam_row_in;
+        use super::super::selection::{DeleteResolution, resolve_delete_for};
+        use fashioncraft::agent_ops;
+        use fashioncraft::authoring::{self, History};
+        use glam::DVec3;
+        use serde_json::json;
+
+        let mut t_base = a4_sewing_template(&[
+            (
+                "waistband",
+                0.40,
+                0.08,
+                DVec3::new(0.0, 1.00, 0.0),
+                DVec3::ZERO,
+            ),
+            (
+                "skirt",
+                0.40,
+                0.30,
+                DVec3::new(0.0, 0.92, 0.005),
+                DVec3::ZERO,
+            ),
+            (
+                "facing_rot",
+                0.40,
+                0.08,
+                DVec3::new(0.40, 1.00, -0.005),
+                DVec3::new(0.0, 180.0, 0.0),
+            ),
+            (
+                "pleat",
+                0.24,
+                0.24,
+                DVec3::new(0.08, 0.92, -0.010),
+                DVec3::ZERO,
+            ),
+            (
+                "yoke_l",
+                0.20,
+                0.12,
+                DVec3::new(0.0, 1.08, 0.005),
+                DVec3::ZERO,
+            ),
+            (
+                "yoke_r",
+                0.20,
+                0.12,
+                DVec3::new(0.20, 1.08, 0.005),
+                DVec3::ZERO,
+            ),
+        ]);
+        t_base.seams = vec![a4_seam_spec(
+            "seam_1",
+            a4_ref("waistband", "edge_1", [0.0, 1.0]),
+            a4_ref("skirt", "edge_1", [0.0, 1.0]),
+            false,
+            false,
+        )];
+        t_base.compile().unwrap();
+
+        let mut t_agent = t_base.clone();
+        let mut h_agent = History::default();
+        let mut t_card = t_base.clone();
+        let mut h_card = History::default();
+        let mut t_shift = t_base.clone();
+        let mut h_shift = History::default();
+
+        let wb_e1 = a4_ref("waistband", "edge_1", [0.0, 1.0]);
+        let facing_e1 = a4_ref("facing_rot", "edge_1", [0.0, 1.0]);
+        let pleat_e1 = a4_ref("pleat", "edge_1", [0.0, 1.0]);
+        let yl_e3 = a4_ref("yoke_l", "edge_3", [0.0, 1.0]);
+        let yr_e3 = a4_ref("yoke_r", "edge_3", [0.0, 1.0]);
+        let pos = egui::pos2(160., 160.);
+
+        let assert_eq_templates = |stage: &str,
+                                   a: &fashioncraft::garment::GarmentTemplate,
+                                   b: &fashioncraft::garment::GarmentTemplate,
+                                   c: &fashioncraft::garment::GarmentTemplate,
+                                   normalize_partial_ulp: bool| {
+            let jb = serde_json::to_string_pretty(b).unwrap();
+            let jc = serde_json::to_string_pretty(c).unwrap();
+            assert_eq!(jb, jc, "{stage}: card vs shift mismatch");
+            let ja = if normalize_partial_ulp {
+                let mut a_norm = a.clone();
+                if let Some(s) = a_norm.seams.iter_mut().find(|s| s.id == "seam_3") {
+                    assert!(
+                        (s.a.range[0] - 0.20).abs() < 1e-15,
+                        "{stage}: {:?}",
+                        s.a.range
+                    );
+                    assert!(
+                        (s.a.range[1] - 0.70).abs() < 1e-15,
+                        "{stage}: {:?}",
+                        s.a.range
+                    );
+                    s.a.range = [0.20, 0.70];
+                }
+                serde_json::to_string_pretty(&a_norm).unwrap()
+            } else {
+                serde_json::to_string_pretty(a).unwrap()
+            };
+            assert_eq!(ja, jb, "{stage}: agent vs card mismatch");
+        };
+
+        // --- Stage 1: 1:1 full-edge auto-reversed 3rd layer (waistband.edge_1 <-> facing_rot.edge_1) ---
+        {
+            let p = agent_ops::plan(
+                &t_agent,
+                "sew",
+                &json!({"a": {"piece": "waistband", "segment": "edge_1"}, "b": {"piece": "facing_rot", "segment": "edge_1"}, "stack": true}),
+            )
+            .unwrap();
+            h_agent.record(t_agent.clone());
+            t_agent = authoring::apply(&t_agent, p.command).unwrap().template;
+            assert!(
+                t_agent.seams[1].reverse_b,
+                "Stage 1 agent auto-reverse must be true"
+            );
+
+            let g_card = t_card.compile().unwrap();
+            let mut a_card = AuthoringUi {
+                tool: Tool::Edit,
+                ..Default::default()
+            };
+            let mut st = String::new();
+            pick_sewing_boundary_in(
+                &t_card,
+                &g_card,
+                &g_card.initial_state.x,
+                &mut a_card,
+                &mut st,
+                i18n::Language::English,
+                wb_e1.clone(),
+                0.5,
+                pos,
+                false,
+            );
+            start_add_seam_layer(&mut a_card, wb_e1.clone(), pos);
+            pick_sewing_boundary_in(
+                &t_card,
+                &g_card,
+                &g_card.initial_state.x,
+                &mut a_card,
+                &mut st,
+                i18n::Language::English,
+                facing_e1.clone(),
+                0.5,
+                pos,
+                false,
+            );
+            assert!(
+                a_card.reverse,
+                "Stage 1 card natural_direction must be true"
+            );
+            let cmd =
+                build_commit_seam_command(&t_card, &g_card, &mut a_card, i18n::Language::English)
+                    .unwrap();
+            h_card.record(t_card.clone());
+            t_card = authoring::apply(&t_card, cmd).unwrap().template;
+            finish_commit_seam_in(&mut a_card, &mut st, i18n::Language::English);
+
+            let g_shift = t_shift.compile().unwrap();
+            let mut a_shift = AuthoringUi {
+                tool: Tool::Sew,
+                ..Default::default()
+            };
+            pick_sewing_boundary_in(
+                &t_shift,
+                &g_shift,
+                &g_shift.initial_state.x,
+                &mut a_shift,
+                &mut st,
+                i18n::Language::English,
+                wb_e1.clone(),
+                0.5,
+                pos,
+                true,
+            );
+            pick_sewing_boundary_in(
+                &t_shift,
+                &g_shift,
+                &g_shift.initial_state.x,
+                &mut a_shift,
+                &mut st,
+                i18n::Language::English,
+                facing_e1,
+                0.5,
+                pos,
+                false,
+            );
+            assert!(
+                a_shift.reverse,
+                "Stage 1 shift natural_direction must be true"
+            );
+            let cmd = build_commit_seam_command(
+                &t_shift,
+                &g_shift,
+                &mut a_shift,
+                i18n::Language::English,
+            )
+            .unwrap();
+            h_shift.record(t_shift.clone());
+            t_shift = authoring::apply(&t_shift, cmd).unwrap().template;
+            finish_commit_seam_in(&mut a_shift, &mut st, i18n::Language::English);
+
+            assert_eq_templates("stage1", &t_agent, &t_card, &t_shift, false);
+        }
+
+        // --- Stage 2: 1:1 partial-range [0.20, 0.70] eased 4th layer ---
+        {
+            let p = agent_ops::plan(
+                &t_agent,
+                "sew",
+                &json!({
+                    "a": {"piece": "waistband", "segment": "edge_1", "from_cm": 8.0, "to_cm": 28.0},
+                    "b": {"piece": "pleat", "segment": "edge_1"},
+                    "ease": true,
+                    "reverse": false,
+                    "stack": true
+                }),
+            )
+            .unwrap();
+            h_agent.record(t_agent.clone());
+            t_agent = authoring::apply(&t_agent, p.command).unwrap().template;
+
+            let g_card = t_card.compile().unwrap();
+            let mut a_card = AuthoringUi {
+                tool: Tool::Edit,
+                ..Default::default()
+            };
+            let mut st = String::new();
+            pick_sewing_boundary_in(
+                &t_card,
+                &g_card,
+                &g_card.initial_state.x,
+                &mut a_card,
+                &mut st,
+                i18n::Language::English,
+                wb_e1.clone(),
+                0.5,
+                pos,
+                false,
+            );
+            start_add_seam_layer(&mut a_card, wb_e1.clone(), pos);
+            a_card.ends[0].range = [0.20, 0.70];
+            pick_sewing_boundary_in(
+                &t_card,
+                &g_card,
+                &g_card.initial_state.x,
+                &mut a_card,
+                &mut st,
+                i18n::Language::English,
+                pleat_e1.clone(),
+                0.5,
+                pos,
+                false,
+            );
+            a_card.reverse = false;
+            a_card.ease = true;
+            let cmd =
+                build_commit_seam_command(&t_card, &g_card, &mut a_card, i18n::Language::English)
+                    .unwrap();
+            h_card.record(t_card.clone());
+            t_card = authoring::apply(&t_card, cmd).unwrap().template;
+            finish_commit_seam_in(&mut a_card, &mut st, i18n::Language::English);
+
+            let g_shift = t_shift.compile().unwrap();
+            let mut a_shift = AuthoringUi {
+                tool: Tool::Sew,
+                ..Default::default()
+            };
+            a_shift.sewing.partial = true;
+            pick_sewing_boundary_in(
+                &t_shift,
+                &g_shift,
+                &g_shift.initial_state.x,
+                &mut a_shift,
+                &mut st,
+                i18n::Language::English,
+                wb_e1.clone(),
+                0.20,
+                pos,
+                true,
+            );
+            pick_sewing_boundary_in(
+                &t_shift,
+                &g_shift,
+                &g_shift.initial_state.x,
+                &mut a_shift,
+                &mut st,
+                i18n::Language::English,
+                wb_e1.clone(),
+                0.70,
+                pos,
+                false,
+            );
+            a_shift.sewing.partial = false;
+            pick_sewing_boundary_in(
+                &t_shift,
+                &g_shift,
+                &g_shift.initial_state.x,
+                &mut a_shift,
+                &mut st,
+                i18n::Language::English,
+                pleat_e1,
+                0.5,
+                pos,
+                false,
+            );
+            a_shift.reverse = false;
+            a_shift.ease = true;
+            let cmd = build_commit_seam_command(
+                &t_shift,
+                &g_shift,
+                &mut a_shift,
+                i18n::Language::English,
+            )
+            .unwrap();
+            h_shift.record(t_shift.clone());
+            t_shift = authoring::apply(&t_shift, cmd).unwrap().template;
+            finish_commit_seam_in(&mut a_shift, &mut st, i18n::Language::English);
+
+            assert_eq_templates("stage2", &t_agent, &t_card, &t_shift, true);
+        }
+
+        // --- Stage 3: 1:2 M:N chain 5th layer ---
+        {
+            let p = agent_ops::plan(
+                &t_agent,
+                "sew",
+                &json!({
+                    "a": {"piece": "waistband", "segment": "edge_1"},
+                    "b": [
+                        {"piece": "yoke_l", "segment": "edge_3"},
+                        {"piece": "yoke_r", "segment": "edge_3"}
+                    ],
+                    "reverse": true,
+                    "ease": false,
+                    "stack": true
+                }),
+            )
+            .unwrap();
+            h_agent.record(t_agent.clone());
+            t_agent = authoring::apply(&t_agent, p.command).unwrap().template;
+
+            let g_card = t_card.compile().unwrap();
+            let mut a_card = AuthoringUi {
+                tool: Tool::Edit,
+                ..Default::default()
+            };
+            let mut st = String::new();
+            pick_sewing_boundary_in(
+                &t_card,
+                &g_card,
+                &g_card.initial_state.x,
+                &mut a_card,
+                &mut st,
+                i18n::Language::English,
+                wb_e1.clone(),
+                0.5,
+                pos,
+                false,
+            );
+            start_add_seam_layer(&mut a_card, wb_e1.clone(), pos);
+            a_card.sewing.sides = sewing_sides_in(&a_card);
+            a_card.sewing.chain_mode = true;
+            a_card.sewing.active = 1;
+            pick_sewing_boundary_in(
+                &t_card,
+                &g_card,
+                &g_card.initial_state.x,
+                &mut a_card,
+                &mut st,
+                i18n::Language::English,
+                yl_e3.clone(),
+                0.5,
+                pos,
+                false,
+            );
+            pick_sewing_boundary_in(
+                &t_card,
+                &g_card,
+                &g_card.initial_state.x,
+                &mut a_card,
+                &mut st,
+                i18n::Language::English,
+                yr_e3.clone(),
+                0.5,
+                pos,
+                false,
+            );
+            a_card.reverse = true;
+            a_card.ease = false;
+            let cmd =
+                build_commit_seam_command(&t_card, &g_card, &mut a_card, i18n::Language::English)
+                    .unwrap();
+            h_card.record(t_card.clone());
+            t_card = authoring::apply(&t_card, cmd).unwrap().template;
+            finish_commit_seam_in(&mut a_card, &mut st, i18n::Language::English);
+
+            let g_shift = t_shift.compile().unwrap();
+            let mut a_shift = AuthoringUi {
+                tool: Tool::Sew,
+                ..Default::default()
+            };
+            pick_sewing_boundary_in(
+                &t_shift,
+                &g_shift,
+                &g_shift.initial_state.x,
+                &mut a_shift,
+                &mut st,
+                i18n::Language::English,
+                wb_e1.clone(),
+                0.5,
+                pos,
+                true,
+            );
+            a_shift.sewing.sides = sewing_sides_in(&a_shift);
+            a_shift.sewing.chain_mode = true;
+            a_shift.sewing.active = 1;
+            pick_sewing_boundary_in(
+                &t_shift,
+                &g_shift,
+                &g_shift.initial_state.x,
+                &mut a_shift,
+                &mut st,
+                i18n::Language::English,
+                yl_e3,
+                0.5,
+                pos,
+                false,
+            );
+            pick_sewing_boundary_in(
+                &t_shift,
+                &g_shift,
+                &g_shift.initial_state.x,
+                &mut a_shift,
+                &mut st,
+                i18n::Language::English,
+                yr_e3,
+                0.5,
+                pos,
+                false,
+            );
+            a_shift.reverse = true;
+            a_shift.ease = false;
+            let cmd = build_commit_seam_command(
+                &t_shift,
+                &g_shift,
+                &mut a_shift,
+                i18n::Language::English,
+            )
+            .unwrap();
+            h_shift.record(t_shift.clone());
+            t_shift = authoring::apply(&t_shift, cmd).unwrap().template;
+            finish_commit_seam_in(&mut a_shift, &mut st, i18n::Language::English);
+
+            assert_eq_templates("stage3", &t_agent, &t_card, &t_shift, true);
+
+            let ga = t_agent.compile().unwrap();
+            let gc = t_card.compile().unwrap();
+            let gs = t_shift.compile().unwrap();
+            assert_eq!(
+                ga.contact_exclusions().collect::<Vec<_>>(),
+                gc.contact_exclusions().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                ga.contact_exclusions().collect::<Vec<_>>(),
+                gs.contact_exclusions().collect::<Vec<_>>()
+            );
+            assert_eq!(ga.extra_seam_exclusions, gc.extra_seam_exclusions);
+            assert_eq!(ga.extra_seam_exclusions, gs.extra_seam_exclusions);
+            for k in 0..ga.seams.len() {
+                assert_eq!(ga.seams[k].weld_pairs, gc.seams[k].weld_pairs);
+                assert_eq!(ga.seams[k].weld_pairs, gs.seams[k].weld_pairs);
+            }
+        }
+
+        // --- Stage 4: Delete only Stage-2 partial layer (seam_3) ---
+        let seam_3_id = t_agent.seams[2].id.clone();
+        {
+            let p = agent_ops::plan(
+                &t_agent,
+                "seam_edit",
+                &json!({"seam": &seam_3_id, "operation": "remove"}),
+            )
+            .unwrap();
+            h_agent.record(t_agent.clone());
+            t_agent = authoring::apply(&t_agent, p.command).unwrap().template;
+
+            // Path 2: click stacked edge -> Blocked -> pick seam_3 in sewing_card -> Delete.
+            let g_card = t_card.compile().unwrap();
+            let mut a_card = AuthoringUi {
+                tool: Tool::Edit,
+                ..Default::default()
+            };
+            let mut st = String::new();
+            pick_sewing_boundary_in(
+                &t_card,
+                &g_card,
+                &g_card.initial_state.x,
+                &mut a_card,
+                &mut st,
+                i18n::Language::English,
+                wb_e1.clone(),
+                0.5,
+                pos,
+                false,
+            );
+            assert_eq!(a_card.selection.seam, None);
+            assert!(matches!(
+                resolve_delete_for(&t_card, &a_card, true, true, i18n::Language::English),
+                DeleteResolution::Blocked(_)
+            ));
+            a_card.selection.seam = Some(seam_3_id.clone());
+            let cmd =
+                match resolve_delete_for(&t_card, &a_card, true, true, i18n::Language::English) {
+                    DeleteResolution::Command(cmd) => *cmd,
+                    other => panic!("expected RemoveSeam, got {other:?}"),
+                };
+            h_card.record(t_card.clone());
+            t_card = authoring::apply(&t_card, cmd).unwrap().template;
+
+            // Path 3: select seam_3 via Piece tab -> Delete.
+            let mut a_shift = AuthoringUi::default();
+            let s3_a = t_shift
+                .seams
+                .iter()
+                .find(|s| s.id == seam_3_id)
+                .unwrap()
+                .a
+                .clone();
+            select_seam_row_in(&mut a_shift, s3_a, seam_3_id.clone());
+            let cmd =
+                match resolve_delete_for(&t_shift, &a_shift, true, true, i18n::Language::English) {
+                    DeleteResolution::Command(cmd) => *cmd,
+                    other => panic!("expected RemoveSeam, got {other:?}"),
+                };
+            h_shift.record(t_shift.clone());
+            t_shift = authoring::apply(&t_shift, cmd).unwrap().template;
+
+            assert_eq_templates("stage4", &t_agent, &t_card, &t_shift, false);
+
+            let ga = t_agent.compile().unwrap();
+            let gc = t_card.compile().unwrap();
+            let gs = t_shift.compile().unwrap();
+            assert_eq!(
+                ga.contact_exclusions().collect::<Vec<_>>(),
+                gc.contact_exclusions().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                ga.contact_exclusions().collect::<Vec<_>>(),
+                gs.contact_exclusions().collect::<Vec<_>>()
+            );
+            assert_eq!(ga.extra_seam_exclusions, gc.extra_seam_exclusions);
+            assert_eq!(ga.extra_seam_exclusions, gs.extra_seam_exclusions);
+            for k in 0..ga.seams.len() {
+                assert_eq!(ga.seams[k].weld_pairs, gc.seams[k].weld_pairs);
+                assert_eq!(ga.seams[k].weld_pairs, gs.seams[k].weld_pairs);
+            }
+        }
+
+        // Undo & Redo across all 4 stages stay byte-identical across all three paths.
+        for step in 1..=4 {
+            t_agent = h_agent.restore(&t_agent, false).unwrap().template;
+            t_card = h_card.restore(&t_card, false).unwrap().template;
+            t_shift = h_shift.restore(&t_shift, false).unwrap().template;
+            assert_eq_templates(
+                &format!("undo_{step}"),
+                &t_agent,
+                &t_card,
+                &t_shift,
+                matches!(step, 1 | 2),
+            );
+        }
+        for step in 1..=4 {
+            t_agent = h_agent.restore(&t_agent, true).unwrap().template;
+            t_card = h_card.restore(&t_card, true).unwrap().template;
+            t_shift = h_shift.restore(&t_shift, true).unwrap().template;
+            assert_eq_templates(
+                &format!("redo_{step}"),
+                &t_agent,
+                &t_card,
+                &t_shift,
+                matches!(step, 2 | 3),
+            );
+        }
     }
 }

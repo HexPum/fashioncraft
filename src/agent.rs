@@ -599,16 +599,24 @@ pub fn tools() -> Vec<Tool> {
             "Sew side a to side b. Each side is one segment or several in order (M:N), whole or \
              a stretch (from_cm/to_cm). Unless reverse is given, the ends that are nearer where \
              the pieces are placed meet, so the seam does not twist. Sides of different lengths \
-             need ease: true (gathering or easing).",
+             need ease: true (gathering or easing). Pass stack: true to add another seam layer \
+             onto an already-sewn stretch.",
             object(
-                json!({"a": side, "b": side, "reverse": {"type": "boolean"}, "ease": {"type": "boolean"}}),
+                json!({
+                    "a": side,
+                    "b": side,
+                    "reverse": {"type": "boolean"},
+                    "ease": {"type": "boolean"},
+                    "stack": {"type": "boolean"}
+                }),
                 &["a", "b"],
             ),
             true,
         ),
         tool(
             "seam_edit",
-            "Remove a seam, or allow or forbid ease on it (unequal side lengths).",
+            "Remove only the named seam layer (leaving any other seams stacked on the same \
+             boundary intact), or allow or forbid ease on it (unequal side lengths).",
             object(
                 json!({
                     "seam": {"type": "string"},

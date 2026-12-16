@@ -5,6 +5,26 @@ use fashioncraft::{authoring::Command, garment::seam::BoundaryRef};
 /// Where a new tear opens a seam: its middle fifth.
 const NEW_TEAR: [f64; 2] = [0.4, 0.6];
 
+/// Whether `seam` references `piece` on any segment (including chain tails), or matches
+/// all seams when `piece` is `None`.
+pub(super) fn seam_matches_piece(
+    seam: &fashioncraft::garment::seam::SeamSpec,
+    piece: Option<&str>,
+) -> bool {
+    piece.is_none_or(|p| seam.references().any(|r| r.panel == p))
+}
+
+/// Applies the `todo.select` selection transition from the Piece seam table.
+pub(super) fn select_seam_row_in(authoring: &mut AuthoringUi, edge: BoundaryRef, id: String) {
+    authoring.tool = Tool::Edit;
+    authoring.ends.clear();
+    authoring.ends_t.clear();
+    super::board::select_boundary_in(authoring, edge);
+    authoring.selection.seam = Some(id);
+    authoring.selection.all_seams = false;
+    authoring.selection.seam_card = None;
+}
+
 impl Atelier {
     pub(super) fn edge_seams(&self) -> Vec<String> {
         self.project
@@ -67,11 +87,7 @@ impl Atelier {
             .template
             .seams
             .iter()
-            .filter(|s| {
-                piece
-                    .as_ref()
-                    .is_none_or(|p| &s.a.panel == p || &s.b.panel == p)
-            })
+            .filter(|s| seam_matches_piece(s, piece.as_deref()))
             .count();
         egui::CollapsingHeader::new(super::workspace::section(format!(
             "{} ({shown})",
@@ -109,11 +125,8 @@ impl Atelier {
         let ui_lang = self.prefs.language;
         if let Some((edge, id)) = todo.select {
             self.set_authoring_tool(Tool::Edit, false);
-            self.authoring.ends.clear();
-            self.select_boundary(edge);
-            self.authoring.selection.seam = Some(id);
-            self.authoring.selection.all_seams = false;
-            self.authoring.selection.seam_card = None;
+            self.cancel_preview();
+            select_seam_row_in(&mut self.authoring, edge, id);
         }
         if let Some((seams, active)) = todo.switch {
             let count = seams.len();
@@ -240,11 +253,7 @@ impl Atelier {
             .template
             .seams
             .iter()
-            .filter(|s| {
-                chosen_piece
-                    .as_ref()
-                    .is_none_or(|p| &s.a.panel == p || &s.b.panel == p)
-            })
+            .filter(|s| seam_matches_piece(s, chosen_piece.as_deref()))
             .cloned()
             .collect();
         for seam in &seams {
@@ -878,6 +887,179 @@ mod tests {
         assert_eq!(
             super::joined("sleeve left", "cuff left"),
             "sleeve left ↔ cuff left"
+        );
+    }
+
+    #[test]
+    fn hostile_a4_20_piece_seam_inspector_lists_tails_and_stacked_seams_with_count_parity() {
+        use super::super::selection::{DeleteResolution, resolve_delete_for};
+        use super::{seam_matches_piece, select_seam_row_in};
+        use fashioncraft::authoring::{self, Command};
+        use fashioncraft::garment::{
+            GarmentTemplate,
+            meshing::MeshingSettings,
+            seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
+        };
+        use glam::DVec2;
+
+        let mut template = GarmentTemplate::two_panel_demo();
+        template.version = 2;
+        template.panels.clear();
+        template.seams.clear();
+        let fabric = template.fabrics[0].id.clone();
+        for name in [
+            "collar",
+            "front_yoke",
+            "left_back",
+            "right_back",
+            "facing",
+            "pocket",
+        ] {
+            let edit = authoring::apply(
+                &template,
+                Command::Polygon {
+                    points: vec![
+                        DVec2::new(0.0, 0.0),
+                        DVec2::new(0.20, 0.0),
+                        DVec2::new(0.20, 0.20),
+                        DVec2::new(0.0, 0.20),
+                    ],
+                    tangents: vec![],
+                    meshing: MeshingSettings::default(),
+                    fabric: fabric.clone(),
+                    replace: false,
+                },
+            )
+            .unwrap();
+            template = edit.template;
+            let p = template.panels.last_mut().unwrap();
+            p.id = name.into();
+            p.name = name.into();
+        }
+        let r = |panel: &str, edge: &str| BoundaryRef {
+            panel: panel.into(),
+            side: Side::Top,
+            edge: Some(edge.into()),
+            range: [0.0, 1.0],
+            reversed: false,
+        };
+        template.seams = vec![
+            SeamSpec {
+                id: "s_neck_chain".into(),
+                a: r("collar", "edge_3"),
+                a_tail: vec![r("front_yoke", "edge_1")],
+                b: r("left_back", "edge_1"),
+                b_tail: vec![r("right_back", "edge_1")],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_facing_stack".into(),
+                a: r("facing", "edge_3"),
+                a_tail: vec![],
+                b: r("left_back", "edge_1"),
+                b_tail: vec![r("right_back", "edge_1")],
+                reverse_b: false,
+                allow_ease: true,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_right_trim".into(),
+                a: r("right_back", "edge_1"),
+                a_tail: vec![],
+                b: r("pocket", "edge_1"),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_pocket_wrap".into(),
+                a: r("pocket", "edge_2"),
+                a_tail: vec![r("pocket", "edge_3")],
+                b: r("left_back", "edge_2"),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: true,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+            },
+        ];
+        template.compile().unwrap();
+
+        let filter_ids = |piece: Option<&str>| -> Vec<&str> {
+            template
+                .seams
+                .iter()
+                .filter(|s| seam_matches_piece(s, piece))
+                .map(|s| s.id.as_str())
+                .collect()
+        };
+
+        let yoke = filter_ids(Some("front_yoke"));
+        assert_eq!(yoke, vec!["s_neck_chain"]);
+        assert_eq!(yoke.len(), 1);
+
+        let rback = filter_ids(Some("right_back"));
+        assert_eq!(
+            rback,
+            vec!["s_neck_chain", "s_facing_stack", "s_right_trim"]
+        );
+        assert_eq!(rback.len(), 3);
+
+        let pocket = filter_ids(Some("pocket"));
+        assert_eq!(pocket, vec!["s_right_trim", "s_pocket_wrap"]);
+        assert_eq!(pocket.len(), 2);
+
+        let all = filter_ids(None);
+        assert_eq!(
+            all,
+            vec![
+                "s_neck_chain",
+                "s_facing_stack",
+                "s_right_trim",
+                "s_pocket_wrap"
+            ]
+        );
+        assert_eq!(all.len(), 4);
+
+        let mut authoring = super::super::authoring_ui::AuthoringUi {
+            tool: super::super::authoring_ui::Tool::Sew,
+            ends: vec![r("collar", "edge_1")],
+            ..Default::default()
+        };
+        let target_seam = template
+            .seams
+            .iter()
+            .find(|s| s.id == "s_facing_stack")
+            .unwrap();
+        select_seam_row_in(
+            &mut authoring,
+            target_seam.a.clone(),
+            "s_facing_stack".into(),
+        );
+        assert!(authoring.tool == super::super::authoring_ui::Tool::Edit);
+        assert!(authoring.ends.is_empty());
+        assert!(
+            authoring.edge.as_ref().is_some_and(|e| {
+                e.panel == target_seam.a.panel && e.edge == target_seam.a.edge
+            })
+        );
+        assert_eq!(authoring.selection.seam.as_deref(), Some("s_facing_stack"));
+        let del = resolve_delete_for(
+            &template,
+            &authoring,
+            true,
+            true,
+            super::super::i18n::Language::English,
+        );
+        assert!(
+            matches!(&del, DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == "s_facing_stack")),
+            "expected RemoveSeam(s_facing_stack), got {del:?}"
         );
     }
 }
