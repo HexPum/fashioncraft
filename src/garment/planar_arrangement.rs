@@ -757,6 +757,13 @@ impl PlanarArrangement {
             incident[e.v].push((e_idx, e.u));
         }
 
+        let edge_has_line = |e_idx: usize| -> bool {
+            self.edges[e_idx]
+                .provenance
+                .iter()
+                .any(|p| matches!(p.source, SourceId::Line(_)))
+        };
+
         for (v_idx, inc) in incident.iter().enumerate() {
             if inc.len() < 2 {
                 continue;
@@ -779,6 +786,12 @@ impl PlanarArrangement {
             for k in 0..deg {
                 let (_, _, e_a, d_mat_a, d_met_a) = rays[k];
                 let (_, _, e_b, d_mat_b, d_met_b) = rays[(k + 1) % deg];
+                // Outline corners and same-hole corners are existing material geometry,
+                // not junctions: enforce the angle floor only when at least one incident
+                // edge carries an internal line (open line or closed internal shape).
+                if !edge_has_line(e_a) && !edge_has_line(e_b) {
+                    continue;
+                }
                 let mat_deg = unsigned_angle_deg(d_mat_a, d_mat_b);
                 let met_deg = unsigned_angle_deg(d_met_a, d_met_b);
                 if mat_deg < MIN_JUNCTION_ANGLE_DEG || met_deg < MIN_METRIC_JUNCTION_ANGLE_DEG {
@@ -799,11 +812,16 @@ impl PlanarArrangement {
 
     /// Pick a deterministic, meaningful pair of semantic names for two atomic edges meeting at a vertex.
     fn pick_edge_pair_names(&self, e_a: usize, e_b: usize) -> (String, String) {
-        let names_for = |e_idx: usize| -> Vec<String> {
-            let mut names: Vec<String> = self.edges[e_idx]
+        let names_for = |e_idx: usize| -> Vec<(bool, String)> {
+            let mut names: Vec<(bool, String)> = self.edges[e_idx]
                 .provenance
                 .iter()
-                .map(|&p| self.semantic_name(p).to_string())
+                .map(|&p| {
+                    (
+                        matches!(p.source, SourceId::Line(_)),
+                        self.semantic_name(p).to_string(),
+                    )
+                })
                 .collect();
             names.sort();
             names.dedup();
@@ -811,19 +829,30 @@ impl PlanarArrangement {
         };
         let na = names_for(e_a);
         let nb = names_for(e_b);
-        for a in &na {
-            for b in &nb {
+        let mut best_with_line: Option<(String, String)> = None;
+        let mut best_any: Option<(String, String)> = None;
+        for (la, a) in &na {
+            for (lb, b) in &nb {
                 if a != b {
-                    return if a <= b {
+                    let pair = if a <= b {
                         (a.clone(), b.clone())
                     } else {
                         (b.clone(), a.clone())
                     };
+                    if (*la || *lb) && best_with_line.as_ref().is_none_or(|cur| pair < *cur) {
+                        best_with_line = Some(pair.clone());
+                    }
+                    if best_any.as_ref().is_none_or(|cur| pair < *cur) {
+                        best_any = Some(pair);
+                    }
                 }
             }
         }
-        let a = na.first().cloned().unwrap_or_default();
-        let b = nb.first().cloned().unwrap_or_default();
+        if let Some(pair) = best_with_line.or(best_any) {
+            return pair;
+        }
+        let a = na.first().map(|(_, s)| s.clone()).unwrap_or_default();
+        let b = nb.first().map(|(_, s)| s.clone()).unwrap_or_default();
         if a <= b { (a, b) } else { (b, a) }
     }
 
@@ -5620,6 +5649,77 @@ mod tests {
             unique.len(),
             la_verts.len(),
             "open U-shape L_a must remain a simple open polyline with distinct vertices"
+        );
+    }
+
+    #[test]
+    fn outline_and_hole_narrow_corners_are_excluded_from_junction_angle_floor() {
+        let settings = MeshingSettings::default();
+        // Narrow 0.10° top slit with two small crossing lines at (0.075, 0.075).
+        let slit_outer = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.3, 0.0),
+            DVec2::new(0.3, 0.3),
+            DVec2::new(0.1501, 0.3),
+            DVec2::new(0.15, 0.18),
+            DVec2::new(0.1499, 0.3),
+            DVec2::new(0.0, 0.3),
+        ];
+        let slit_names: Vec<String> = ["bottom", "right", "top_r", "s1", "s2", "top_l", "left"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let l_h = straight_line(
+            "h",
+            vec![DVec2::new(0.05, 0.075), DVec2::new(0.10, 0.075)],
+            false,
+        );
+        let l_v = straight_line(
+            "v",
+            vec![DVec2::new(0.075, 0.05), DVec2::new(0.075, 0.10)],
+            false,
+        );
+        let arr = PlanarArrangement::build(
+            &slit_outer,
+            &slit_names,
+            &[],
+            &[l_h.clone(), l_v.clone()],
+            &settings,
+        )
+        .expect("0.10° outline slit corner must not trigger junction angle floor");
+        assert_eq!(arr.junction_vertices.len(), 1);
+
+        // Narrow 0.10° dart-like CW hole with crossing lines elsewhere.
+        let (sq_outer, sq_names) = unit_square();
+        let dart_hole = Hole {
+            points: vec![
+                DVec2::new(0.7, 0.2),
+                DVec2::new(0.6999, 0.5),
+                DVec2::new(0.7, 0.8),
+                DVec2::new(0.7001, 0.5),
+            ],
+            edges: ["d0", "d1", "d2", "d3"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        };
+        let arr_hole =
+            PlanarArrangement::build(&sq_outer, &sq_names, &[dart_hole], &[l_h, l_v], &settings)
+                .expect("narrow dart-like hole corner must not trigger junction angle floor");
+        assert_eq!(arr_hole.junction_vertices.len(), 1);
+
+        // A line collinear with one slit edge `s1` meeting `s2` at 0.10° MUST be rejected and
+        // name the internal line (`z_collinear`) alongside `s2`.
+        let collinear = straight_line(
+            "z_collinear",
+            vec![DVec2::new(0.1501, 0.3), DVec2::new(0.15, 0.18)],
+            false,
+        );
+        let err = PlanarArrangement::build(&slit_outer, &slit_names, &[], &[collinear], &settings)
+            .expect_err("line collinear with s1 meeting s2 at 0.10° must be rejected");
+        assert!(
+            err.contains("z_collinear") && err.contains("s2"),
+            "error must name the internal line and meeting edge: {err}"
         );
     }
 }

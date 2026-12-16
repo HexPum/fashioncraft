@@ -192,12 +192,13 @@ fn disjoint_segment_distance(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> f64 {
 pub(crate) enum ValidatedDomain {
     /// Legacy disjoint (`eps = 1e-12 m`) with no `<= EPS_SNAP_M` near-miss involving a `Line`.
     LegacyDisjoint,
-    /// Legacy disjoint (`eps = 1e-12 m`) with a `<= EPS_SNAP_M` `Line` near-miss; fallback
-    /// arrangement is already built and validated so `validate_geometry`, `grading::apply::check`,
-    /// and `build` accept/reject the exact same panels.
-    LegacyDisjointWithFallback(PlanarArrangement),
+    /// Legacy disjoint (`eps = 1e-12 m`) with a `<= EPS_SNAP_M` `Line` near-miss. Validation
+    /// accepts this identically to v0.2.8 / `71da698`; meshing tries the unmodified legacy
+    /// triangulation first and builds the fallback arrangement only if legacy triangulation fails
+    /// or yields a degenerate material triangle (`area <= 1e-14 m²`).
+    LegacyDisjointWithFallback { outer_segment_names: Vec<String> },
     /// Legacy disjointness failed (touching/crossing/shared-edge lines); arrangement validated.
-    Arranged(PlanarArrangement),
+    Arranged(Box<PlanarArrangement>),
 }
 
 /// Shared crate-internal validation and arrangement entry point used by `domain::validate`,
@@ -214,15 +215,28 @@ pub(crate) fn validate_and_arrange_raw(
     lines: &[InternalLine],
     settings: &MeshingSettings,
 ) -> Result<ValidatedDomain, String> {
+    settings.validate()?;
     if holes.len() > MAX_HOLES_PER_PANEL || lines.len() > MAX_INTERNAL_LINES_PER_PANEL {
         return Err(format!(
             "At most {MAX_HOLES_PER_PANEL} holes and {MAX_INTERNAL_LINES_PER_PANEL} internal lines are supported per panel"
         ));
     }
+    if outer.len() < 3 || outer.iter().any(|p| !p.is_finite()) {
+        return Err("Polygon outline requires at least 3 finite points".into());
+    }
     if outer_segment_names.len() != outer.len() {
         return Err("Outer segment names must match outer contour length".into());
     }
-    let mut names: BTreeSet<&str> = reserved_outer_names.iter().map(String::as_str).collect();
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for name in reserved_outer_names {
+        if !name_ok(name) || !names.insert(name.as_str()) {
+            return Err("Invalid/duplicate polygon edge name".into());
+        }
+    }
+    simple(outer, true)?;
+    if area(outer) <= 1e-8 {
+        return Err("Polygon must have positive signed area in (u,v)".into());
+    }
     let mut budget = outer.len();
 
     let mut hole_aabbs: Vec<(DVec2, DVec2)> = Vec::with_capacity(holes.len());
@@ -266,7 +280,7 @@ pub(crate) fn validate_and_arrange_raw(
             }
         }
         let grid = EdgeGrid::new(&contour_segs, 2.0 * EPS_SNAP_M);
-        for (i, j) in grid.candidate_pairs(&contour_segs, 1e-12) {
+        for (i, j) in grid.candidate_pairs(&contour_segs, 2e-12) {
             if contour_tags[i] == contour_tags[j] {
                 continue;
             }
@@ -399,20 +413,78 @@ pub(crate) fn validate_and_arrange_raw(
     if legacy_disjoint && !has_line_near_miss {
         Ok(ValidatedDomain::LegacyDisjoint)
     } else if legacy_disjoint {
-        let arrangement =
-            PlanarArrangement::build(outer, outer_segment_names, holes, lines, settings)?;
-        Ok(ValidatedDomain::LegacyDisjointWithFallback(arrangement))
+        Ok(ValidatedDomain::LegacyDisjointWithFallback {
+            outer_segment_names: outer_segment_names.to_vec(),
+        })
     } else {
         let arrangement =
             PlanarArrangement::build(outer, outer_segment_names, holes, lines, settings)?;
-        Ok(ValidatedDomain::Arranged(arrangement))
+        Ok(ValidatedDomain::Arranged(Box::new(arrangement)))
     }
 }
 
 pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
-    let outer_segment_names = if outer.is_empty() {
-        Vec::new()
-    } else {
+    if outer.is_empty() {
+        // Preserve historical empty-outer behavior checked by `domain_validate_does_not_panic_on_empty_outer`.
+        poly.meshing_settings().validate()?;
+        if poly.holes.len() > MAX_HOLES_PER_PANEL || poly.lines.len() > MAX_INTERNAL_LINES_PER_PANEL
+        {
+            return Err(format!(
+                "At most {MAX_HOLES_PER_PANEL} holes and {MAX_INTERNAL_LINES_PER_PANEL} internal lines are supported per panel"
+            ));
+        }
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for name in &poly.edges {
+            if !name_ok(name) || !names.insert(name.as_str()) {
+                return Err("Invalid/duplicate polygon edge name".into());
+            }
+        }
+        let mut budget = 0usize;
+        for hole in &poly.holes {
+            budget += hole.points.len();
+            if budget > MAX_PANEL_SAMPLES {
+                return Err("Outline and internal-line sampling budget exceeded".into());
+            }
+            if !(3..=4096).contains(&hole.points.len())
+                || hole.edges.len() != hole.points.len()
+                || area(&hole.points) >= -1e-8
+            {
+                return Err(
+                    "Invalid hole: a clockwise outline and named edges are required".into(),
+                );
+            }
+            for name in &hole.edges {
+                if !name_ok(name) || !names.insert(name) {
+                    return Err("Duplicate or invalid boundary name".into());
+                }
+            }
+            simple(&hole.points, true)?;
+            if !inside(hole.points[0], outer) {
+                return Err("Hole lies outside the panel".into());
+            }
+        }
+        if let Some(line) = poly.lines.first() {
+            if !name_ok(&line.id) || !names.insert(&line.id) {
+                return Err("Duplicate or invalid internal-line name".into());
+            }
+            if line.group.as_deref().is_some_and(|g| !name_ok(g)) {
+                return Err("Invalid internal-line group name".into());
+            }
+            let points = line.samples()?;
+            budget += points.len();
+            if budget > MAX_PANEL_SAMPLES {
+                return Err("Outline and internal-line sampling budget exceeded".into());
+            }
+            if line.closed {
+                simple(&points[..points.len() - 1], true)?;
+            } else {
+                simple(&points, false)?;
+            }
+            return Err("The internal line must stay inside the fabric".into());
+        }
+        return Ok(());
+    }
+    let outer_segment_names = {
         let mut names = Vec::with_capacity(outer.len());
         let mut matched = poly.points.len() == poly.edges.len() && !poly.points.is_empty();
         if matched {

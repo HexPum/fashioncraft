@@ -268,6 +268,42 @@ impl PolygonPattern {
     pub fn validate_geometry(&self) -> Result<Vec<DVec2>, String> {
         self.validate_for_build().map(|v| v.points)
     }
+    /// Internal test helper reporting which domain validation / meshing path `build` takes.
+    #[doc(hidden)]
+    pub fn domain_validation_kind(&self) -> Result<&'static str, String> {
+        let validated = self.validate_for_build()?;
+        if self.holes.is_empty() && self.lines.is_empty() {
+            return Ok("boundary_only");
+        }
+        Ok(match validated.domain {
+            super::domain::ValidatedDomain::LegacyDisjoint => "legacy_disjoint",
+            super::domain::ValidatedDomain::LegacyDisjointWithFallback { .. } => {
+                "legacy_disjoint_with_fallback"
+            }
+            super::domain::ValidatedDomain::Arranged(_) => "arranged",
+        })
+    }
+    /// Internal test helper invoking the unmodified legacy triangulator directly for
+    /// cross-platform bit-identity checks without arrangement fallback.
+    #[doc(hidden)]
+    pub fn build_legacy_direct(&self, m: &Material) -> Result<MeshedPolygon, String> {
+        m.validate()?;
+        let ValidatedOutline {
+            points,
+            segments,
+            owners,
+            ..
+        } = self.validate_for_build()?;
+        let settings = self.meshing_settings();
+        let contour = meshing::triangulate_domain_legacy(
+            &points,
+            &segments,
+            &self.holes,
+            &self.lines,
+            &settings,
+        )?;
+        self.assemble_meshed_polygon(m, &segments, &owners, contour)
+    }
     pub fn build(&self, m: &Material) -> Result<MeshedPolygon, String> {
         m.validate()?;
         let ValidatedOutline {
@@ -277,12 +313,7 @@ impl PolygonPattern {
             domain,
         } = self.validate_for_build()?;
         let settings = self.meshing_settings();
-        let meshing::TriangulatedContour {
-            uv,
-            faces,
-            boundaries: parts,
-            junction_vertices,
-        } = if self.holes.is_empty() && self.lines.is_empty() {
+        let contour = if self.holes.is_empty() && self.lines.is_empty() {
             meshing::triangulate(&points, &segments, &settings)?
         } else {
             meshing::triangulate_validated(
@@ -294,8 +325,23 @@ impl PolygonPattern {
                 domain,
             )?
         };
+        self.assemble_meshed_polygon(m, &segments, &owners, contour)
+    }
+    fn assemble_meshed_polygon(
+        &self,
+        m: &Material,
+        segments: &[String],
+        owners: &[usize],
+        contour: meshing::TriangulatedContour,
+    ) -> Result<MeshedPolygon, String> {
+        let meshing::TriangulatedContour {
+            uv,
+            faces,
+            boundaries: parts,
+            junction_vertices,
+        } = contour;
         let mut boundaries = BTreeMap::<String, Vec<usize>>::new();
-        for (part, owner) in segments.iter().zip(owners) {
+        for (part, &owner) in segments.iter().zip(owners) {
             let chain = boundaries.entry(self.edges[owner].clone()).or_default();
             let ids = &parts[part];
             if chain.is_empty() {

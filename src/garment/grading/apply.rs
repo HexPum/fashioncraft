@@ -652,7 +652,7 @@ fn grade_internal_lines(
                         // Sub-arc scaling when `t_k` aligns with an incident span sharing a
                         // sub-arc `[tau_b0, tau_b1]` of cubic outer edge `edge`.
                         let mut sub_ratios: Vec<f64> = Vec::new();
-                        if t_k.normalize().dot(tb_hat).abs() > 0.99 {
+                        if safe_unit_vec(t_k).is_some_and(|tu| tu.dot(tb_hat).abs() > 0.99) {
                             for (a, b) in incident_spans(k, m, base_line.closed) {
                                 let (Some(u_a), Some(u_b)) = (
                                     anchor_u_on_edge(pins[a], edge, n),
@@ -718,9 +718,9 @@ fn grade_internal_lines(
             }
             let p_k = base_line.points[k];
             let out_p = out_line.points[k];
-            let t_unit = t_k.normalize();
             out_line.tangents[k] = match pin {
                 AnchorPin::OuterCorner(corner) => {
+                    let t_unit = safe_unit_vec(t_k).unwrap_or(DVec2::ZERO);
                     let i_prev = (corner + n - 1) % n;
                     let i_next = corner;
                     let spans = incident_spans(k, m, base_line.closed);
@@ -807,15 +807,24 @@ fn grade_internal_lines(
     Ok(())
 }
 
+/// Normalize a finite non-zero vector without underflow/overflow on subnormal-squared inputs.
+fn safe_unit_vec(v: DVec2) -> Option<DVec2> {
+    let scale = v.abs().max_element();
+    if !scale.is_finite() || scale == 0.0 {
+        return None;
+    }
+    (v / scale).try_normalize()
+}
+
 /// The checks a compiled panel would fail: a crossing or reversed outline, holes and lines
 /// leaving the fabric.
 pub fn check(poly: &PolygonPattern) -> Result<(), String> {
-    let outer = poly.outer_points()?;
-    if crate::garment::domain::area(&outer) <= 0. {
+    if let Ok(outer) = poly.outer_points()
+        && crate::garment::domain::area(&outer) <= 0.
+    {
         return Err("the outline turns inside out".into());
     }
-    crate::garment::domain::simple(&outer, true)?;
-    crate::garment::domain::validate(poly, &outer)
+    poly.validate_for_build().map(|_| ())
 }
 
 /// The panel `id` in `size` of its group, or `None` when it has no polygon. The base size

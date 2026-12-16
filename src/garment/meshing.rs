@@ -436,9 +436,6 @@ pub fn triangulate_domain(
     lines: &[super::domain::InternalLine],
     settings: &MeshingSettings,
 ) -> Result<TriangulatedContour, String> {
-    if holes.is_empty() && lines.is_empty() {
-        return triangulate_domain_legacy(points, names, holes, lines, settings);
-    }
     let domain =
         super::domain::validate_and_arrange_raw(points, names, names, holes, lines, settings)?;
     triangulate_validated(points, names, holes, lines, settings, domain)
@@ -464,12 +461,16 @@ pub(crate) fn triangulate_validated(
         ValidatedDomain::LegacyDisjoint => {
             triangulate_domain_legacy(points, names, holes, lines, settings)
         }
-        ValidatedDomain::LegacyDisjointWithFallback(arrangement) => {
-            match triangulate_domain_legacy(points, names, holes, lines, settings) {
-                Ok(mesh) if !has_degenerate_material_triangle(&mesh) => Ok(mesh),
-                _ => triangulate_arrangement(names, &arrangement, settings),
+        ValidatedDomain::LegacyDisjointWithFallback {
+            outer_segment_names,
+        } => match triangulate_domain_legacy(points, names, holes, lines, settings) {
+            Ok(mesh) if !has_degenerate_material_triangle(&mesh) => Ok(mesh),
+            _ => {
+                let arrangement =
+                    PlanarArrangement::build(points, &outer_segment_names, holes, lines, settings)?;
+                triangulate_arrangement(names, &arrangement, settings)
             }
-        }
+        },
         ValidatedDomain::Arranged(arrangement) => {
             triangulate_arrangement(names, &arrangement, settings)
         }
@@ -630,8 +631,8 @@ fn assemble_atomic_chain(
         let mut iter_forward = seg.iter().copied();
         let mut iter_reverse = seg.iter().rev().copied();
         let first = match de.direction {
-            EdgeDirection::Forward => iter_forward.next().unwrap(),
-            EdgeDirection::Reverse => iter_reverse.next().unwrap(),
+            EdgeDirection::Forward => iter_forward.next().ok_or_else(|| missing_err.to_string())?,
+            EdgeDirection::Reverse => iter_reverse.next().ok_or_else(|| missing_err.to_string())?,
         };
         if chain.is_empty() {
             chain.push(first);
@@ -950,7 +951,7 @@ fn triangulate_arrangement(
 
 /// Unmodified legacy triangulation path for boundary-only and legacy-disjoint domains
 /// (preserves bit-identical meshes for every valid v0.2.8 file).
-fn triangulate_domain_legacy(
+pub(crate) fn triangulate_domain_legacy(
     points: &[DVec2],
     names: &[String],
     holes: &[super::domain::Hole],

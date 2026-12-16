@@ -1062,8 +1062,9 @@ fn crossing_internal_lines_drop_the_crossing_one_with_note_and_prepare() {
 }
 
 /// DXF import must never regress for shallow-angle crossings (below and above the 2° floor) or
-/// crossings close to the outline: valid lines stay and compile, while rejected/unmeshable lines
-/// are dropped with notes so `convert` and `prepare` always succeed.
+/// crossings close to the outline: valid lines stay and compile with shared crossing vertices,
+/// while rejected/unmeshable/too-close lines are dropped with specific notes so `convert` and
+/// `prepare` always succeed.
 #[test]
 fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
     let settings = MeshingSettings {
@@ -1072,8 +1073,8 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
     };
     let base = sample();
 
-    // (a) Crossing below the 2° material floor (1.0°): Line 2 must be dropped with a note and
-    // prepare must succeed.
+    // (a) Crossing below the 2° material floor (1.0°): Line 2 must be dropped with a note naming
+    // the acute junction angle, and prepare must succeed.
     {
         let angle = 1.0_f64.to_radians();
         let dx = 60.0 * angle.cos();
@@ -1102,11 +1103,10 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
             .collect();
         assert_eq!(kept_ids, vec!["line_1"]);
         assert!(
-            converted
-                .notes
-                .iter()
-                .any(|n| n.contains("Internal line 2")),
-            "expected note dropping 1° crossing Line 2, got {:?}",
+            converted.notes.iter().any(|n| {
+                n.contains("Internal line 2") && n.contains("1.00°") && n.contains("minimum 2.0°")
+            }),
+            "expected acute junction-angle note dropping 1° crossing Line 2, got {:?}",
             converted.notes
         );
         let edit = template::prepare(
@@ -1116,16 +1116,13 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
             &base.fabrics[0].id,
             settings.clone(),
             DVec3::new(3., 1.5, 0.),
-        );
-        assert!(
-            edit.is_ok(),
-            "prepare failed for 1° crossing: {:?}",
-            edit.err()
-        );
+        )
+        .expect("prepare failed for 1° crossing");
+        assert!(edit.template.compile().is_ok());
     }
 
-    // (b) Crossing just above the 2° material floor (2.5°): kept and compiles cleanly (or if a
-    // finer crossing exhausts the mesher, dropped with a note), and prepare succeeds.
+    // (b) Crossing just above the 2° material floor (2.5°): both lines must be kept with no
+    // "Internal line 2" note, and the compiled garment from prepare must share the crossing vertex.
     {
         let angle = 2.5_f64.to_radians();
         let dx = 60.0 * angle.cos();
@@ -1146,20 +1143,26 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
         let text = handmade_metric_block("SHALLOW_ABOVE", "ShallowAbove", &entities);
         let file = read(&text, ReadOptions::default()).unwrap();
         let converted = template::convert(&file.pieces[0]).unwrap();
-        assert!(
-            converted.polygon.lines.iter().any(|l| l.id == "line_1"),
-            "line_1 must remain"
+        let kept_ids: Vec<&str> = converted
+            .polygon
+            .lines
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert_eq!(
+            kept_ids,
+            vec!["line_1", "line_2"],
+            "2.5° crossing must keep both lines: {:?}",
+            converted.notes
         );
-        if !converted.polygon.lines.iter().any(|l| l.id == "line_2") {
-            assert!(
-                converted
-                    .notes
-                    .iter()
-                    .any(|n| n.contains("Internal line 2")),
-                "if 2.5° line_2 is dropped, it must carry a note: {:?}",
-                converted.notes
-            );
-        }
+        assert!(
+            !converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 2")),
+            "unexpected note for kept 2.5° line_2: {:?}",
+            converted.notes
+        );
         let edit = template::prepare(
             &base,
             &file,
@@ -1169,12 +1172,34 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
             DVec3::new(3., 1.5, 0.),
         )
         .expect("prepare failed for 2.5° crossing");
-        assert!(edit.template.compile().is_ok());
+        let compiled = edit.template.compile().expect("2.5° garment compiles");
+        let panel_range = compiled
+            .panels
+            .iter()
+            .find(|p| p.id == edit.selected.as_deref().unwrap())
+            .expect("imported panel range");
+        let chain1 = &panel_range.boundaries["line_1"];
+        let chain2 = &panel_range.boundaries["line_2"];
+        let shared: Vec<usize> = chain1
+            .iter()
+            .copied()
+            .filter(|v| chain2.contains(v))
+            .collect();
+        assert_eq!(
+            shared.len(),
+            1,
+            "2.5° line_1 and line_2 must share exactly one crossing vertex, got {shared:?}"
+        );
+        assert!(
+            compiled.mesh.uv[shared[0]].distance(DVec2::new(0.10, 0.15)) < 1e-12,
+            "shared 2.5° crossing vertex should lie at (0.10, 0.15) m, got {:?}",
+            compiled.mesh.uv[shared[0]]
+        );
     }
 
     // (c) Crossing very close to the outline (0.30 mm from bottom edge, vertical arm starting
-    // 0.16 mm from bottom edge): must either compile cleanly or drop offending line with a note,
-    // and prepare must succeed.
+    // 0.16 mm from bottom edge — above 0.15 mm trim threshold and 0.10 mm clearance): both lines
+    // must be kept with no "Internal line 2" note, and share the crossing vertex at (0.10, 0.00030).
     {
         let mut entities = String::new();
         entities.push_str(&dxf_polyline(
@@ -1188,20 +1213,26 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
         let text = handmade_metric_block("NEAR_OUTLINE", "NearOutline", &entities);
         let file = read(&text, ReadOptions::default()).unwrap();
         let converted = template::convert(&file.pieces[0]).unwrap();
-        assert!(
-            converted.polygon.lines.iter().any(|l| l.id == "line_1"),
-            "line_1 must remain"
+        let kept_ids: Vec<&str> = converted
+            .polygon
+            .lines
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert_eq!(
+            kept_ids,
+            vec!["line_1", "line_2"],
+            "0.30/0.16 mm near-outline crossing must keep both lines: {:?}",
+            converted.notes
         );
-        if !converted.polygon.lines.iter().any(|l| l.id == "line_2") {
-            assert!(
-                converted
-                    .notes
-                    .iter()
-                    .any(|n| n.contains("Internal line 2")),
-                "if near-outline crossing line_2 is dropped, it must carry a note: {:?}",
-                converted.notes
-            );
-        }
+        assert!(
+            !converted
+                .notes
+                .iter()
+                .any(|n| n.contains("Internal line 2")),
+            "unexpected note for kept near-outline line_2: {:?}",
+            converted.notes
+        );
         let edit = template::prepare(
             &base,
             &file,
@@ -1211,13 +1242,85 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
             DVec3::new(3., 1.5, 0.),
         )
         .expect("prepare failed for crossing next to outline");
+        let compiled = edit
+            .template
+            .compile()
+            .expect("near-outline crossing garment compiles");
+        let panel_range = compiled
+            .panels
+            .iter()
+            .find(|p| p.id == edit.selected.as_deref().unwrap())
+            .expect("imported panel range");
+        let chain1 = &panel_range.boundaries["line_1"];
+        let chain2 = &panel_range.boundaries["line_2"];
+        let shared: Vec<usize> = chain1
+            .iter()
+            .copied()
+            .filter(|v| chain2.contains(v))
+            .collect();
+        assert_eq!(
+            shared.len(),
+            1,
+            "near-outline line_1 and line_2 must share exactly one crossing vertex, got {shared:?}"
+        );
+        assert!(
+            compiled.mesh.uv[shared[0]].distance(DVec2::new(0.10, 0.29970)) < 1e-12,
+            "shared near-outline crossing vertex should lie at (0.10, 0.29970) m (Y-flipped from DXF y = 0.30 mm), got {:?}",
+            compiled.mesh.uv[shared[0]]
+        );
+    }
+
+    // (c2) Crossing whose vertical arm starts within 0.15 mm of the outline (y = 0.10 mm) across
+    // a horizontal line at y = 1.05 mm: the importer's 1.0 mm inward pullback lands at y = 1.10 mm
+    // (0.05 mm < 0.10 mm clearance), dropping line_2 with a "too close" note while prepare succeeds.
+    {
+        let mut entities = String::new();
+        entities.push_str(&dxf_polyline(
+            1,
+            &[(0., 0.), (200., 0.), (200., 300.), (0., 300.)],
+            true,
+        ));
+        entities.push_str(&dxf_polyline(8, &[(20., 1.05), (180., 1.05)], false));
+        entities.push_str(&dxf_polyline(8, &[(100., 0.10), (100., 120.0)], false));
+        entities.push_str("0\nLINE\n8\n7\n10\n100\n20\n50\n30\n0\n11\n100\n21\n250\n31\n0\n");
+        let text = handmade_metric_block("NEAR_OUTLINE_TRIM", "NearOutlineTrim", &entities);
+        let file = read(&text, ReadOptions::default()).unwrap();
+        let converted = template::convert(&file.pieces[0]).unwrap();
+        let kept_ids: Vec<&str> = converted
+            .polygon
+            .lines
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert_eq!(
+            kept_ids,
+            vec!["line_1"],
+            "pulled-back near-outline arm within 0.05 mm of line_1 must drop line_2: {:?}",
+            converted.notes
+        );
+        assert!(
+            converted.notes.iter().any(|n| {
+                n.contains("Internal line 2") && n.contains("too close") && n.contains("0.0500 mm")
+            }),
+            "expected 'too close (0.0500 mm)' note for line_2, got {:?}",
+            converted.notes
+        );
+        let edit = template::prepare(
+            &base,
+            &file,
+            &[0],
+            &base.fabrics[0].id,
+            settings.clone(),
+            DVec3::new(3., 1.5, 0.),
+        )
+        .expect("prepare failed for pulled-back near-outline crossing");
         assert!(edit.template.compile().is_ok());
     }
 
     // (d) Kept crossing lines that pass domain validation (77 arrangement vertices) and the
     // 0.1 mm clearance check (0.15 mm spacing) but exhaust the default mesher's 20,000-vertex
-    // budget: `convert` must catch the mesher rejection in its isolation fallback, drop the
-    // offending lines with notes, and `prepare` must still succeed.
+    // budget: `convert` must keep multiple crossing lines and drop the excess ones in its mesher
+    // isolation fallback with budget/refinement notes, and `prepare` must still succeed.
     {
         let mut entities = String::new();
         entities.push_str(&dxf_polyline(
@@ -1234,21 +1337,34 @@ fn dxf_shallow_crossings_and_near_outline_crossings_import_and_prepare() {
         let text = handmade_metric_block("MESHER_FALLBACK", "MesherFallback", &entities);
         let file = read(&text, ReadOptions::default()).unwrap();
         let converted = template::convert(&file.pieces[0]).unwrap();
+        assert!(
+            converted.polygon.lines.len() >= 2,
+            "mesher fallback must keep multiple crossing lines, kept {}",
+            converted.polygon.lines.len()
+        );
         let dropped_count = 26 - converted.polygon.lines.len();
         assert!(
             dropped_count > 0,
             "expected mesher budget fallback to drop excess crossing corridor lines, kept {}",
             converted.polygon.lines.len()
         );
-        let note_count = converted
+        let drop_notes: Vec<&String> = converted
             .notes
             .iter()
             .filter(|n| n.contains("Internal line ") && n.contains("left out"))
-            .count();
+            .collect();
         assert_eq!(
-            note_count, dropped_count,
+            drop_notes.len(),
+            dropped_count,
             "every mesher-dropped line must carry a note: {:?}",
             converted.notes
+        );
+        assert!(
+            drop_notes
+                .iter()
+                .all(|n| { n.contains("Delaunay refinement") || n.contains("vertex budget") }),
+            "every drop note in (d) must cite the mesher budget/refinement limit, got {:?}",
+            drop_notes
         );
         let edit = template::prepare(
             &base,

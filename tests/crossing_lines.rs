@@ -215,11 +215,22 @@ fn chain_length(uv: &[DVec2], chain: &[usize]) -> f64 {
 }
 
 /// Golden regression guard: every valid fixture in `examples/templates/*.json`,
-/// `tests/fixtures/rewrite/*.json`, basic presets, and `garment_spec` presets meshes
-/// bit-identically to base commit `71da698` (`uv` bits, triangles, boundaries, `mesh_signature`).
+/// `tests/fixtures/rewrite/*.json`, basic presets, `garment_spec` presets, and the
+/// `LegacyDisjointWithFallback` near-miss fixtures takes the unmodified legacy meshing path and
+/// produces a mesh bit-identical (`uv` bits, triangles, boundaries, `mesh_signature`) to calling
+/// `triangulate_domain_legacy` directly on every platform. On Linux x86-64, where the `71da698`
+/// golden hashes were recorded, every fixture is also pinned against the recorded SHA-256 table.
 #[test]
 fn historical_fixtures_mesh_bit_identically() {
-    // Recorded directly on base commit `71da698` (`v029-base`).
+    // Recorded SHA-256 hashes from base commit `71da698` (`v029-base`) are gated to Linux x86-64
+    // because platform libm differences (`sin`/`cos`/`atan2`/`pow` during `garment_spec` drafting
+    // and metric transforms) can shift floats by 1 ULP between OS/arch toolchains (e.g. macOS
+    // arm64 vs Linux x86-64 vs Windows) and flip a Delaunay edge on a few `garment_spec` pieces
+    // even when base `71da698` and this branch produce bit-identical meshes on that platform.
+    // On every platform, the same-run cross-check below verifies the unmodified legacy path and
+    // bit-identical `uv`, `triangles`, `boundaries`, and `mesh_signature` against a direct
+    // `triangulate_domain_legacy` call.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     const EXPECTED: &[(&str, &str, &str, &str, &str)] = &[
         (
             "example:curved-panels.json",
@@ -564,18 +575,167 @@ fn historical_fixtures_mesh_bit_identically() {
             "aeec3f78a177cbc39421207edd44d13fe647ae0655d2ae9dc9b79fc778abf6bc",
             "f3bb6c2a528f4db2",
         ),
+        (
+            "near-miss:8um-1.5deg",
+            "5146724fe0c70a72cf09465ff65342b1abe4cd62ec995d75838181355fef5cdc",
+            "6ed8b5bdcf93131907758006446206a535b1825a8456a764f5c6482f22cfecc7",
+            "b32b4f2390e7674cd2926de7eb76fedb1b1b42d3e965c997aa5f0175d5f67bb9",
+            "698a597d03b00726",
+        ),
+        (
+            "near-miss:0.4um-0.5deg",
+            "ce12da6b64816bffea5a181e66b559c3892b63ef9be15f27d2c46dba89e6ab04",
+            "9c7ce79adc67ba7e85326a6e26a721245c45a823c1d4a1c7e0949813ce21eaac",
+            "e640cd5436728c1a0abbbba2d0c396f881795497eb47d0741f4457b4ccc4eea1",
+            "43e1389bb5b75b5c",
+        ),
+        (
+            "near-miss:8um-90deg",
+            "ad0c8336ade24e10cc18f9de76044f3fe98576f53939cc130675773c6ed8e411",
+            "814fddd7231b1378e3718af9c7fbe9bc3b5d7b82cdf056777e1c6f2d99b2fc1e",
+            "2e86a0b57d70121b60e711646c376fee37381dd4f5079e328f70f26dc657f18e",
+            "b9ac8581dd45a9f6",
+        ),
     ];
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let default_mat = Material::default();
     let mut actual: Vec<(String, String, String, String, String)> = Vec::new();
+
+    let mut check_fixture = |label: String, template: &GarmentTemplate, expect_fallback: bool| {
+        let compiled = template.compile().unwrap();
+        let mut legacy_compiled = compiled.clone();
+        let mut saw_fallback = false;
+
+        for (panel, range) in template.panels.iter().zip(&compiled.panels) {
+            let Some(poly) = &panel.polygon else {
+                continue;
+            };
+            let kind = poly.domain_validation_kind().unwrap_or_else(|e| {
+                panic!("{label} ({}): domain_validation_kind failed: {e}", panel.id)
+            });
+            if expect_fallback {
+                assert_eq!(
+                    kind, "legacy_disjoint_with_fallback",
+                    "{label} ({}): expected LegacyDisjointWithFallback path, got {kind}",
+                    panel.id
+                );
+                saw_fallback = true;
+            } else {
+                assert!(
+                    matches!(kind, "boundary_only" | "legacy_disjoint"),
+                    "{label} ({}): historical fixture must take unmodified legacy fast path, got {kind}",
+                    panel.id
+                );
+            }
+
+            let actual_built = poly.build(&default_mat).unwrap();
+            let legacy_built = poly.build_legacy_direct(&default_mat).unwrap();
+            assert!(
+                actual_built.junction_vertices.is_empty(),
+                "{label} ({}): legacy path must emit no junction vertices",
+                panel.id
+            );
+            assert_eq!(
+                actual_built.mesh.uv.len(),
+                legacy_built.mesh.uv.len(),
+                "{label} ({}): uv count mismatch vs direct legacy",
+                panel.id
+            );
+            for (a, b) in actual_built.mesh.uv.iter().zip(&legacy_built.mesh.uv) {
+                assert_eq!(
+                    a.x.to_bits(),
+                    b.x.to_bits(),
+                    "{label} ({}): uv.x bits mismatch vs direct legacy",
+                    panel.id
+                );
+                assert_eq!(
+                    a.y.to_bits(),
+                    b.y.to_bits(),
+                    "{label} ({}): uv.y bits mismatch vs direct legacy",
+                    panel.id
+                );
+            }
+            let actual_tris: Vec<[usize; 3]> = actual_built
+                .mesh
+                .triangles
+                .iter()
+                .map(|t| t.vertices)
+                .collect();
+            let legacy_tris: Vec<[usize; 3]> = legacy_built
+                .mesh
+                .triangles
+                .iter()
+                .map(|t| t.vertices)
+                .collect();
+            assert_eq!(
+                actual_tris, legacy_tris,
+                "{label} ({}): triangles mismatch vs direct legacy",
+                panel.id
+            );
+            assert_eq!(
+                actual_built.boundaries, legacy_built.boundaries,
+                "{label} ({}): boundaries mismatch vs direct legacy",
+                panel.id
+            );
+
+            // Rebuild `legacy_compiled` panel geometry from the direct legacy call so
+            // `fixture_hashes` (including `mesh_signature`) cross-checks end-to-end.
+            let v0 = range.vertices.start;
+            assert_eq!(range.vertices.len(), legacy_built.mesh.uv.len());
+            for (k, &uv_legacy) in legacy_built.mesh.uv.iter().enumerate() {
+                legacy_compiled.mesh.uv[v0 + k] = uv_legacy;
+            }
+            assert_eq!(range.triangles.len(), legacy_built.mesh.triangles.len());
+            for (k, t_legacy) in legacy_built.mesh.triangles.iter().enumerate() {
+                legacy_compiled.mesh.triangles[range.triangles.start + k].vertices =
+                    t_legacy.vertices.map(|i| v0 + i);
+            }
+            let legacy_panel_boundaries: BTreeMap<String, Vec<usize>> = legacy_built
+                .boundaries
+                .iter()
+                .map(|(bname, chain)| (bname.clone(), chain.iter().map(|&i| v0 + i).collect()))
+                .collect();
+            let panel_idx = compiled
+                .panels
+                .iter()
+                .position(|p| p.id == range.id)
+                .unwrap();
+            legacy_compiled.panels[panel_idx].boundaries = legacy_panel_boundaries;
+        }
+        if expect_fallback {
+            assert!(
+                saw_fallback,
+                "{label}: expected at least one LegacyDisjointWithFallback polygon panel"
+            );
+        }
+
+        let actual_h = fixture_hashes(template, &compiled);
+        let legacy_h = fixture_hashes(template, &legacy_compiled);
+        assert_eq!(
+            actual_h.0, legacy_h.0,
+            "{label}: mesh.uv bits drifted from direct legacy triangulation"
+        );
+        assert_eq!(
+            actual_h.1, legacy_h.1,
+            "{label}: mesh.triangles drifted from direct legacy triangulation"
+        );
+        assert_eq!(
+            actual_h.2, legacy_h.2,
+            "{label}: panel boundaries drifted from direct legacy triangulation"
+        );
+        assert_eq!(
+            actual_h.3, legacy_h.3,
+            "{label}: mesh_signature drifted from direct legacy triangulation"
+        );
+        actual.push((label, actual_h.0, actual_h.1, actual_h.2, actual_h.3));
+    };
 
     for path in sorted_json_files(&root.join("examples/templates")) {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let text = std::fs::read_to_string(&path).unwrap();
         let template: GarmentTemplate = serde_json::from_str(&text).unwrap();
-        let compiled = template.compile().unwrap();
-        let (uv, tri, bnd, sig) = fixture_hashes(&template, &compiled);
-        actual.push((format!("example:{name}"), uv, tri, bnd, sig));
+        check_fixture(format!("example:{name}"), &template, false);
     }
 
     for path in sorted_json_files(&root.join("tests/fixtures/rewrite")) {
@@ -585,9 +745,7 @@ fn historical_fixtures_mesh_bit_identically() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         let template: GarmentTemplate = serde_json::from_str(&text).unwrap();
-        let compiled = template.compile().unwrap();
-        let (uv, tri, bnd, sig) = fixture_hashes(&template, &compiled);
-        actual.push((format!("rewrite:{name}"), uv, tri, bnd, sig));
+        check_fixture(format!("rewrite:{name}"), &template, false);
     }
 
     for (label, template) in [
@@ -600,9 +758,7 @@ fn historical_fixtures_mesh_bit_identically() {
             presets::basic(GarmentKind::Dress, 1),
         ),
     ] {
-        let compiled = template.compile().unwrap();
-        let (uv, tri, bnd, sig) = fixture_hashes(&template, &compiled);
-        actual.push((label.to_string(), uv, tri, bnd, sig));
+        check_fixture(label.to_string(), &template, false);
     }
 
     let body = Body::of_avatar(&root.join("assets/makehuman/mannequin.obj")).unwrap();
@@ -634,33 +790,85 @@ fn historical_fixtures_mesh_bit_identically() {
 
     for (id, spec) in specs {
         let built = garment_spec::compile(&spec, &body, None).unwrap();
-        let compiled = built.template.compile().unwrap();
-        let (uv, tri, bnd, sig) = fixture_hashes(&built.template, &compiled);
-        actual.push((format!("spec:{id}"), uv, tri, bnd, sig));
+        check_fixture(format!("spec:{id}"), &built.template, false);
+    }
+
+    // LegacyDisjointWithFallback fixtures (`<= 10 µm` disjoint near-misses that compiled cleanly
+    // on base `71da698` must keep compiling bit-identically via the unmodified legacy path).
+    let near_settings = MeshingSettings {
+        target_edge_m: 0.05,
+        ..Default::default()
+    };
+    let mut near_8um_15deg = rect_poly(0.5, 0.5, near_settings.clone());
+    near_8um_15deg
+        .lines
+        .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+    let rad15 = 1.5_f64.to_radians();
+    let s1 = DVec2::new(0.20, 0.25 + 8e-6);
+    let e1 = s1 + DVec2::new(rad15.cos(), rad15.sin()) * 0.15;
+    near_8um_15deg
+        .lines
+        .push(line("l2", &[(s1.x, s1.y), (e1.x, e1.y)], false));
+
+    let mut near_04um_05deg = rect_poly(0.5, 0.5, near_settings.clone());
+    near_04um_05deg
+        .lines
+        .push(line("base_line", &[(0.10, 0.25), (0.40, 0.25)], false));
+    let rad05 = 0.5_f64.to_radians();
+    let s2 = DVec2::new(0.20, 0.25 + 4e-7);
+    let e2 = s2 + DVec2::new(rad05.cos(), rad05.sin()) * 0.15;
+    near_04um_05deg
+        .lines
+        .push(line("near_acute", &[(s2.x, s2.y), (e2.x, e2.y)], false));
+
+    let mut near_8um_90deg = rect_poly(0.5, 0.5, near_settings);
+    near_8um_90deg
+        .lines
+        .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+    near_8um_90deg
+        .lines
+        .push(line("l2", &[(0.25, 0.25 + 8e-6), (0.25, 0.40)], false));
+
+    for (label, poly) in [
+        ("near-miss:8um-1.5deg", near_8um_15deg),
+        ("near-miss:0.4um-0.5deg", near_04um_05deg),
+        ("near-miss:8um-90deg", near_8um_90deg),
+    ] {
+        let template = single_panel_template(poly, 0.2);
+        check_fixture(label.to_string(), &template, true);
     }
 
     assert_eq!(
         actual.len(),
-        EXPECTED.len(),
-        "fixture count mismatch against base 71da698"
+        52,
+        "expected 49 historical + 3 near-miss fixtures"
     );
-    for ((name, uv, tri, bnd, sig), &(e_name, e_uv, e_tri, e_bnd, e_sig)) in
-        actual.iter().zip(EXPECTED.iter())
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        assert_eq!(name, e_name, "fixture order mismatch");
-        assert_eq!(uv, e_uv, "{name}: mesh.uv bits drifted from base 71da698");
         assert_eq!(
-            tri, e_tri,
-            "{name}: mesh.triangles drifted from base 71da698"
+            actual.len(),
+            EXPECTED.len(),
+            "fixture count mismatch against base 71da698"
         );
-        assert_eq!(
-            bnd, e_bnd,
-            "{name}: panel boundaries drifted from base 71da698"
-        );
-        assert_eq!(
-            sig, e_sig,
-            "{name}: mesh_signature drifted from base 71da698"
-        );
+        for ((name, uv, tri, bnd, sig), &(e_name, e_uv, e_tri, e_bnd, e_sig)) in
+            actual.iter().zip(EXPECTED.iter())
+        {
+            assert_eq!(name, e_name, "fixture order mismatch");
+            assert_eq!(uv, e_uv, "{name}: mesh.uv bits drifted from base 71da698");
+            assert_eq!(
+                tri, e_tri,
+                "{name}: mesh.triangles drifted from base 71da698"
+            );
+            assert_eq!(
+                bnd, e_bnd,
+                "{name}: panel boundaries drifted from base 71da698"
+            );
+            assert_eq!(
+                sig, e_sig,
+                "{name}: mesh_signature drifted from base 71da698"
+            );
+        }
     }
 }
 
@@ -1048,8 +1256,10 @@ fn crossing_mesh_preserves_angle_and_area_bounds_away_from_acute_junctions() {
         "error must never leak synthetic @part_ label: {e_val}"
     );
 
-    // 0.4 µm near-miss combined with a 0.5° approach (LegacyDisjointWithFallback parity):
-    // validate_geometry, grading::apply::check, and build must all reject identically.
+    // 0.4 µm near-miss combined with a 0.5° approach (LegacyDisjointWithFallback):
+    // compiled validly on base `71da698` (min_area > 1e-14 m²), so validation accepts it and
+    // build/triangulate_domain take the unmodified legacy path (bit-identical hashes are guarded
+    // in `historical_fixtures_mesh_bit_identically`).
     let mut near_acute = rect_poly(
         0.5,
         0.5,
@@ -1068,21 +1278,83 @@ fn crossing_mesh_preserves_angle_and_area_bounds_away_from_acute_junctions() {
         &[(start.x, start.y), (end.x, end.y)],
         false,
     ));
-    let n_val = near_acute
+    near_acute
         .validate_geometry()
-        .expect_err("0.4 µm + 0.5° must fail validate_geometry");
-    let n_chk =
-        apply::check(&near_acute).expect_err("0.4 µm + 0.5° must fail grading::apply::check");
-    let n_bld = near_acute
+        .expect("0.4 µm + 0.5° legacy-valid panel must pass validate_geometry");
+    apply::check(&near_acute)
+        .expect("0.4 µm + 0.5° legacy-valid panel must pass grading::apply::check");
+    let built_near_acute = near_acute
+        .build(&mat)
+        .expect("0.4 µm + 0.5° legacy-valid panel must build via unmodified legacy path");
+    assert!(
+        built_near_acute.junction_vertices.is_empty(),
+        "legacy path produces no arrangement junction vertices"
+    );
+
+    // 50 nm near-miss combined with a 0.5° approach: legacy triangulation yields a degenerate
+    // `<= 1e-14 m²` sliver (rejected by `build` on `71da698`), so `build`/`triangulate_domain`
+    // fall back to the arrangement and surface its `< 2.0°` junction angle error.
+    let mut sliver_acute = rect_poly(
+        0.5,
+        0.5,
+        MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        },
+    );
+    sliver_acute
+        .lines
+        .push(line("base_line", &[(0.10, 0.25), (0.40, 0.25)], false));
+    let s_sliv = DVec2::new(0.20, 0.25 + 5e-8);
+    let e_sliv = s_sliv + DVec2::new(rad05.cos(), rad05.sin()) * 0.15;
+    sliver_acute.lines.push(line(
+        "near_acute",
+        &[(s_sliv.x, s_sliv.y), (e_sliv.x, e_sliv.y)],
+        false,
+    ));
+    sliver_acute
+        .validate_geometry()
+        .expect("50 nm disjoint near-miss passes pre-meshing validate_geometry as on 71da698");
+    let sliv_err = sliver_acute
         .build(&mat)
         .err()
-        .expect("0.4 µm + 0.5° must fail build");
-    assert_eq!(n_val, n_chk);
-    assert_eq!(n_val, n_bld);
+        .expect("50 nm + 0.5° sliver triggers fallback arrangement and rejects < 2.0°");
     assert!(
-        n_val.contains("base_line") && n_val.contains("near_acute"),
-        "{n_val}"
+        sliv_err.contains("base_line") && sliv_err.contains("near_acute"),
+        "fallback error must name both lines: {sliv_err}"
     );
+    let sliv_tri_err = meshing::triangulate_domain(
+        &sliver_acute.points,
+        &sliver_acute.edges,
+        &sliver_acute.holes,
+        &sliver_acute.lines,
+        &sliver_acute.meshing_settings(),
+    )
+    .err()
+    .expect("triangulate_domain must surface the same fallback error");
+    assert_eq!(sliv_tri_err, sliv_err);
+
+    // 50 nm T-approach at 90°: legacy yields a `<= 1e-14 m²` sliver, so the fallback arrangement
+    // snaps it cleanly and compiles with 1 junction vertex.
+    let mut sliver_ortho = rect_poly(
+        0.6,
+        0.5,
+        MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        },
+    );
+    sliver_ortho
+        .lines
+        .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+    sliver_ortho
+        .lines
+        .push(line("l2", &[(0.35, 0.25 - 5e-8), (0.35, 0.10)], false));
+    let built_sliv_ortho = sliver_ortho
+        .build(&mat)
+        .expect("50 nm orthogonal near-miss falls back to arrangement and builds cleanly");
+    assert_eq!(built_sliv_ortho.junction_vertices.len(), 1);
+    assert_manifold_and_ccw(&built_sliv_ortho.mesh);
 
     // Duplicate poly.edges name in hole.edges or InternalLine.id must be rejected by both
     // validate_geometry and build.
@@ -2037,4 +2309,434 @@ fn performance_200_crossing_lines_quilting_grid() {
     assert_manifold_and_ccw(&built.mesh);
     let area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
     assert!((area - 1.0).abs() < 1e-10);
+}
+
+#[test]
+fn narrow_outline_slit_and_dart_hole_corners_are_not_junctions() {
+    let mat = Material::default();
+    let settings = MeshingSettings::default(); // 25 mm target_edge_m, max_vertices = 20_000.
+
+    let make_slit_panel = || PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.3, 0.0),
+            DVec2::new(0.3, 0.3),
+            DVec2::new(0.1501, 0.3),
+            DVec2::new(0.15, 0.18),
+            DVec2::new(0.1499, 0.3),
+            DVec2::new(0.0, 0.3),
+        ],
+        edges: vec![
+            "bottom".into(),
+            "right".into(),
+            "top_r".into(),
+            "s1".into(),
+            "s2".into(),
+            "top_l".into(),
+            "left".into(),
+        ],
+        subdivisions: 0,
+        meshing: Some(settings.clone()),
+        curves: BTreeMap::new(),
+        holes: vec![],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+
+    // Baseline: no lines and one disjoint line compile cleanly.
+    let slit_no_lines = make_slit_panel();
+    let built_no_lines = slit_no_lines
+        .build(&mat)
+        .expect("narrow slit with no lines must compile");
+    assert_manifold_and_ccw(&built_no_lines.mesh);
+
+    let mut slit_one_line = make_slit_panel();
+    slit_one_line
+        .lines
+        .push(line("l1", &[(0.05, 0.075), (0.10, 0.075)], false));
+    let built_one_line = slit_one_line
+        .build(&mat)
+        .expect("narrow slit with one line must compile");
+    assert_manifold_and_ccw(&built_one_line.mesh);
+
+    // (1) Narrow slit with two small lines crossing at (0.075, 0.075), far from the slit.
+    let mut slit_far = make_slit_panel();
+    slit_far
+        .lines
+        .push(line("h", &[(0.05, 0.075), (0.10, 0.075)], false));
+    slit_far
+        .lines
+        .push(line("v", &[(0.075, 0.05), (0.075, 0.10)], false));
+    slit_far
+        .validate_geometry()
+        .expect("slit with far crossing must validate");
+    apply::check(&slit_far).expect("slit with far crossing must pass apply::check");
+    let built_far = slit_far
+        .build(&mat)
+        .expect("slit with far crossing must build");
+    assert_manifold_and_ccw(&built_far.mesh);
+    assert_eq!(built_far.junction_vertices.len(), 1);
+
+    // (2) Narrow slit with an internal line crossing close to the slit tip (0.15, 0.18).
+    let mut slit_near = make_slit_panel();
+    slit_near
+        .lines
+        .push(line("near_h", &[(0.12, 0.175), (0.18, 0.175)], false));
+    slit_near
+        .lines
+        .push(line("near_v", &[(0.15, 0.15), (0.15, 0.178)], false));
+    slit_near
+        .validate_geometry()
+        .expect("slit with crossing close to tip must validate");
+    apply::check(&slit_near).expect("slit with crossing close to tip must pass apply::check");
+    let built_near = slit_near
+        .build(&mat)
+        .expect("slit with crossing close to tip must build");
+    assert_manifold_and_ccw(&built_near.mesh);
+    assert_eq!(built_near.junction_vertices.len(), 1);
+
+    // (3) Narrow dart-like HOLE (0.10° tips) with two crossing lines elsewhere.
+    let mut dart_hole = rect_poly(0.3, 0.3, settings.clone());
+    dart_hole.holes.push(Hole {
+        // Clockwise dart diamond: tips at (0.22, 0.05) and (0.22, 0.25), width 0.2 mm at mid.
+        points: vec![
+            DVec2::new(0.22, 0.05),
+            DVec2::new(0.2199, 0.15),
+            DVec2::new(0.22, 0.25),
+            DVec2::new(0.2201, 0.15),
+        ],
+        edges: vec!["d_bl".into(), "d_tl".into(), "d_tr".into(), "d_br".into()],
+    });
+    dart_hole
+        .lines
+        .push(line("h", &[(0.05, 0.075), (0.10, 0.075)], false));
+    dart_hole
+        .lines
+        .push(line("v", &[(0.075, 0.05), (0.075, 0.10)], false));
+    dart_hole
+        .validate_geometry()
+        .expect("narrow dart-like hole with crossing must validate");
+    apply::check(&dart_hole).expect("narrow dart-like hole with crossing must pass apply::check");
+    let built_hole = dart_hole
+        .build(&mat)
+        .expect("narrow dart-like hole with crossing must build");
+    assert_manifold_and_ccw(&built_hole.mesh);
+    assert_eq!(built_hole.junction_vertices.len(), 1);
+
+    // (4) An internal line meeting an outline edge at < 2° is STILL rejected.
+    let mut line_acute_outline = rect_poly(0.3, 0.3, settings.clone());
+    let rad = 1.0_f64.to_radians();
+    line_acute_outline.lines.push(line(
+        "shallow_edge_hit",
+        &[(0.05, 0.0), (0.05 + 0.15 * rad.cos(), 0.15 * rad.sin())],
+        false,
+    ));
+    let err_val = line_acute_outline
+        .validate_geometry()
+        .expect_err("line meeting outline at 1.0° must still be rejected");
+    assert!(
+        err_val.contains("bottom") && err_val.contains("shallow_edge_hit"),
+        "error must name both outline edge and internal line: {err_val}"
+    );
+    assert_eq!(apply::check(&line_acute_outline).unwrap_err(), err_val);
+    assert_eq!(line_acute_outline.build(&mat).err().unwrap(), err_val);
+
+    // (5) Narrow slit with anisotropy where metric angle is also < 1.0° (and a line touching
+    // the slit tip cleanly from inside the fabric at ~180° from the slit walls).
+    let mut slit_aniso = make_slit_panel();
+    slit_aniso.meshing = Some(MeshingSettings {
+        target_edge_m: 0.025,
+        anisotropy: 2.0,
+        axis_degrees: 0.0,
+        ..Default::default()
+    });
+    slit_aniso
+        .lines
+        .push(line("stem", &[(0.15, 0.10), (0.15, 0.18)], false));
+    slit_aniso
+        .lines
+        .push(line("bar", &[(0.10, 0.14), (0.20, 0.14)], false));
+    let built_aniso = slit_aniso
+        .build(&mat)
+        .expect("anisotropic slit with stem touching tip cleanly must build");
+    assert_manifold_and_ccw(&built_aniso.mesh);
+    assert_eq!(built_aniso.junction_vertices.len(), 2);
+}
+
+#[test]
+fn validation_parity_across_all_four_entry_points() {
+    let mat = Material::default();
+    let assert_all_err = |label: &str, poly: &PolygonPattern| {
+        assert!(
+            poly.validate_geometry().is_err(),
+            "{label}: validate_geometry must reject"
+        );
+        assert!(
+            apply::check(poly).is_err(),
+            "{label}: grading::apply::check must reject"
+        );
+        assert!(
+            poly.build(&mat).is_err(),
+            "{label}: PolygonPattern::build must reject"
+        );
+        assert!(
+            meshing::triangulate_domain(
+                &poly.points,
+                &poly.edges,
+                &poly.holes,
+                &poly.lines,
+                &poly.meshing_settings(),
+            )
+            .is_err(),
+            "{label}: meshing::triangulate_domain must reject"
+        );
+    };
+
+    // Row (a): invalid MeshingSettings (min_angle_degrees: 45.0) + 1 disjoint line (LegacyDisjoint).
+    let bad_settings = MeshingSettings {
+        min_angle_degrees: 45.0,
+        ..Default::default()
+    };
+    let mut row_a = rect_poly(0.5, 0.5, bad_settings.clone());
+    row_a
+        .lines
+        .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+    assert_all_err("(a) invalid settings + 1 disjoint line", &row_a);
+
+    // Row (a'): same invalid MeshingSettings + 2 crossing lines (Arranged).
+    let mut row_ap = rect_poly(0.5, 0.5, bad_settings);
+    row_ap
+        .lines
+        .push(line("l1", &[(0.10, 0.25), (0.40, 0.25)], false));
+    row_ap
+        .lines
+        .push(line("l2", &[(0.25, 0.10), (0.25, 0.40)], false));
+    assert_all_err("(a') invalid settings + 2 crossing lines", &row_ap);
+
+    // Row (b): duplicate outer edge name + 0 lines, + 1 disjoint line, + 2 crossing lines.
+    for (tag, extra_lines) in [
+        ("(b0) duplicate outer name + 0 lines", vec![]),
+        (
+            "(b1) duplicate outer name + 1 disjoint line",
+            vec![line("l1", &[(0.10, 0.25), (0.40, 0.25)], false)],
+        ),
+        (
+            "(b2) duplicate outer name + 2 crossing lines",
+            vec![
+                line("l1", &[(0.10, 0.25), (0.40, 0.25)], false),
+                line("l2", &[(0.25, 0.10), (0.25, 0.40)], false),
+            ],
+        ),
+    ] {
+        let mut p = rect_poly(0.5, 0.5, MeshingSettings::default());
+        p.edges = vec![
+            "bottom".into(),
+            "bottom".into(),
+            "top".into(),
+            "left".into(),
+        ];
+        p.lines = extra_lines;
+        assert_all_err(tag, &p);
+    }
+
+    // Row (c): tiny positive area [0, 1e-4]^2 (area = 1e-8 m²) + 0 lines (LegacyDisjoint).
+    let row_c = rect_poly(1e-4, 1e-4, MeshingSettings::default());
+    assert_all_err("(c) tiny 1e-8 m² area + 0 lines", &row_c);
+
+    // Row (c'): same [0, 1e-4]^2 + 2 crossing lines (Arranged).
+    let mut row_cp = rect_poly(1e-4, 1e-4, MeshingSettings::default());
+    row_cp
+        .lines
+        .push(line("l1", &[(2e-5, 5e-5), (8e-5, 5e-5)], false));
+    row_cp
+        .lines
+        .push(line("l2", &[(5e-5, 2e-5), (5e-5, 8e-5)], false));
+    assert_all_err("(c') tiny 1e-8 m² area + 2 crossing lines", &row_cp);
+
+    // Row (d): clockwise points (area = -0.25 m²) + 0 lines, + 1 disjoint line, + 2 crossing lines.
+    // Also verify grading::apply::check keeps "the outline turns inside out" as its first message.
+    for (tag, extra_lines) in [
+        ("(d0) clockwise outline + 0 lines", vec![]),
+        (
+            "(d1) clockwise outline + 1 disjoint line",
+            vec![line("l1", &[(0.10, 0.25), (0.40, 0.25)], false)],
+        ),
+        (
+            "(d2) clockwise outline + 2 crossing lines",
+            vec![
+                line("l1", &[(0.10, 0.25), (0.40, 0.25)], false),
+                line("l2", &[(0.25, 0.10), (0.25, 0.40)], false),
+            ],
+        ),
+    ] {
+        let mut p = rect_poly(0.5, 0.5, MeshingSettings::default());
+        p.points.reverse();
+        p.lines = extra_lines;
+        assert_all_err(tag, &p);
+        assert_eq!(
+            apply::check(&p).unwrap_err(),
+            "the outline turns inside out",
+            "{tag}: grading::apply::check must keep 'the outline turns inside out' first"
+        );
+    }
+
+    // Extra parity: invalid subdivisions (> 4) and invalid curves fail grading::apply::check too.
+    let mut bad_sub = rect_poly(0.5, 0.5, MeshingSettings::default());
+    bad_sub.subdivisions = 5;
+    assert!(bad_sub.validate_geometry().is_err());
+    assert!(apply::check(&bad_sub).is_err());
+    assert!(bad_sub.build(&mat).is_err());
+
+    // Extra parity: curved outline whose flattened samples exceed 4,096 (contour subdivision
+    // budget) fails validate_geometry, grading::apply::check, and build identically.
+    let mut over_4096 = PolygonPattern {
+        points: (0..4096)
+            .map(|i| {
+                let theta = std::f64::consts::TAU * (i as f64) / 4096.0;
+                DVec2::new(2.0 + theta.cos(), 2.0 + theta.sin())
+            })
+            .collect(),
+        edges: (0..4096).map(|i| format!("e{i}")).collect(),
+        subdivisions: 0,
+        meshing: Some(MeshingSettings::default()),
+        curves: BTreeMap::new(),
+        holes: vec![],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+    // Bow one edge slightly so flattening produces >= 2 chords, pushing total samples to > 4096.
+    let mid = over_4096.points[0].lerp(over_4096.points[1], 0.5) + DVec2::new(0.01, 0.01);
+    over_4096.curves.insert("e0".into(), [mid, mid]);
+    assert!(over_4096.validate_geometry().is_err());
+    assert!(apply::check(&over_4096).is_err());
+    assert!(over_4096.build(&mat).is_err());
+}
+
+#[test]
+fn grading_subnormal_squared_tangent_normalizes_without_nan_or_misdispatch() {
+    // Reproducer from independent review (Medium 1): curved-armhole panel graded M -> L with
+    // tangent (-1e-200, 0.0) at outer corner (0.40, 0.50), pointing strictly along straight
+    // "shoulder". `(-1e-200)^2` underflows to 0.0 in f64; safe scaled normalization must stay
+    // finite and match the edge-frame transform scaled by 1e-198 from (-1e-2, 0.0).
+    let make_panel = |t_corner: DVec2, t_mid_curve: DVec2| {
+        let mut poly = PolygonPattern {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.40, 0.0),
+                DVec2::new(0.40, 0.50),
+                DVec2::new(0.0, 0.50),
+            ],
+            edges: vec![
+                "hem".into(),
+                "armhole".into(),
+                "shoulder".into(),
+                "center".into(),
+            ],
+            subdivisions: 0,
+            meshing: Some(MeshingSettings {
+                target_edge_m: 0.04,
+                ..Default::default()
+            }),
+            curves: BTreeMap::from([(
+                "armhole".into(),
+                [DVec2::new(0.40, 0.16), DVec2::new(0.32, 0.34)],
+            )]),
+            holes: vec![],
+            lines: vec![],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+        poly.lines.push(InternalLine {
+            id: "corner_line".into(),
+            points: vec![DVec2::new(0.40, 0.50), DVec2::new(0.15, 0.35)],
+            tangents: vec![t_corner, DVec2::ZERO],
+            closed: false,
+            group: None,
+        });
+        // Also place a line starting on curved "armhole" heading into the interior with a tiny
+        // tangent aligned with the armhole tangent so `transform_on_outer_edge`'s alignment check
+        // exercises `safe_unit_vec` without underflow.
+        let arm = poly.edge_points(1).unwrap();
+        let p_a = curves::arclength_point(&arm, 0.5);
+        poly.lines.push(InternalLine {
+            id: "arm_sub".into(),
+            points: vec![p_a, DVec2::new(0.15, 0.25)],
+            tangents: vec![t_mid_curve, DVec2::ZERO],
+            closed: false,
+            group: None,
+        });
+        poly
+    };
+
+    let mut grading = Grading::new("Default", &["M", "L"], 0).unwrap();
+    let group = grading.groups[0].clone();
+    let size_l = group.sizes[1].id.clone();
+    let mut rules = PanelRules::default();
+    rules.points.insert(
+        "shoulder".into(),
+        Rule {
+            deltas: BTreeMap::from([(size_l.clone(), DVec2::new(0.03, 0.04))]),
+            step: None,
+        },
+    );
+    rules.points.insert(
+        "armhole".into(),
+        Rule {
+            deltas: BTreeMap::from([(size_l.clone(), DVec2::new(0.03, 0.0))]),
+            step: None,
+        },
+    );
+    rules.curves.insert(
+        "armhole".into(),
+        Rule {
+            deltas: BTreeMap::from([(size_l.clone(), DVec2::new(-0.020, 0.012))]),
+            step: None,
+        },
+    );
+    grading.panels.insert("p0".into(), rules.clone());
+
+    let scale_ratio = 1e-198_f64;
+    let ref_poly = make_panel(DVec2::new(-1e-2, 0.0), DVec2::new(0.0, 1e-2));
+    let tiny_poly = make_panel(
+        DVec2::new(-1e-2 * scale_ratio, 0.0),
+        DVec2::new(0.0, 1e-2 * scale_ratio),
+    );
+
+    let g_ref = grade_polygon(&ref_poly, Some(&rules), &group, &size_l).unwrap();
+    let g_tiny = grade_polygon(&tiny_poly, Some(&rules), &group, &size_l).unwrap();
+    assert!(g_ref.problem.is_none(), "{:?}", g_ref.problem);
+    assert!(g_tiny.problem.is_none(), "{:?}", g_tiny.problem);
+
+    let t_ref = g_ref.polygon.lines[0].tangents[0];
+    let t_tiny = g_tiny.polygon.lines[0].tangents[0];
+    assert!(t_tiny.is_finite(), "graded tiny tangent must stay finite");
+    let rescaled = t_tiny / scale_ratio;
+    let rel_err = (rescaled - t_ref).length() / t_ref.length();
+    assert!(
+        rel_err < 1e-12,
+        "1e-200 corner tangent mis-dispatched: got {t_tiny:?}, expected {:?} (rel_err={rel_err:.3e})",
+        t_ref * scale_ratio
+    );
+
+    let t_curve_ref = g_ref.polygon.lines[1].tangents[0];
+    let t_curve_tiny = g_tiny.polygon.lines[1].tangents[0];
+    assert!(
+        t_curve_tiny.is_finite(),
+        "graded tiny curved-edge tangent must stay finite"
+    );
+    let curve_rel_err =
+        ((t_curve_tiny / scale_ratio) - t_curve_ref).length() / t_curve_ref.length();
+    assert!(
+        curve_rel_err < 1e-12,
+        "1e-200 curved-edge tangent drifted: got {t_curve_tiny:?}, expected {:?} (rel_err={curve_rel_err:.3e})",
+        t_curve_ref * scale_ratio
+    );
 }
