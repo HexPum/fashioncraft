@@ -2252,3 +2252,139 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
         );
     }
 }
+
+#[test]
+fn fix5_m2_split_boundary_and_cut_and_extend_keep_line_springs() {
+    use fashioncraft::authoring::{self, Command};
+    use fashioncraft::garment::{
+        domain::InternalLine,
+        meshing::MeshingSettings,
+        template::{GarmentTemplate, LineKind, LineSpring},
+    };
+
+    for (label, kind, ratio, strength) in [
+        ("elastic", LineKind::Elastic, 70.0, 30.0),
+        ("tape", LineKind::Tape, 100.0, 50.0),
+        ("puckering", LineKind::Puckering, 95.0, 20.0),
+    ] {
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        t.panels.clear();
+        t.seams.clear();
+        let fabric = t.fabrics[0].id.clone();
+        t = authoring::apply(
+            &t,
+            Command::Polygon {
+                points: vec![
+                    DVec2::ZERO,
+                    DVec2::new(0.40, 0.0),
+                    DVec2::new(0.40, 0.30),
+                    DVec2::new(0.0, 0.30),
+                ],
+                tangents: vec![],
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        )
+        .unwrap()
+        .template;
+        let pid = t.panels[0].id.clone();
+        let edge = t.panels[0].polygon.as_ref().unwrap().edges[0].clone();
+        t.panels[0].polygon.as_mut().unwrap().lines.push(InternalLine {
+            id: "line_1".into(),
+            points: vec![DVec2::new(0.20, 0.05), DVec2::new(0.20, 0.25)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        let spring = LineSpring {
+            panel: pid.clone(),
+            line: edge.clone(),
+            kind,
+            ratio,
+            strength,
+        };
+        let t_with_spring = authoring::apply(
+            &t,
+            Command::SetLineSpring {
+                panel: pid.clone(),
+                line: edge.clone(),
+                spring: Some(spring.clone()),
+            },
+        )
+        .unwrap()
+        .template;
+        let compiled_before = t_with_spring.compile().unwrap();
+        let rest_before: f64 = compiled_before.lines.iter().map(|s| s.rest).sum();
+        assert!(
+            (rest_before - 0.40 * (ratio / 100.0)).abs() < 1e-6,
+            "{label} before rest length: {rest_before}"
+        );
+
+        // 1. Command::SplitBoundary must duplicate the LineSpring onto the second half.
+        let ed_split = authoring::apply(
+            &t_with_spring,
+            Command::SplitBoundary {
+                panel: pid.clone(),
+                edge: edge.clone(),
+                at_m: 0.20,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ed_split.template.line_springs.len(),
+            2,
+            "{label} SplitBoundary must keep LineSpring on both halves"
+        );
+        let second_edge = format!("{edge}_2");
+        assert!(
+            ed_split.template.line_springs.iter().any(|s| {
+                s.panel == pid
+                    && s.line == second_edge
+                    && s.kind == kind
+                    && (s.ratio - ratio).abs() <= 1e-12
+                    && (s.strength - strength).abs() <= 1e-12
+            }),
+            "{label} SplitBoundary missing LineSpring on '{second_edge}'"
+        );
+        let rest_split: f64 = ed_split.garment.lines.iter().map(|s| s.rest).sum();
+        assert!(
+            (rest_split - rest_before).abs() < 1e-6,
+            "{label} SplitBoundary changed total spring rest length: {rest_before} -> {rest_split}"
+        );
+
+        // 2. Command::CutAndExtend must also duplicate the LineSpring onto the second half.
+        let ed_ce = authoring::apply(
+            &t_with_spring,
+            Command::CutAndExtend {
+                panel: pid.clone(),
+                line: "line_1".into(),
+                at_start: true,
+                edge: edge.clone(),
+                at_m: 0.20,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ed_ce.template.line_springs.len(),
+            2,
+            "{label} CutAndExtend must keep LineSpring on both halves"
+        );
+        assert!(
+            ed_ce.template.line_springs.iter().any(|s| {
+                s.panel == pid
+                    && s.line == second_edge
+                    && s.kind == kind
+                    && (s.ratio - ratio).abs() <= 1e-12
+                    && (s.strength - strength).abs() <= 1e-12
+            }),
+            "{label} CutAndExtend missing LineSpring on '{second_edge}'"
+        );
+        let rest_ce: f64 = ed_ce.garment.lines.iter().map(|s| s.rest).sum();
+        assert!(
+            (rest_ce - rest_before).abs() < 1e-6,
+            "{label} CutAndExtend changed total spring rest length: {rest_before} -> {rest_ce}"
+        );
+    }
+}

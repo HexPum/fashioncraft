@@ -7050,6 +7050,30 @@ fn apply_split_boundary(
             })
         });
     }
+    // Carry elastic/tape/puckering springs (and any matching line folds) onto the second half
+    // of the split boundary so neither SplitBoundary nor CutAndExtend drops half the setting.
+    let copied_springs: Vec<_> = template
+        .line_springs
+        .iter()
+        .filter(|s| s.panel == panel && s.line == edge)
+        .map(|s| {
+            let mut copy = s.clone();
+            copy.line = name.clone();
+            copy
+        })
+        .collect();
+    template.line_springs.extend(copied_springs);
+    let copied_folds: Vec<_> = template
+        .line_folds
+        .iter()
+        .filter(|f| f.panel == panel && f.line == edge)
+        .map(|f| {
+            let mut copy = f.clone();
+            copy.line = name.clone();
+            copy
+        })
+        .collect();
+    template.line_folds.extend(copied_folds);
     sewn_edit::split_measurements(template, panel, edge, &name);
     Ok(new_index)
 }
