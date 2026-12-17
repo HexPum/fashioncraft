@@ -58,7 +58,13 @@ files, which load and save exactly as before) holds:
 - **Inside the piece.** Holes, internal lines, graphics, trims, pins, tacks and steam follow
   the outline by mean value coordinates of its movement (Hormann and Floater, *Mean value
   coordinates for arbitrary planar polygons*, ACM TOG 25(4), 2006), which reproduce the
-  outline's movement on the outline and any affine movement exactly inside.
+  outline's movement on the outline and any affine movement exactly inside. Internal-line anchors
+  within `10 µm` of an outer corner, curved outer edge, or hole rim pin directly to the graded
+  corner, normalized arclength position along the graded flattened boundary, or graded hole
+  segment so zero-gap endpoints stay at `0.0 m` on curved outlines; non-zero internal-line curve
+  tangents transform consistently via boundary derivative frames on boundary anchors and the
+  local grading-field Jacobian in the interior (straight interior lines keep `DVec2::ZERO` and
+  remain bit-identical).
 - **Graphics** follow their piece and may add an offset and a size (percent of the base,
   proportions locked) per size.
 - **Seams** refer to boundary names, so they follow every size. A seam sewn at equal length

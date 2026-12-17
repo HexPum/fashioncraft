@@ -135,19 +135,36 @@ step.
 - The file may be UTF-8 or Windows-1252, and `\U+XXXX` escapes are decoded.
 
 **Converted with a note:**
-- Open internal lines whose endpoints fall on the outline or a cutout rim (within 0.15 mm) are
-  pulled inward along the line by 1 mm (10 % of their length for lines shorter than 10 mm), and
-  the amount shortened is noted on the piece. **Limitation:** compiled panels require internal
-  lines to stay strictly inside the fabric, so lines that touch an outline or cutout rim are
-  shortened by 1 mm rather than remaining flush with it.
-- Internal lines that touch or cross, or — during DXF import only — pass within 0.1 mm
-  (`MIN_LINE_CLEARANCE_M` in `dxf_aama::template`, guarding against near-touching CAD
-  segments that can exhaust constrained Delaunay refinement at 25° / 20 000 vertices or hit
-  the `1e-14 m²` triangle-area floor) of the outline, a cutout, another internal line or
-  themselves — or that fail default 25 mm meshing or exceed the 512-line limit — are left out
-  with a note naming the line and the reason. Shared pattern validation (`domain::validate`)
-  only forbids touching or crossing, preserving compatibility with existing saved projects.
-  Invalid cutouts are left out with a note.
+- Internal lines that end on or near the outline or a cutout rim stay at zero gap rather than
+  being pulled back by 1 mm: trailing exterior samples of open polylines (including two-point
+  edge-to-edge or cutout-to-outline lines protruding at both ends) and outside runs of closed
+  internal shapes that remain within `FIT_BAND_M` (`0.30 mm`, covering `0.1 mm` cubic refit,
+  `0.25 mm` flattening shift, and imperial rounding) of the fitted outline or cutout rim (or
+  within `0.15 mm` of the raw file outline) are clipped at the unique entry crossing nearest the
+  outside end; segments that exit fabric and re-enter (e.g. across a concave bay or cutout) are
+  never truncated into fragments and remain rejected with a note (pure exterior `<= 10 µm` stubs,
+  both boundary-touching and detached non-collinear stubs outside the outline or inside a cutout,
+  are dropped in Stage 1 without an extra mesh build, while detached `< 2.0°` collinear lines
+  continue to project onto the boundary).
+  Interior open-line ends within `0.15 mm` of the outline or a cutout rim are forward-extended
+  within `0.30 mm` or orthogonally projected onto the rim only when the move advances forward
+  (never pulling backwards past the next vertex), creates no self-intersection or double-back, and
+  approaches the boundary without forming a parallel corridor or a sub-`2.0°` wedge. Lines that
+  stray farther outside remain rejected with a note.
+- Crossing internal lines, outline/cutout T-junctions, diverging `>= 2.0°` lines (checked
+  symmetrically and independently of DXF entity order by perpendicular distance to the supporting
+  line within the overlapping smooth-continuation projection), and sub-tolerance (`< 10 µm`)
+  near-misses above the `2.0°` material / `1.0°` metric junction-angle floor are kept and meshed
+  in a single arrangement/mesh pass on the happy path. Internal lines that are self-intersecting
+  (e.g. bowties), leave the fabric, form a non-intersecting parallel corridor whose overlapping
+  stretch stays inside `10..100 µm` (`MIN_PARALLEL_CORRIDOR_M = 0.1 mm`, checked with a
+  translation-invariant sorted-bucket `EdgeGrid` pre-filter before meshing), meet another
+  constraint below `2.0°` material / `1.0°` metric, fail default 25 mm meshing, or exceed the
+  512-line / 32 768-sample per-panel budgets are left out with a note naming the line and the
+  reason (isolated via verified error attribution that never drops an innocent line quoted in a
+  pairwise error, falling back to divide-and-conquer binary isolation when multiple errors or
+  unattributed errors remain). Shared pattern validation keeps non-imported saved projects with
+  `0.05 mm` lines compiling unchanged. Invalid cutouts are left out with a note.
 - A piece whose own outline is self-intersecting, degenerate, or fails default 25 mm meshing
   is rejected in the review with the exact reason, matching `compile` so an approved piece
   does not fail on add with default meshing.

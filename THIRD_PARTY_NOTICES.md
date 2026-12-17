@@ -20,7 +20,21 @@ Anny, Copyright (C) 2025 NAVER Corporation, is licensed under the Apache License
 
 ## Dependencies and references
 
-Rust dependencies are resolved by `Cargo.lock` and retain their respective upstream licenses. They are not vendored here. Consult each dependency's manifest/notices when preparing a binary distribution.
+Rust dependencies are resolved by `Cargo.lock` and retain their respective upstream licenses. Except for the single adapted refinement routine noted under [Spade](#spade) below, they are not vendored here. Consult each dependency's manifest/notices when preparing a binary distribution.
+
+## Spade
+
+`src/garment/meshing.rs` adapts the Ruppert constrained Delaunay refinement routines (`MaterialRefinementHint`, `is_encroaching_edge`, `split_arrangement_constraint`, and `refine_arrangement_material`) from **spade** version `2.15.1` (`src/delaunay_core/refinement.rs`: `RefinementHint`, `is_encroaching_edge`, `resolve_encroachment`, `refine`), and `src/garment/legacy_refine.rs` adapts a faithful non-panicking copy of `spade` `2.15.1`'s legacy constrained Delaunay refinement and DCEL snapshot helpers (`src/delaunay_core/{dcel.rs, dcel_operations.rs, triangulation_ext.rs, refinement.rs, math.rs, handles/handle_impls.rs}`) for `triangulate_domain_legacy`, authored by Stefan Altmayer ([Stoeoef/spade](https://github.com/Stoeoef/spade)), dual-licensed under `MIT OR Apache-2.0`.
+
+Upstream notice from `spade` `2.15.1` (`LICENSE-MIT`):
+
+> Copyright (c) 2017 The Spade Developers
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 `.fcraft` project archives (`src/fcraft.rs`) use [zip](https://github.com/zip-rs/zip2) (MIT) as the container codec, with only its deflate codec on `flate2`, and [sha2](https://github.com/RustCrypto/hashes) (MIT OR Apache-2.0) for entry hashes.
 

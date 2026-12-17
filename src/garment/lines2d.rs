@@ -2,8 +2,9 @@
 //! set off by a distance, lines leaving a boundary at an angle, and the clean-up of points that
 //! sit on top of each other or on a straight line. Material metres, v growing downward.
 //!
-//! Internal lines may not touch the outline, so a line that "reaches" the outline stops
-//! [`OUTLINE_GAP_M`] short of it.
+//! Drafting helpers run all the way to the outline, hole rims, or target internal lines at zero
+//! gap. Trim callers that want a clearance pullback from boundary ends pass [`OUTLINE_GAP_M`]
+//! explicitly via [`offset_lines_with_inset`].
 use super::{
     domain::{self, InternalLine},
     polygon::PolygonPattern,
@@ -11,7 +12,8 @@ use super::{
 };
 use glam::DVec2;
 
-/// How far a line that reaches the outline stops short of it.
+/// Default boundary-end clearance pullback (0.5 mm) kept for trim callers (topstitch, zipper,
+/// piping, fray) via [`offset_lines_with_inset`].
 pub const OUTLINE_GAP_M: f64 = 0.0005;
 
 /// A named path of a piece as a polyline: a contour boundary or an internal line. `inward`
@@ -52,39 +54,66 @@ pub fn path(polygon: &PolygonPattern, name: &str) -> Result<Path, String> {
     })
 }
 
-/// Every segment a new line may not cross: the outline, the hole rims and the existing
-/// internal lines.
-fn obstacles(polygon: &PolygonPattern) -> Result<Vec<[DVec2; 2]>, String> {
+/// Every material-boundary segment: the outer contour and the hole rims ONLY (no internal lines).
+fn boundary_obstacles(polygon: &PolygonPattern) -> Result<Vec<[DVec2; 2]>, String> {
     let mut out = vec![];
-    let mut chain = |points: &[DVec2], closed: bool| {
+    let mut chain = |points: &[DVec2]| {
         let n = points.len();
-        let spans = if closed { n } else { n.saturating_sub(1) };
-        for i in 0..spans {
+        for i in 0..n {
             out.push([points[i], points[(i + 1) % n]]);
         }
     };
-    chain(&polygon.outer_points()?, true);
+    chain(&polygon.outer_points()?);
     for hole in &polygon.holes {
-        chain(&hole.points, true);
-    }
-    for line in &polygon.lines {
-        // Closed shapes repeat their first sample at the end, so both kinds are open chains.
-        chain(&line.samples()?, false);
+        chain(&hole.points);
     }
     Ok(out)
 }
 
-/// Parameter `t` along `a → b` where it crosses `c → d`, if it does.
+/// Every segment an extending line stops on: the outer contour, the hole rims, and existing
+/// internal lines.
+fn all_obstacles(polygon: &PolygonPattern) -> Result<Vec<[DVec2; 2]>, String> {
+    let mut out = boundary_obstacles(polygon)?;
+    for line in &polygon.lines {
+        // Closed shapes repeat their first sample at the end, so both kinds are open chains.
+        let points = line.samples()?;
+        for w in points.windows(2) {
+            out.push([w[0], w[1]]);
+        }
+    }
+    Ok(out)
+}
+
+fn point_to_segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 < 1e-24 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn dist_to_obstacles(p: DVec2, segs: &[[DVec2; 2]]) -> f64 {
+    segs.iter()
+        .map(|[a, b]| point_to_segment_distance(p, *a, *b))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Parameter `t` along `a → b` where it crosses `c → d`, if it does (non-parallel).
 fn crossing(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<f64> {
+    const PARAM_EPS: f64 = 1e-12;
     let r = b - a;
     let s = d - c;
+    let scale = r.length() * s.length();
     let denominator = r.perp_dot(s);
-    if denominator.abs() < 1e-15 {
+    if scale < 1e-24 || denominator.abs() <= 1e-12 * scale {
         return None;
     }
     let t = (c - a).perp_dot(s) / denominator;
     let u = (c - a).perp_dot(r) / denominator;
-    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+    ((-PARAM_EPS..=1.0 + PARAM_EPS).contains(&t) && (-PARAM_EPS..=1.0 + PARAM_EPS).contains(&u))
+        .then_some(t.clamp(0.0, 1.0))
 }
 
 /// Whether `p` is on material: inside the outline and outside every hole.
@@ -132,14 +161,20 @@ fn sub_polyline(points: &[DVec2], s0: f64, s1: f64) -> Vec<DVec2> {
 }
 
 /// Keep the stretch of `points` that is on material around arclength `keep`, cut where it
-/// meets the outline, a hole or another internal line, [`OUTLINE_GAP_M`] short of it. With `extend`, both ends are
-/// first prolonged along their end directions so the line runs up to the outline.
+/// meets the outer contour or a hole rim (crossing existing internal lines freely), pulling back
+/// cut ends by `end_inset_m` (zero for drafting lines; [`OUTLINE_GAP_M`] for trim callers). With
+/// `extend`, both ends are first prolonged along their end directions so the line runs up to the
+/// outline or hole rim.
 fn fit_to_material(
     polygon: &PolygonPattern,
     points: &[DVec2],
     keep: f64,
     extend: bool,
+    end_inset_m: f64,
 ) -> Result<Vec<DVec2>, String> {
+    if !end_inset_m.is_finite() || end_inset_m < 0.0 {
+        return Err("End inset must be a finite non-negative length".into());
+    }
     let mut line = points.to_vec();
     let mut keep = keep;
     if extend {
@@ -156,38 +191,106 @@ fn fit_to_material(
         line.push(line[n] + tail * reach);
         keep += reach;
     }
-    if !on_material(polygon, point_at(&line, keep).0)? {
-        return Err("The line would leave the fabric".into());
-    }
     let lengths = cumulative(&line);
     let total = *lengths.last().unwrap();
-    let mut before = 0.;
-    let mut after = total;
-    let (mut cut_before, mut cut_after) = (false, false);
+    let boundary = boundary_obstacles(polygon)?;
+    let mut raw: Vec<(f64, bool)> = vec![(0.0, false), (total, false)];
     for (i, w) in line.windows(2).enumerate() {
-        for [c, d] in obstacles(polygon)? {
-            if let Some(t) = crossing(w[0], w[1], c, d) {
-                let s = lengths[i] + t * (lengths[i + 1] - lengths[i]);
-                if s < keep && s >= before {
-                    before = s;
-                    cut_before = true;
-                } else if s > keep && s <= after {
-                    after = s;
-                    cut_after = true;
-                }
+        let seg_len = lengths[i + 1] - lengths[i];
+        for [c, d] in &boundary {
+            if let Some(t) = crossing(w[0], w[1], *c, *d) {
+                let s = (lengths[i] + t * seg_len).clamp(0.0, total);
+                raw.push((s, true));
             }
         }
     }
-    if cut_before {
-        before += OUTLINE_GAP_M;
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut stops: Vec<(f64, bool)> = Vec::with_capacity(raw.len());
+    for (s, is_hit) in raw {
+        if let Some(last) = stops.last_mut()
+            && (s - last.0).abs() <= 1e-9
+        {
+            last.1 |= is_hit;
+            if (s - total).abs() <= 1e-12 {
+                last.0 = total;
+            }
+        } else {
+            stops.push((s, is_hit));
+        }
     }
-    if cut_after {
-        after -= OUTLINE_GAP_M;
+    if stops.len() < 2 {
+        return Err("The line would leave the fabric".into());
+    }
+    let interval_on_material = |k: usize| -> Result<bool, String> {
+        let mid = (stops[k].0 + stops[k + 1].0) * 0.5;
+        let p = point_at(&line, mid).0;
+        Ok(dist_to_obstacles(p, &boundary) > 1e-9 && on_material(polygon, p)?)
+    };
+    let mut chosen: Option<usize> = None;
+    if let Some(m) = stops.iter().position(|(s, _)| (*s - keep).abs() <= 1e-9) {
+        let left = (m > 0).then(|| m - 1);
+        let right = (m + 1 < stops.len()).then_some(m);
+        for cand in [left, right].into_iter().flatten() {
+            if interval_on_material(cand)? {
+                chosen = Some(cand);
+                break;
+            }
+        }
+    } else if let Some(k) =
+        (0..stops.len() - 1).find(|&k| keep >= stops[k].0 && keep <= stops[k + 1].0)
+        && interval_on_material(k)?
+    {
+        chosen = Some(k);
+    }
+    let Some(k) = chosen else {
+        return Err("The line would leave the fabric".into());
+    };
+    let mut before = stops[k].0;
+    let mut after = stops[k + 1].0;
+    if stops[k].1 {
+        before += end_inset_m;
+    }
+    if stops[k + 1].1 {
+        after -= end_inset_m;
     }
     if after - before < 0.002 {
         return Err("The line would be shorter than 2 mm".into());
     }
     Ok(sub_polyline(&line, before, after))
+}
+
+/// Forward ray-cast from `start` along unit `direction` against `boundary_obstacles(polygon)`.
+/// Rejects rays that leave material or run collinearly along an outer/hole boundary symmetrically.
+fn ray_to_boundary(
+    polygon: &PolygonPattern,
+    start: DVec2,
+    direction: DVec2,
+) -> Result<f64, String> {
+    let outline = polygon.outer_points()?;
+    let (lo, hi) = outline.iter().fold(
+        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+        |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+    );
+    let reach = (hi - lo).length() * 2. + 1.;
+    let far = start + direction * reach;
+    let boundary = boundary_obstacles(polygon)?;
+    let mut t_hit: Option<f64> = None;
+    for [c, d] in &boundary {
+        if let Some(t) = crossing(start, far, *c, *d) {
+            let dist = t * reach;
+            if dist > 1e-9 {
+                t_hit = Some(t_hit.map_or(dist, |m| m.min(dist)));
+            }
+        }
+    }
+    let Some(t_hit) = t_hit else {
+        return Err("The line would leave the fabric".into());
+    };
+    let probe = start + direction * (t_hit.min(1e-3) * 0.5);
+    if dist_to_obstacles(probe, &boundary) <= 1e-9 || !on_material(polygon, probe)? {
+        return Err("The line would leave the fabric".into());
+    }
+    Ok(t_hit)
 }
 
 /// Unit normal of each polyline vertex, mitred at corners, on the side `side` (+1 = left).
@@ -212,8 +315,8 @@ fn vertex_normals(points: &[DVec2], closed: bool, side: f64) -> Vec<DVec2> {
 }
 
 /// Copies of boundary or open internal line `name`, `distance_m`, 2·`distance_m`, … into the
-/// piece (`reverse`: the other side), each cut where it meets the outline and, with `extend`,
-/// prolonged up to it.
+/// piece (`reverse`: the other side), each cut at zero gap where it meets the outer contour or a
+/// hole rim and, with `extend`, prolonged up to it (crossing existing internal lines freely).
 pub fn offset_lines(
     polygon: &PolygonPattern,
     name: &str,
@@ -222,13 +325,26 @@ pub fn offset_lines(
     reverse: bool,
     extend: bool,
 ) -> Result<Vec<Vec<DVec2>>, String> {
+    offset_lines_with_inset(polygon, name, count, distance_m, reverse, extend, 0.0)
+}
+
+/// Like [`offset_lines`], pulling back ends cut by the outer contour or a hole rim by
+/// `end_inset_m` (used by trim callers to keep [`OUTLINE_GAP_M`] clearance from boundary ends).
+pub fn offset_lines_with_inset(
+    polygon: &PolygonPattern,
+    name: &str,
+    count: u32,
+    distance_m: f64,
+    reverse: bool,
+    extend: bool,
+    end_inset_m: f64,
+) -> Result<Vec<Vec<DVec2>>, String> {
     if !(1..=50).contains(&count) || !distance_m.is_finite() || distance_m < 0.001 {
         return Err("Use 1 to 50 copies at least 1 mm apart".into());
     }
     let path = path(polygon, name)?;
     let side = if reverse { -path.inward } else { path.inward };
     let normals = vertex_normals(&path.points, false, side);
-    let middle = cumulative(&path.points).last().unwrap() * 0.5;
     (1..=count)
         .map(|k| {
             let d = distance_m * k as f64;
@@ -238,7 +354,8 @@ pub fn offset_lines(
                 .zip(&normals)
                 .map(|(p, n)| *p + *n * d)
                 .collect();
-            fit_to_material(polygon, &moved, middle, extend)
+            let middle = cumulative(&moved).last().copied().unwrap_or(0.0) * 0.5;
+            fit_to_material(polygon, &moved, middle, extend, end_inset_m)
         })
         .collect()
 }
@@ -298,17 +415,16 @@ pub fn perpendicular_line(
     let side = if reverse { -path.inward } else { path.inward };
     let a = angle_degrees.to_radians();
     let direction = t * a.cos() + t.perp() * side * a.sin();
-    // Leave the boundary (or the line, which the new one may not touch either) by the gap
-    // measured across it, whatever the angle.
-    let start = p + direction * (OUTLINE_GAP_M / a.sin());
-    if !on_material(polygon, start)? {
-        return Err("The line would leave the fabric".into());
-    }
-    let full = fit_to_material(polygon, &[start, start + direction * 1e-3], 0., true)?;
-    let room = full.last().unwrap().distance(start);
+    let start = p;
+    let room = ray_to_boundary(polygon, start, direction)?;
     let length = match length_m {
-        None => room,
-        Some(l) if l <= room + 1e-9 => l,
+        None => {
+            if room < 0.002 {
+                return Err("The line would be shorter than 2 mm".into());
+            }
+            room
+        }
+        Some(l) if l <= room + 1e-9 => l.min(room),
         Some(_) => return Err("The line would leave the fabric; shorten it or extend it".into()),
     };
     Ok([start, start + direction * length])
@@ -342,6 +458,95 @@ pub fn line_from_polyline(id: String, points: &[DVec2]) -> Result<InternalLine, 
         closed: false,
         group: None,
     })
+}
+
+/// Like [`line_from_polyline`], ensuring cubic smoothing never bows any span outside `polygon`'s
+/// material (falling back to straight chords on any span whose smoothed curve would leave the
+/// fabric or cross a hole rim).
+pub fn line_from_polyline_inside(
+    polygon: &PolygonPattern,
+    id: String,
+    points: &[DVec2],
+) -> Result<InternalLine, String> {
+    let mut line = line_from_polyline(id, points)?;
+    let boundary = boundary_obstacles(polygon)?;
+    let spans = line.points.len().saturating_sub(1);
+    loop {
+        let mut changed = false;
+        for i in 0..spans {
+            if line.tangents[i] == DVec2::ZERO && line.tangents[i + 1] == DVec2::ZERO {
+                continue;
+            }
+            let p0 = line.points[i];
+            let p3 = line.points[i + 1];
+            let c1 = p0 + line.tangents[i];
+            let c2 = p3 - line.tangents[i + 1];
+            let samples = super::curves::flatten([p0, c1, c2, p3], super::curves::FLATNESS_M)?;
+            let mut leaves_material = false;
+            for q in &samples[1..samples.len().saturating_sub(1)] {
+                if dist_to_obstacles(*q, &boundary) <= 1e-9 || !on_material(polygon, *q)? {
+                    leaves_material = true;
+                    break;
+                }
+            }
+            if !leaves_material {
+                for (si, w) in samples.windows(2).enumerate() {
+                    let mid = (w[0] + w[1]) * 0.5;
+                    if dist_to_obstacles(mid, &boundary) <= 1e-9 || !on_material(polygon, mid)? {
+                        leaves_material = true;
+                        break;
+                    }
+                    let allow_start = i == 0 && si == 0;
+                    let allow_end = i + 1 == spans && si + 2 == samples.len();
+                    for [c, d] in &boundary {
+                        if let Some(t) = crossing(w[0], w[1], *c, *d) {
+                            let at_allowed_start = allow_start && t <= 1e-9;
+                            let at_allowed_end = allow_end && t >= 1.0 - 1e-9;
+                            if !at_allowed_start && !at_allowed_end {
+                                leaves_material = true;
+                                break;
+                            }
+                        }
+                    }
+                    if leaves_material {
+                        break;
+                    }
+                }
+            }
+            if leaves_material {
+                // First try clamping this span's handles to 1/3 of the shorter adjacent chord
+                // (for strongly uneven spacing such as an extended offset end); if that already
+                // matches or still bows outside the fabric, fall back to a straight chord.
+                let clamp_at = |idx: usize, tangents: &mut [DVec2]| -> bool {
+                    if idx == 0 || idx + 1 >= line.points.len() {
+                        return false;
+                    }
+                    let max_len = (line.points[idx] - line.points[idx - 1])
+                        .length()
+                        .min((line.points[idx + 1] - line.points[idx]).length())
+                        / 3.0;
+                    let len = tangents[idx].length();
+                    if len > max_len + 1e-15 && len > 0.0 {
+                        tangents[idx] *= max_len / len;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let c0 = clamp_at(i, &mut line.tangents);
+                let c1 = clamp_at(i + 1, &mut line.tangents);
+                if !c0 && !c1 {
+                    line.tangents[i] = DVec2::ZERO;
+                    line.tangents[i + 1] = DVec2::ZERO;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(line)
 }
 
 /// A closed internal shape through a ring (see [`shapes2d`]).
@@ -458,8 +663,8 @@ pub fn removable_line_points(line: &InternalLine, overlap_m: f64) -> Vec<usize> 
 }
 
 /// Where internal line `name` reaches if one end is carried on straight, along its end
-/// direction, up to the first thing it meets (the outline, a hole or another internal line),
-/// [`OUTLINE_GAP_M`] short of it. `at_start` picks the first end.
+/// direction, up to the first thing it meets (the outline, a hole or another internal line) at
+/// zero gap. `at_start` picks the first end.
 pub fn extended_end(polygon: &PolygonPattern, name: &str, at_start: bool) -> Result<DVec2, String> {
     let line = polygon
         .lines
@@ -489,16 +694,27 @@ pub fn extended_end(polygon: &PolygonPattern, name: &str, at_start: bool) -> Res
     );
     let reach = (hi - lo).length() * 2. + 1.;
     let far = end + direction * reach;
+    let boundary = boundary_obstacles(polygon)?;
     let mut nearest: Option<f64> = None;
-    for [c, d] in obstacles(&others)? {
+    for [c, d] in all_obstacles(&others)? {
         if let Some(t) = crossing(end, far, c, d)
-            && t * reach > 1e-9
+            && t * reach > 1e-6
         {
             nearest = Some(nearest.map_or(t, |m: f64| m.min(t)));
         }
     }
-    let distance = nearest.ok_or("Nothing to extend the line to")? * reach - OUTLINE_GAP_M;
-    if distance < 1e-5 {
+    let Some(nearest) = nearest else {
+        if dist_to_obstacles(end, &boundary) <= 1e-6 {
+            return Err("This end already reaches the outline".into());
+        }
+        return Err("Nothing to extend the line to".into());
+    };
+    let distance = nearest * reach;
+    let probe = end + direction * (distance.min(1e-3) * 0.5);
+    if distance < 1e-5
+        || dist_to_obstacles(probe, &boundary) <= 1e-9
+        || !on_material(polygon, probe)?
+    {
         return Err("This end already reaches the outline".into());
     }
     Ok(end + direction * distance)

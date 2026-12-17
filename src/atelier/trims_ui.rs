@@ -441,9 +441,17 @@ impl Atelier {
             return false;
         };
         let inside = |d: f64| {
-            lines2d::offset_lines(&polygon, edge, 1, d, false, false)
-                .ok()
-                .and_then(|mut lines| lines.pop())
+            lines2d::offset_lines_with_inset(
+                &polygon,
+                edge,
+                1,
+                d,
+                false,
+                false,
+                lines2d::OUTLINE_GAP_M,
+            )
+            .ok()
+            .and_then(|mut lines| lines.pop())
         };
         let kind = if zipper {
             inside(0.006).map(|path_m| TrimKind::Zipper {
@@ -669,11 +677,17 @@ impl Atelier {
             };
             // The cord's centre line 4 mm inside the edge, like topstitching: closer, it can fall
             // outside the meshed cloth where the mesh cuts a curved edge short.
-            let Some(path_m) =
-                lines2d::offset_lines(&polygon, &edge, 1, PIPING_INSET_M, false, false)
-                    .ok()
-                    .and_then(|mut lines| lines.pop())
-            else {
+            let Some(path_m) = lines2d::offset_lines_with_inset(
+                &polygon,
+                &edge,
+                1,
+                PIPING_INSET_M,
+                false,
+                false,
+                lines2d::OUTLINE_GAP_M,
+            )
+            .ok()
+            .and_then(|mut lines| lines.pop()) else {
                 continue;
             };
             let trim = Trim {
@@ -739,11 +753,17 @@ impl Atelier {
             if !polygon.edges.contains(&edge) {
                 continue;
             }
-            let Some(path_m) =
-                lines2d::offset_lines(&polygon, &edge, 1, FRAY_INSET_M, false, false)
-                    .ok()
-                    .and_then(|mut lines| lines.pop())
-            else {
+            let Some(path_m) = lines2d::offset_lines_with_inset(
+                &polygon,
+                &edge,
+                1,
+                FRAY_INSET_M,
+                false,
+                false,
+                lines2d::OUTLINE_GAP_M,
+            )
+            .ok()
+            .and_then(|mut lines| lines.pop()) else {
                 continue;
             };
             let trim = Trim {

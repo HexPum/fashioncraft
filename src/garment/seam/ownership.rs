@@ -593,9 +593,19 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
 
     // Rule 2 (Level 2): cross-seam canonical mesh-edge pair overlap on either side
     // (covers collinear internal lines P.L1 <-> Q.edge and P.L2 <-> Q.edge).
+    //
+    // We check BOTH:
+    // 1. `(ep0, ep1, side_edge)`: catches collinear aliases on BOTH sides (`P.L1 <-> Q.M1` and
+    //    `P.L2 <-> Q.M2`) linking the same canonical mesh edge pair.
+    // 2. `(side_edge, other_boundary_key)`: catches a collinear alias on ONE side (`P.L1` and
+    //    `P.L2` sharing canonical mesh edge `e_P`) sewn to the SAME partner `BoundaryKey`
+    //    (`Q.edge`) even when the spans on `Q.edge` occupy disjoint mesh edges (making Level 2
+    //    match Level 1's "either side" semantics independently of `Q.edge`'s mesh resolution).
     type EdgePairKey = (CanonicalEdge, CanonicalEdge, CanonicalEdge);
     type EdgePairSpan = (f64, f64, f64, usize, (usize, bool));
     let mut edge_pair_map: BTreeMap<EdgePairKey, Vec<EdgePairSpan>> = BTreeMap::new();
+    let mut edge_partner_key_map: BTreeMap<(CanonicalEdge, &BoundaryKey), Vec<EdgePairSpan>> =
+        BTreeMap::new();
     for link in &links {
         let (ep0, ep1) = if link.e_a <= link.e_b {
             (link.e_a, link.e_b)
@@ -603,29 +613,55 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
             (link.e_b, link.e_a)
         };
         let [a0, a1] = link.alpha_a;
+        let span_a = (
+            a0.min(a1),
+            a0.max(a1),
+            link.overlap_eps_a,
+            link.seam_idx,
+            (link.leaf_a, false),
+        );
         edge_pair_map
             .entry((ep0, ep1, link.e_a))
             .or_default()
-            .push((
-                a0.min(a1),
-                a0.max(a1),
-                link.overlap_eps_a,
-                link.seam_idx,
-                (link.leaf_a, false),
-            ));
+            .push(span_a);
         let [b0, b1] = link.alpha_b;
+        let span_b = (
+            b0.min(b1),
+            b0.max(b1),
+            link.overlap_eps_b,
+            link.seam_idx,
+            (link.leaf_b, true),
+        );
         edge_pair_map
             .entry((ep0, ep1, link.e_b))
             .or_default()
-            .push((
-                b0.min(b1),
-                b0.max(b1),
-                link.overlap_eps_b,
-                link.seam_idx,
-                (link.leaf_b, true),
-            ));
+            .push(span_b);
+
+        let seam = &seams[link.seam_idx];
+        if let Some(k_b) = seam_leaf_key(seam, link.leaf_b, true) {
+            edge_partner_key_map
+                .entry((link.e_a, k_b))
+                .or_default()
+                .push(span_a);
+        }
+        if let Some(k_a) = seam_leaf_key(seam, link.leaf_a, false) {
+            edge_partner_key_map
+                .entry((link.e_b, k_a))
+                .or_default()
+                .push(span_b);
+        }
     }
     for ((_, _, _side_edge), spans) in edge_pair_map {
+        sweep_distinct_seam_overlaps_per_span(spans, |pos, (leaf_idx, is_b)| {
+            let seam = &seams[pos];
+            if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
+                report.record_conflict(seam.seam_idx, key.clone(), || {
+                    format!("Overlapping seam ownership on {} / {}", key.0, key.1)
+                });
+            }
+        });
+    }
+    for ((_side_edge, _partner_key), spans) in edge_partner_key_map {
         sweep_distinct_seam_overlaps_per_span(spans, |pos, (leaf_idx, is_b)| {
             let seam = &seams[pos];
             if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {

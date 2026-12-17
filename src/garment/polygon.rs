@@ -82,6 +82,9 @@ where
 pub struct MeshedPolygon {
     pub mesh: Mesh,
     pub boundaries: BTreeMap<String, Vec<usize>>,
+    /// Compacted `mesh.uv` vertex indices that are interior crossings or T-junctions involving
+    /// an internal line (empty on legacy Fast Path A/B panels).
+    pub junction_vertices: BTreeSet<usize>,
 }
 fn cross(a: DVec2, b: DVec2, c: DVec2) -> f64 {
     (b - a).perp_dot(c - a)
@@ -100,7 +103,9 @@ fn intersects(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
 pub(crate) struct ValidatedOutline {
     points: Vec<DVec2>,
     segments: Vec<String>,
+    owner_names: Vec<String>,
     owners: Vec<usize>,
+    domain: super::domain::ValidatedDomain,
 }
 impl PolygonPattern {
     /// Structural outer-contour preconditions shared by `build` and by the
@@ -228,51 +233,156 @@ impl PolygonPattern {
             let (a, b) = (points[i], points[(i + 1) % n]);
             area += a.perp_dot(b) * 0.5;
             if a.distance(b) < 1e-6 {
-                return Err("Zero-length polygon edge".into());
+                return Err(format!(
+                    "Zero-length polygon edge ('{}')",
+                    self.edges[owners[i]]
+                ));
             }
             for j in i + 1..n {
                 if j == i + 1 || (i == 0 && j == n - 1) {
                     continue;
                 }
                 if intersects(a, b, points[j], points[(j + 1) % n]) {
-                    return Err("Self-intersecting polygon".into());
+                    let ea = &self.edges[owners[i]];
+                    let eb = &self.edges[owners[j]];
+                    let names = if ea == eb {
+                        format!("'{ea}'")
+                    } else if ea <= eb {
+                        format!("'{ea}', '{eb}'")
+                    } else {
+                        format!("'{eb}', '{ea}'")
+                    };
+                    return Err(format!("Self-intersecting polygon ({names})"));
                 }
             }
         }
         if area <= 1e-8 {
             return Err("Polygon must have positive signed area in (u,v)".into());
         }
-        super::domain::validate(self, &points)?;
+        let owner_names: Vec<String> = owners.iter().map(|&i| self.edges[i].clone()).collect();
+        let settings = self.meshing_settings();
+        let domain = super::domain::validate_and_arrange_raw(
+            &points,
+            &self.edges,
+            &owner_names,
+            &self.holes,
+            &self.lines,
+            &settings,
+        )?;
         Ok(ValidatedOutline {
             points,
             segments,
+            owner_names,
             owners,
+            domain,
         })
     }
     /// Run the exact geometric validation performed by [`Self::build`] prior to triangulation,
     /// returning the flattened outer contour.
+    ///
+    /// Note: for `LegacyDisjointWithFallback` panels (`<= 10 µm` disjoint near-misses),
+    /// `validate_geometry` intentionally defers fallback planar-arrangement construction to
+    /// [`Self::build`] / `GarmentTemplate::compile` so panels accepted by the legacy triangulator
+    /// remain zero-overhead and bit-identical to v0.2.8. All authoring commands in
+    /// `authoring::apply` run full compilation (`template.compile()`) before committing.
     pub fn validate_geometry(&self) -> Result<Vec<DVec2>, String> {
         self.validate_for_build().map(|v| v.points)
     }
-    pub fn build(&self, m: &Material) -> Result<MeshedPolygon, String> {
+    /// Internal test helper reporting which domain validation / meshing path `build` takes.
+    #[doc(hidden)]
+    pub fn domain_validation_kind(&self) -> Result<&'static str, String> {
+        let validated = self.validate_for_build()?;
+        if self.holes.is_empty() && self.lines.is_empty() {
+            return Ok("boundary_only");
+        }
+        Ok(match validated.domain {
+            super::domain::ValidatedDomain::LegacyDisjoint => "legacy_disjoint",
+            super::domain::ValidatedDomain::LegacyDisjointWithFallback { .. } => {
+                "legacy_disjoint_with_fallback"
+            }
+            super::domain::ValidatedDomain::Arranged(_) => "arranged",
+        })
+    }
+    /// Internal test helper invoking the unmodified legacy triangulator directly for
+    /// cross-platform bit-identity checks without arrangement fallback.
+    #[doc(hidden)]
+    pub fn build_legacy_direct(&self, m: &Material) -> Result<MeshedPolygon, String> {
         m.validate()?;
         let ValidatedOutline {
             points,
             segments,
             owners,
+            ..
         } = self.validate_for_build()?;
         let settings = self.meshing_settings();
+        let contour = meshing::triangulate_domain_legacy(
+            &points,
+            &segments,
+            &self.holes,
+            &self.lines,
+            &settings,
+        )?;
+        self.assemble_meshed_polygon(m, &segments, &owners, contour)
+    }
+    pub fn build(&self, m: &Material) -> Result<MeshedPolygon, String> {
+        self.build_with_ogc_fallback(m, true)
+            .map(|(built, _)| built)
+    }
+    /// Internal compilation helper returning `(built, used_ogc_arrangement_rescue)`.
+    ///
+    /// When `allow_ogc_arrangement_rescue` is `true`, a `LegacyDisjointWithFallback` panel whose
+    /// legacy mesh compiles (`area > 1e-14`) yet fails OGC tries the arrangement and uses it if
+    /// it succeeds (`used_ogc_arrangement_rescue = true`), falling back to legacy if the
+    /// arrangement fails. When `false` (garment-level retry), such panels keep the legacy mesh.
+    pub(crate) fn build_with_ogc_fallback(
+        &self,
+        m: &Material,
+        allow_ogc_arrangement_rescue: bool,
+    ) -> Result<(MeshedPolygon, bool), String> {
+        m.validate()?;
+        let ValidatedOutline {
+            points,
+            segments,
+            owner_names,
+            owners,
+            domain,
+        } = self.validate_for_build()?;
+        let settings = self.meshing_settings();
+        let (contour, used_ogc_fallback) = if self.holes.is_empty() && self.lines.is_empty() {
+            (
+                meshing::triangulate_boundary_only(&points, &segments, &owner_names, &settings)?,
+                false,
+            )
+        } else {
+            meshing::triangulate_validated_with_ogc_fallback(
+                &points,
+                &segments,
+                &owner_names,
+                &self.holes,
+                &self.lines,
+                &settings,
+                domain,
+                allow_ogc_arrangement_rescue,
+            )?
+        };
+        let built = self.assemble_meshed_polygon(m, &segments, &owners, contour)?;
+        Ok((built, used_ogc_fallback))
+    }
+    fn assemble_meshed_polygon(
+        &self,
+        m: &Material,
+        segments: &[String],
+        owners: &[usize],
+        contour: meshing::TriangulatedContour,
+    ) -> Result<MeshedPolygon, String> {
         let meshing::TriangulatedContour {
             uv,
             faces,
             boundaries: parts,
-        } = if self.holes.is_empty() && self.lines.is_empty() {
-            meshing::triangulate(&points, &segments, &settings)?
-        } else {
-            meshing::triangulate_domain(&points, &segments, &self.holes, &self.lines, &settings)?
-        };
+            junction_vertices,
+        } = contour;
         let mut boundaries = BTreeMap::<String, Vec<usize>>::new();
-        for (part, owner) in segments.iter().zip(owners) {
+        for (part, &owner) in segments.iter().zip(owners) {
             let chain = boundaries.entry(self.edges[owner].clone()).or_default();
             let ids = &parts[part];
             if chain.is_empty() {
@@ -307,7 +417,13 @@ impl PolygonPattern {
             let dm = DMat2::from_cols(rest[1] - rest[0], rest[2] - rest[0]);
             let area = dm.determinant() * 0.5;
             if area <= 1e-14 {
-                return Err("Degenerate polygon triangle".into());
+                let verts = BTreeSet::from(vertices);
+                return Err(meshing::format_degenerate_triangle_error(
+                    &verts,
+                    vertices,
+                    &mesh.uv,
+                    boundaries.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+                ));
             }
             for i in vertices {
                 mesh.rest_area[i] += area / 3.0;
@@ -339,6 +455,10 @@ impl PolygonPattern {
         for i in 0..count {
             mesh.masses[i] = mesh.rest_area[i] * m.density;
         }
-        Ok(MeshedPolygon { mesh, boundaries })
+        Ok(MeshedPolygon {
+            mesh,
+            boundaries,
+            junction_vertices,
+        })
     }
 }

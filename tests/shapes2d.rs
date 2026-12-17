@@ -169,22 +169,27 @@ fn internal_shapes_replicate_centre_to_centre() {
     assert!(lines.iter().all(|l| l.closed));
     let left = |l: &InternalLine| l.points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
     assert!((left(&lines[1]) - left(&lines[0]) - 0.15).abs() < 1e-9);
-    // Overlapping copies cross each other and are refused as a whole.
-    assert!(
-        authoring::apply(
-            &t,
-            Command::InternalShape {
-                panel: id,
-                kind: InternalShapeKind::Rectangle,
-                center: DVec2::new(0.3, 0.3),
-                size: DVec2::splat(0.1),
-                count: 2,
-                interval_m: 0.05,
-                angle_degrees: 90.,
-            },
-        )
-        .is_err()
-    );
+    // Overlapping copies cross each other and now compile cleanly on the arrangement path.
+    let overlap_edit = authoring::apply(
+        &t,
+        Command::InternalShape {
+            panel: id,
+            kind: InternalShapeKind::Rectangle,
+            center: DVec2::new(0.3, 0.3),
+            size: DVec2::splat(0.1),
+            count: 2,
+            interval_m: 0.05,
+            angle_degrees: 90.,
+        },
+    )
+    .expect("overlapping closed internal shapes should compile");
+    let overlap_lines = &overlap_edit.template.panels[0]
+        .polygon
+        .as_ref()
+        .unwrap()
+        .lines;
+    assert_eq!(overlap_lines.len(), 2);
+    assert!(overlap_lines.iter().all(|l| l.closed));
 }
 
 #[test]
@@ -480,9 +485,16 @@ fn internal_polygon_creates_closed_shape_validates_and_undoes() {
             ],
             tangents: vec![],
         },
-        // Touches the outer outline at x = 0.
+    ] {
+        assert!(authoring::apply(&t, bad).is_err());
+    }
+    assert_eq!(serde_json::to_vec(&t).unwrap(), before);
+
+    // Touching the outer outline at x = 0 now compiles cleanly as a closed internal shape.
+    let touching = authoring::apply(
+        &t,
         Command::InternalPolygon {
-            panel: id.clone(),
+            panel: id,
             points: vec![
                 DVec2::new(0.0, 0.2),
                 DVec2::new(0.3, 0.2),
@@ -490,10 +502,17 @@ fn internal_polygon_creates_closed_shape_validates_and_undoes() {
             ],
             tangents: vec![],
         },
-    ] {
-        assert!(authoring::apply(&t, bad).is_err());
-    }
-    assert_eq!(serde_json::to_vec(&t).unwrap(), before);
+    )
+    .expect("closed internal polygon touching the outer outline should compile");
+    assert_eq!(
+        touching.template.panels[0]
+            .polygon
+            .as_ref()
+            .unwrap()
+            .lines
+            .len(),
+        1
+    );
 
     // 1-step undo/redo restores exact document state.
     let mut history = authoring::History::default();

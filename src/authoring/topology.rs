@@ -38,11 +38,11 @@ fn cut_ends(points: &[DVec2], a: DVec2, b: DVec2) -> Result<[(usize, f64, DVec2)
     }
     let before = hits
         .iter()
-        .filter(|h| h.0 <= 0.)
+        .filter(|h| h.0 <= 1e-9)
         .max_by(|x, y| x.0.total_cmp(&y.0));
     let after = hits
         .iter()
-        .filter(|h| h.0 >= 1.)
+        .filter(|h| h.0 >= 1. - 1e-9)
         .min_by(|x, y| x.0.total_cmp(&y.0));
     match (before, after) {
         (Some(p), Some(q)) => Ok([(p.1, p.2, p.3), (q.1, q.2, q.3)]),
@@ -181,6 +181,160 @@ fn inside(points: &[DVec2], p: DVec2) -> bool {
         }
     }
     odd
+}
+
+/// Directed edges of a closed polygon ring, handling both non-repeated rings (`a_points`) and
+/// rings whose last sample repeats the first (`InternalLine::samples` on a closed shape).
+fn ring_edges(ring: &[DVec2]) -> Vec<[DVec2; 2]> {
+    if ring.len() < 2 {
+        return vec![];
+    }
+    if let (Some(first), Some(last)) = (ring.first(), ring.last())
+        && first.distance(*last) < 1e-12
+    {
+        ring.windows(2).map(|w| [w[0], w[1]]).collect()
+    } else {
+        (0..ring.len())
+            .map(|k| [ring[k], ring[(k + 1) % ring.len()]])
+            .collect()
+    }
+}
+
+fn point_to_segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 < 1e-24 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn segments_intersect_or_touch(a: DVec2, b: DVec2, c: DVec2, d: DVec2, tol: f64) -> bool {
+    if point_to_segment_distance(a, c, d) <= tol
+        || point_to_segment_distance(b, c, d) <= tol
+        || point_to_segment_distance(c, a, b) <= tol
+        || point_to_segment_distance(d, a, b) <= tol
+    {
+        return true;
+    }
+    let r = b - a;
+    let s = d - c;
+    let scale = r.length() * s.length();
+    let denom = r.perp_dot(s);
+    if scale < 1e-24 || denom.abs() <= 1e-12 * scale {
+        return false;
+    }
+    let t = (c - a).perp_dot(s) / denom;
+    let u = (c - a).perp_dot(r) / denom;
+    (-1e-9..=1.0 + 1e-9).contains(&t) && (-1e-9..=1.0 + 1e-9).contains(&u)
+}
+
+/// Whether a hole lies strictly inside `ring` without touching or crossing any edge of `ring`.
+fn hole_strictly_inside(ring: &[DVec2], hole: &crate::garment::domain::Hole) -> bool {
+    let edges = ring_edges(ring);
+    if edges.is_empty() || hole.points.len() < 3 {
+        return false;
+    }
+    if !hole.points.iter().all(|p| {
+        inside(ring, *p)
+            && edges
+                .iter()
+                .all(|[a, b]| point_to_segment_distance(*p, *a, *b) > 1e-9)
+    }) {
+        return false;
+    }
+    let m = hole.points.len();
+    for k in 0..m {
+        let hp = hole.points[k];
+        let hq = hole.points[(k + 1) % m];
+        if edges
+            .iter()
+            .any(|[a, b]| segments_intersect_or_touch(hp, hq, *a, *b, 1e-9))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether segment `a → b` runs collinearly along segment `c → d` within `tol`.
+fn segment_collinear_on(a: DVec2, b: DVec2, c: DVec2, d: DVec2, tol: f64) -> bool {
+    let ab = b - a;
+    let cd = d - c;
+    let ab_len = ab.length();
+    let cd_len = cd.length();
+    if ab_len < 1e-12 || cd_len < 1e-12 {
+        return false;
+    }
+    let sin_lim = crate::garment::planar_arrangement::MIN_JUNCTION_ANGLE_DEG
+        .to_radians()
+        .sin();
+    (ab.perp_dot(cd).abs() / (ab_len * cd_len)) < sin_lim
+        && point_to_segment_distance(a, c, d) <= tol
+        && point_to_segment_distance(b, c, d) <= tol
+}
+
+/// Whether an internal-line polyline `samples` lies inside or along the boundary of region `poly`,
+/// allowing boundary touches, reflex-vertex touches, and collinear boundary runs while rejecting
+/// any excursion outside `poly` (including proper double-crossings across a concave bay).
+fn polyline_in_region(poly: &[DVec2], samples: &[DVec2]) -> bool {
+    let eps = crate::garment::planar_arrangement::EPS_SNAP_M;
+    let edges = ring_edges(poly);
+    if samples.is_empty() || edges.is_empty() {
+        return false;
+    }
+    let pt_ok = |pt: DVec2| {
+        inside(poly, pt)
+            || edges
+                .iter()
+                .any(|[a, b]| point_to_segment_distance(pt, *a, *b) <= eps)
+    };
+    if !samples.iter().all(|p| pt_ok(*p)) {
+        return false;
+    }
+    for w in samples.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        let r = q - p;
+        let r_len = r.length();
+        if r_len < 1e-12 {
+            continue;
+        }
+        let mut ts: Vec<f64> = vec![0.0, 1.0];
+        for [c, d] in &edges {
+            let tv = ((*c - p).dot(r) / (r_len * r_len)).clamp(0.0, 1.0);
+            if tv > 1e-9 && tv < 1.0 - 1e-9 && (p + r * tv).distance(*c) <= eps {
+                ts.push(tv);
+            }
+            let s = *d - *c;
+            let s_len = s.length();
+            let denom = r.perp_dot(s);
+            if s_len > 1e-12 && denom.abs() > 1e-12 * r_len * s_len {
+                let t = (*c - p).perp_dot(s) / denom;
+                let u = (*c - p).perp_dot(r) / denom;
+                if t > 1e-9 && t < 1.0 - 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&u) {
+                    ts.push(t);
+                }
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        for pair in ts.windows(2) {
+            let a = p + r * pair[0];
+            let b = p + r * pair[1];
+            if a.distance(b) < 1e-12 {
+                continue;
+            }
+            let mid = (a + b) * 0.5;
+            let on_edge = edges
+                .iter()
+                .any(|[c, d]| segment_collinear_on(a, b, *c, *d, eps));
+            if !on_edge && !inside(poly, mid) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The sub-range of a boundary reference covering the seam parameters `s0..s1` (0 at the
@@ -439,12 +593,36 @@ fn split_along(
     b_points.push(p);
     b_edges.push(cut_edge.clone());
 
-    // Holes go with the half they lie in; one across the cut is refused.
+    let flatten_half = |pts: &[DVec2], edge_names: &[String]| -> Result<Vec<DVec2>, String> {
+        if polygon.curves.is_empty() {
+            return Ok(pts.to_vec());
+        }
+        let mut out = Vec::new();
+        let m = pts.len();
+        for idx in 0..m {
+            let a = pts[idx];
+            let b = pts[(idx + 1) % m];
+            if let Some([c1, c2]) = polygon.curves.get(&edge_names[idx]) {
+                let seg = crate::garment::curves::flatten(
+                    [a, *c1, *c2, b],
+                    crate::garment::curves::FLATNESS_M,
+                )?;
+                out.extend_from_slice(&seg[..seg.len() - 1]);
+            } else {
+                out.push(a);
+            }
+        }
+        Ok(out)
+    };
+    let a_outline = flatten_half(&a_points, &a_edges)?;
+    let b_outline = flatten_half(&b_points, &b_edges)?;
+
+    // Holes stay strictly interior to one half; touching or crossing the cut is refused.
     let (mut a_holes, mut b_holes) = (vec![], vec![]);
     for hole in &polygon.holes {
-        if hole.points.iter().all(|p| inside(&a_points, *p)) {
+        if hole_strictly_inside(&a_outline, hole) {
             a_holes.push(hole.clone());
-        } else if hole.points.iter().all(|p| inside(&b_points, *p)) {
+        } else if hole_strictly_inside(&b_outline, hole) {
             b_holes.push(hole.clone());
         } else {
             return Err("A hole lies across the cut; move the cut line".into());
@@ -494,17 +672,34 @@ fn split_along(
             move_ref(r);
         }
     }
-    // Internal lines go with the piece holding them; a line across the cut is refused.
+    // Internal lines go with the piece holding them; a line along or across the cut is refused.
+    let eps_snap = crate::garment::planar_arrangement::EPS_SNAP_M;
     let mut a_lines = vec![];
     let mut b_lines = vec![];
     for l in polygon.lines.iter().filter(|l| l.id != line) {
         let samples = l.samples()?;
-        let in_a = samples.iter().all(|s| inside(&a_points, *s));
-        let in_bb = samples.iter().all(|s| inside(&b_points, *s));
+        let on_cut = samples.len() >= 2
+            && samples
+                .windows(2)
+                .all(|w| segment_collinear_on(w[0], w[1], p, q, eps_snap));
+        if on_cut {
+            return Err(format!(
+                "Internal line {} lies along the cut; move or delete it first",
+                l.id
+            ));
+        }
+        let in_a = polyline_in_region(&a_outline, &samples);
+        let in_bb = polyline_in_region(&b_outline, &samples);
         match (in_a, in_bb) {
-            (true, _) => a_lines.push(l.clone()),
+            (true, false) => a_lines.push(l.clone()),
             (false, true) => b_lines.push(l.clone()),
-            _ => {
+            (true, true) => {
+                return Err(format!(
+                    "Internal line {} lies along the cut; move or delete it first",
+                    l.id
+                ));
+            }
+            (false, false) => {
                 return Err(format!(
                     "Internal line {} crosses the cut; move or delete it first",
                     l.id
@@ -618,6 +813,16 @@ pub(super) fn cut_and_sew(
         moving,
         ..
     } = split_along(template, panel, line, &b_id)?;
+    let a_curve_att = if !a_poly.curves.is_empty() {
+        shapes::capture_edge_attachments(&a_poly, |e| a_poly.curves.contains_key(e), false)?
+    } else {
+        Vec::new()
+    };
+    let b_curve_att = if !b_poly.curves.is_empty() {
+        shapes::capture_edge_attachments(&b_poly, |e| b_poly.curves.contains_key(e), false)?
+    } else {
+        Vec::new()
+    };
     let mut a_panel = source.clone();
     a_panel.polygon = Some(a_poly);
     a_panel.pin_points = a_pins;
@@ -629,6 +834,26 @@ pub(super) fn cut_and_sew(
     let (lo_a, lo_b) = (outline_low(&a_panel), outline_low(&b_panel));
     normalize(&mut a_panel);
     normalize(&mut b_panel);
+    if !a_curve_att.is_empty()
+        && let Some(poly) = a_panel.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &a_curve_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
+    if !b_curve_att.is_empty()
+        && let Some(poly) = b_panel.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &b_curve_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
     let index = template
         .panels
         .iter()
@@ -794,6 +1019,16 @@ pub(super) fn slash_spread(
             poly.holes.push(h);
         }
     }
+    let mut spread_att = Vec::new();
+    for part in [&a_poly, &b_poly] {
+        if !part.curves.is_empty() {
+            spread_att.extend(shapes::capture_edge_attachments(
+                part,
+                |e| part.curves.contains_key(e),
+                false,
+            )?);
+        }
+    }
     let mut piece = source.clone();
     piece.polygon = Some(poly);
     piece.pin_points = a_pins
@@ -803,6 +1038,16 @@ pub(super) fn slash_spread(
         .collect();
     let lo = outline_low(&piece);
     normalize(&mut piece);
+    if !spread_att.is_empty()
+        && let Some(poly) = piece.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &spread_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
     let index = template
         .panels
         .iter()
@@ -1050,6 +1295,21 @@ pub(super) fn merge_along_seam(
         hole.edges = hole.edges.iter().map(|e| rename[e].clone()).collect();
         merged.holes.push(hole);
     }
+    let mut merge_att = Vec::new();
+    if !pa.lines.is_empty() {
+        merge_att.extend(shapes::capture_edge_attachments(
+            pa,
+            |e| e != ea && pa.curves.contains_key(e),
+            false,
+        )?);
+    }
+    if !pb.lines.is_empty() {
+        for mut att in shapes::capture_edge_attachments(pb, |e| e != eb, true)? {
+            att.line_id = rename[&att.line_id].clone();
+            att.edge = rename[&att.edge].clone();
+            merge_att.push(att);
+        }
+    }
     let mut kept = a.clone();
     kept.polygon = Some(merged);
     for pin in &b.pin_points {
@@ -1060,6 +1320,17 @@ pub(super) fn merge_along_seam(
     }
     let lo = outline_low(&kept);
     normalize(&mut kept);
+    if !merge_att.is_empty()
+        && let Some(poly) = kept.polygon.as_mut()
+    {
+        let merged_edges: BTreeSet<String> = poly.edges.iter().cloned().collect();
+        shapes::reattach_edge_attachments(
+            poly,
+            &merge_att,
+            |e, f| merged_edges.contains(e).then(|| (e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
     for item in on_a {
         carry(template, item, &a_id, |p| p - lo, 0.);
     }
@@ -1306,12 +1577,42 @@ pub(super) fn unfold(
         })
         .collect();
     template.line_folds.extend(folds);
+    let unfold_att = if !polygon.curves.is_empty() {
+        shapes::capture_edge_attachments(polygon, |e| polygon.curves.contains_key(e), false)?
+    } else {
+        Vec::new()
+    };
     let mut piece = source.clone();
     piece.polygon = Some(whole);
     // An unfolded piece is now whole and must no longer be marked cut on the fold.
     piece.cutting.fold_edge = None;
     let lo = outline_low(&piece);
     normalize(&mut piece);
+    if !unfold_att.is_empty()
+        && let Some(poly) = piece.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &unfold_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+        let mirrored_att: Vec<shapes::EdgeTouchAttachment> = unfold_att
+            .iter()
+            .map(|att| shapes::EdgeTouchAttachment {
+                line_id: mirror_name[&att.line_id].clone(),
+                point_idx: att.point_idx,
+                edge: mirror_name[&att.edge].clone(),
+                fraction: (1.0 - att.fraction).clamp(0.0, 1.0),
+            })
+            .collect();
+        shapes::reattach_edge_attachments(
+            poly,
+            &mirrored_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
     template.panels[index] = piece;
     // Graphics, trims and tack ends stay where they were on the original half.
     for (item, _) in carried(template, panel) {
@@ -1321,7 +1622,11 @@ pub(super) fn unfold(
 }
 
 /// Refuse to reshape an internal line that a seam sews.
-fn line_unsewn(template: &GarmentTemplate, panel: &str, line: &str) -> Result<(), String> {
+pub(super) fn line_unsewn(
+    template: &GarmentTemplate,
+    panel: &str,
+    line: &str,
+) -> Result<(), String> {
     if template.seams.iter().any(|s| {
         s.references()
             .any(|r| r.panel == panel && r.edge.as_deref() == Some(line))
@@ -1361,8 +1666,8 @@ pub(super) fn extend_line(
 }
 
 /// Split open internal line `line` in two at its inner point `point`: the first part keeps
-/// the name, the second gets a new one, and they stop 0.25 mm short of the point on either
-/// side, since internal lines may not touch; elastic, tape and folds apply to both parts.
+/// the name, the second gets a new one, and both meet at the exact split anchor `at` with zero
+/// gap; elastic, tape and folds apply to both parts.
 pub(super) fn split_line(
     template: &mut GarmentTemplate,
     panel: &str,
@@ -1400,23 +1705,21 @@ pub(super) fn split_line(
         .map(|k| format!("{line}_{k}"))
         .find(|c| !taken.contains(c))
         .unwrap();
-    // Lines may not touch: the parts stop half the outline gap short of the split point.
-    let half_gap = crate::garment::lines2d::OUTLINE_GAP_M / 2.;
     let at = l.points[point];
     let (before, after) = (l.points[point - 1], l.points[point + 1]);
-    if at.distance(before) < 4. * half_gap || at.distance(after) < 4. * half_gap {
+    if at.distance(before) < 1e-5 || at.distance(after) < 1e-5 {
         return Err("The segments beside the split point are too short".into());
     }
     let mut first = l.clone();
     first.points.truncate(point + 1);
     first.tangents.truncate(point + 1);
-    first.points[point] = at + (before - at).normalize() * half_gap;
+    first.points[point] = at;
     first.tangents[point] = DVec2::ZERO;
     let mut second = l.clone();
     second.id = fresh.clone();
     second.points.drain(..point);
     second.tangents.drain(..point);
-    second.points[0] = at + (after - at).normalize() * half_gap;
+    second.points[0] = at;
     second.tangents[0] = DVec2::ZERO;
     first.samples()?;
     second.samples()?;
@@ -1705,9 +2008,10 @@ pub(super) fn replace_outline(
         crate::garment::shapes2d::shape_outline_polygon(shape, polygon.meshing_settings())?;
     let ring = shape.samples()?;
     // What lies inside the shape stays; anything else would be lost, so it is refused.
+    // Internal lines may touch or run along the new outline; holes must remain strictly interior.
     let mut lines = vec![];
     for l in polygon.lines.iter().filter(|l| l.id != line) {
-        if !l.samples()?.iter().all(|p| inside(&ring, *p)) {
+        if !polyline_in_region(&ring, &l.samples()?) {
             return Err(format!(
                 "Internal line {} lies outside the new outline; delete it first",
                 l.id
@@ -1720,7 +2024,7 @@ pub(super) fn replace_outline(
             .any(|r| r.panel == panel && r.edge.as_deref().is_some_and(|e| gone_edges.contains(e)))
     });
     for hole in &polygon.holes {
-        if !hole.points.iter().all(|p| inside(&ring, *p)) {
+        if !hole_strictly_inside(&ring, hole) {
             return Err("A hole lies outside the new outline; delete it first".into());
         }
     }

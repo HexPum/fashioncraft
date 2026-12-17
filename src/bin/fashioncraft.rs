@@ -185,10 +185,19 @@ fn start(source: Option<PathBuf>) -> Result<(), String> {
     // A demo's script starts from the T-shirt; anyone else from an empty project, with the
     // Home screen over it to pick what to begin with.
     let demo = std::env::var_os("FASHIONCRAFT_DEMO").is_some();
-    let mut project = match &source {
-        Some(path) => FittingProject::load(path)?,
-        None if demo => FittingProject::basic(GarmentKind::Tshirt, 2, assets.join(MANNEQUIN)),
-        None => FittingProject::empty(assets.join(MANNEQUIN)),
+    let (mut project, load_warnings) = match &source {
+        Some(path) => {
+            let (project, warnings) = FittingProject::load_with_warnings(path)?;
+            for warning in &warnings {
+                eprintln!("fashioncraft: {warning}");
+            }
+            (project, warnings)
+        }
+        None if demo => (
+            FittingProject::basic(GarmentKind::Tshirt, 2, assets.join(MANNEQUIN)),
+            Vec::new(),
+        ),
+        None => (FittingProject::empty(assets.join(MANNEQUIN)), Vec::new()),
     };
     let home = source.is_none() && !demo;
     // The editor's friction, as every other new document has it: with none, a skirt that the
@@ -207,6 +216,7 @@ fn start(source: Option<PathBuf>) -> Result<(), String> {
             source,
             modified: false,
             home,
+            warnings: load_warnings,
         },
         false,
         false,

@@ -442,10 +442,37 @@ fn ruffle_is_longer_material_with_a_real_conservative_seam() {
 fn crossing_outside_and_duplicate_lines_fail_without_mutation() {
     let t = with_line();
     let before = serde_json::to_vec(&t).unwrap();
+    // Case 2: crossing another internal line now compiles cleanly.
+    let crossing = authoring::apply(
+        &t,
+        Command::InternalLine {
+            panel: t.panels[0].id.clone(),
+            points: vec![DVec2::new(0.3, 0.1), DVec2::new(0.3, 0.5)],
+            tangents: vec![DVec2::ZERO; 2],
+        },
+    )
+    .expect("crossing internal line should compile");
+    assert_eq!(
+        crossing.template.panels[0]
+            .polygon
+            .as_ref()
+            .unwrap()
+            .lines
+            .len(),
+        2
+    );
+
+    // Case 1 (outside panel), Case 3 (zero-length), and a self-intersecting bowtie stay Err
+    // without mutating the document.
     for points in [
         vec![DVec2::new(-0.1, 0.2), DVec2::splat(0.4)],
-        vec![DVec2::new(0.3, 0.1), DVec2::new(0.3, 0.5)],
         vec![DVec2::splat(0.2); 2],
+        vec![
+            DVec2::new(0.15, 0.1),
+            DVec2::new(0.45, 0.25),
+            DVec2::new(0.45, 0.1),
+            DVec2::new(0.15, 0.25),
+        ],
     ] {
         assert!(
             authoring::apply(

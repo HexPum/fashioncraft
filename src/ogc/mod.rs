@@ -23,4 +23,5 @@ pub mod wire_quadrature;
 mod world;
 pub use incidence::ContactIncidence;
 pub use simd::CpuContactKernel;
+pub(crate) use world::initial_face_is_degenerate;
 pub use world::{ContactSet, DetectionProfile, OgcSettings, OgcWorld};

@@ -24,7 +24,7 @@ pub(super) struct DocumentUi {
     pub dirty: bool,
     /// The open file carries identifiers of an earlier build: saving it in place converts it,
     /// and older builds no longer open it. Said once, on that save.
-    converts_legacy: bool,
+    pub(super) converts_legacy: bool,
     last_recovery: Instant,
     recovery: PathBuf,
     /// Held locked while this window is open, so another window starting knows that this

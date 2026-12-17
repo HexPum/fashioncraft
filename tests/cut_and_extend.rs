@@ -37,7 +37,7 @@ fn a_line_prolonged_to_the_outline_leaves_a_point_there() {
     let polygon = polygon.clone();
     // The start is 5 cm from the top edge, the end 5 cm from the bottom: either works.
     let end = lines2d::extended_end(&polygon, "line_1", true).unwrap();
-    assert!((end.y - lines2d::OUTLINE_GAP_M).abs() < 1e-9 && (end.x - 0.15).abs() < 1e-9);
+    assert!(end.y.abs() < 1e-9 && (end.x - 0.15).abs() < 1e-9);
     let t = authoring::apply(
         &t,
         Command::ExtendLine {

@@ -11,10 +11,11 @@ use crate::{
     authoring::{self, Edit},
     garment::{
         GarmentTemplate, curvefit, curves,
-        domain::{Hole, InternalLine},
+        domain::{self, Hole, InternalLine, MAX_INTERNAL_LINES_PER_PANEL, MAX_PANEL_SAMPLES},
         grading::rul::RuleTable,
         markings::{self, MAX_ALLOWANCE_M, MAX_NOTCH_LENGTH_M, Notch, NotchKind},
         meshing::MeshingSettings,
+        planar_arrangement::{EPS_SNAP_M, EdgeGrid, MIN_JUNCTION_ANGLE_DEG},
         polygon::PolygonPattern,
         template::{CutInfo, Panel, Placement},
         trims::TrimKind,
@@ -801,6 +802,7 @@ pub fn convert(piece: &Piece) -> Result<Converted, String> {
 /// One piece as panel geometry, splitting outline curves only at turn points and at outline
 /// grade-rule points whose rule actually moves in some size of `rules`.
 pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Converted, String> {
+    LAST_CONVERT_MESH_BUILDS.with(|c| c.set(0));
     let mut notes = vec![];
     let sew = piece.sew_line();
     let (lo, hi) = sew.points.iter().fold(
@@ -1192,53 +1194,25 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
         list.sort_by(|a, b| a.at.total_cmp(&b.at));
     }
 
-    // Internal lines inside the outline; at most 64 points each. An open line endpoint that
-    // falls on the outline or a cutout rim is pulled inward along the line (1 mm, or 10 % for
-    // lines shorter than 10 mm). Any line that still fails compile's domain validation or
-    // passes within 0.1 mm (`MIN_LINE_CLEARANCE_M`) of the outline, a cutout, or another
-    // internal line is left out with a note naming the line.
-    const INTERNAL_END_TOUCH_M: f64 = 0.00015;
-    const INTERNAL_INSET_M: f64 = 0.001;
-    const INTERNAL_SHORT_M: f64 = 0.010;
-    let mut accepted_line_samples: Vec<Vec<DVec2>> = vec![];
+    // Internal lines inside the outline; at most 64 points each. Trailing exterior samples
+    // within `FIT_BAND_M` (0.30 mm) are clipped at the exact outer/hole boundary hit, and
+    // near-touching interior ends (within `INTERNAL_END_TOUCH_M` = 0.15 mm) are forward-extended
+    // or orthogonally projected onto the outline/hole rim instead of pulled inward. Cheap
+    // per-line validation (`samples()`, `domain::simple`, coarse out-of-bounds check) and an
+    // `EdgeGrid`-indexed parallel-corridor pre-filter (`10..100 µm`) run before a single
+    // `PolygonPattern::build` pass (falling back to error attribution / divide-and-conquer
+    // isolation only when meshing or arrangement validation rejects a line).
+    let (outer_lo, outer_hi) = ring_aabb(&outer);
+    let mut pre_lines: Vec<(usize, InternalLine, Vec<DVec2>, f64)> = Vec::new();
     for (k, line) in piece.internal.iter().enumerate() {
         let mut points: Vec<DVec2> = line.points.iter().map(|p| frame.map(*p)).collect();
-        if points.len() >= 2 {
-            let mut clean = vec![points[0]];
-            for &p in &points[1..] {
-                if p.distance(*clean.last().unwrap()) >= 1e-6 {
-                    clean.push(p);
-                }
-            }
-            if line.closed && clean.len() > 2 && clean[0].distance(*clean.last().unwrap()) < 1e-6 {
-                clean.pop();
-            }
-            points = clean;
-        }
-        let mut trimmed = 0.;
+        dedup_consecutive(&mut points, line.closed);
         if !line.closed && points.len() >= 2 {
-            let total_len = markings::polyline_length(&points);
-            if total_len > 1e-6 {
-                let inset = if total_len < INTERNAL_SHORT_M {
-                    total_len * 0.1
-                } else {
-                    INTERNAL_INSET_M
-                };
-                let touches = |p: DVec2| -> bool {
-                    distance_to(p, &outer) <= INTERNAL_END_TOUCH_M
-                        || distance_to(p, &outline) <= INTERNAL_END_TOUCH_M
-                        || polygon
-                            .holes
-                            .iter()
-                            .any(|h| distance_to(p, &h.points) <= INTERNAL_END_TOUCH_M)
-                };
-                if touches(points[0]) {
-                    trimmed += trim_polyline_start(&mut points, inset);
-                }
-                if points.len() >= 2 && touches(*points.last().unwrap()) {
-                    trimmed += trim_polyline_end(&mut points, inset);
-                }
-            }
+            clip_or_project_open_line(&mut points, &outer, &outline, &polygon.holes);
+            dedup_consecutive(&mut points, false);
+        } else if line.closed && points.len() >= 3 {
+            clip_closed_shape(&mut points, &outer, &outline, &polygon.holes);
+            dedup_consecutive(&mut points, true);
         }
         if points.len() < 2 || (line.closed && points.len() < 3) {
             notes.push(format!(
@@ -1249,48 +1223,148 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
         }
         // An internal line holds at most 64 anchor points.
         let deviation = simplify(&mut points, 64);
-        polygon.lines.push(InternalLine {
+        let candidate = InternalLine {
             id: format!("line_{}", k + 1),
             tangents: vec![DVec2::ZERO; points.len()],
             points,
             closed: line.closed,
             group: None,
-        });
-        if let Err(reason) = crate::garment::domain::validate(&polygon, &outer) {
-            polygon.lines.pop();
+        };
+        let candidate_samples = match candidate.samples() {
+            Ok(s) => s,
+            Err(reason) => {
+                notes.push(format!("Internal line {} left out: {reason}", k + 1));
+                continue;
+            }
+        };
+        let simple_slice = if candidate.closed {
+            &candidate_samples[..candidate_samples.len().saturating_sub(1)]
+        } else {
+            &candidate_samples[..]
+        };
+        if let Err(reason) = domain::simple(simple_slice, candidate.closed) {
             notes.push(format!("Internal line {} left out: {reason}", k + 1));
             continue;
         }
-        let candidate_samples = polygon.lines.last().unwrap().samples()?;
-        let min_gap = min_internal_line_clearance(
+        if sample_strictly_outside_material(
             &candidate_samples,
             &outer,
+            outer_lo,
+            outer_hi,
             &polygon.holes,
-            &accepted_line_samples,
-        );
-        if min_gap < MIN_LINE_CLEARANCE_M {
-            polygon.lines.pop();
+        ) {
             notes.push(format!(
-                "Internal line {} left out: An internal line is too close ({:.4} mm) to an outline or another line (minimum {:.1} mm)",
-                k + 1,
-                min_gap * 1000.,
-                MIN_LINE_CLEARANCE_M * 1000.
+                "Internal line {} left out: The internal line must stay inside the fabric",
+                k + 1
             ));
             continue;
         }
-        accepted_line_samples.push(candidate_samples);
-        if trimmed > 0. {
-            notes.push(format!(
-                "Internal line {} shortened by {:.2} mm to stay inside the piece",
-                k + 1,
-                trimmed * 1000.
-            ));
+        pre_lines.push((k, candidate, candidate_samples, deviation));
+    }
+
+    // Build a single sorted-bucket `EdgeGrid` over outer contour, holes, and candidate line
+    // segments, then accept candidates in order while rejecting `10..100 µm` parallel corridors
+    // and enforcing per-panel line/sample budgets.
+    #[derive(Clone, Copy)]
+    enum PolySource {
+        Outer,
+        Hole(usize),
+        Line(usize),
+    }
+    let mut all_segs: Vec<(DVec2, DVec2)> = Vec::new();
+    let mut seg_source: Vec<PolySource> = Vec::new();
+    let mut seg_local_idx: Vec<usize> = Vec::new();
+    for i in 0..outer.len() {
+        all_segs.push((outer[i], outer[(i + 1) % outer.len()]));
+        seg_source.push(PolySource::Outer);
+        seg_local_idx.push(i);
+    }
+    for (h_idx, hole) in polygon.holes.iter().enumerate() {
+        let hm = hole.points.len();
+        for i in 0..hm {
+            all_segs.push((hole.points[i], hole.points[(i + 1) % hm]));
+            seg_source.push(PolySource::Hole(h_idx));
+            seg_local_idx.push(i);
         }
+    }
+    let mut line_seg_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(pre_lines.len());
+    for (idx, (_, _, samples, _)) in pre_lines.iter().enumerate() {
+        let start = all_segs.len();
+        for (local_i, w) in samples.windows(2).enumerate() {
+            all_segs.push((w[0], w[1]));
+            seg_source.push(PolySource::Line(idx));
+            seg_local_idx.push(local_i);
+        }
+        line_seg_ranges.push(start..all_segs.len());
+    }
+    let grid = EdgeGrid::new(&all_segs, 2.0 * MIN_PARALLEL_CORRIDOR_M);
+    let mut accepted = vec![false; pre_lines.len()];
+    let mut query_buf: Vec<usize> = Vec::new();
+    let pad = DVec2::splat(MIN_PARALLEL_CORRIDOR_M + 1e-9);
+    let mut sample_budget =
+        outer.len() + polygon.holes.iter().map(|h| h.points.len()).sum::<usize>();
+    for idx in 0..pre_lines.len() {
+        let (k, ref candidate, ref samples, deviation) = pre_lines[idx];
+        if polygon.lines.len() >= MAX_INTERNAL_LINES_PER_PANEL {
+            notes.push(format!(
+                "Internal line {} left out: At most {} holes and {MAX_INTERNAL_LINES_PER_PANEL} internal lines are supported per panel",
+                k + 1,
+                domain::MAX_HOLES_PER_PANEL
+            ));
+            continue;
+        }
+        if sample_budget.saturating_add(samples.len()) > MAX_PANEL_SAMPLES {
+            notes.push(format!(
+                "Internal line {} left out: Outline and internal-line sampling budget exceeded",
+                k + 1
+            ));
+            continue;
+        }
+        let poly_a = PolyRef::line_samples(samples, candidate.closed);
+        let mut worst_corridor: Option<f64> = None;
+        for (local_idx, s_idx) in line_seg_ranges[idx].clone().enumerate() {
+            let (a, b) = all_segs[s_idx];
+            let lo = a.min(b) - pad;
+            let hi = a.max(b) + pad;
+            grid.query_aabb(lo, hi, &mut query_buf);
+            for &j in &query_buf {
+                let poly_b = match seg_source[j] {
+                    PolySource::Outer => PolyRef::ring(&outer),
+                    PolySource::Hole(h_idx) => PolyRef::ring(&polygon.holes[h_idx].points),
+                    PolySource::Line(other) => {
+                        if other == idx || !accepted[other] {
+                            continue;
+                        }
+                        PolyRef::line_samples(&pre_lines[other].2, pre_lines[other].1.closed)
+                    }
+                };
+                let (c, d) = all_segs[j];
+                if let Some(gap) = parallel_corridor_gap(a, b, c, d) {
+                    if is_diverging_chord_pair(poly_a, local_idx, poly_b, seg_local_idx[j]) {
+                        continue;
+                    }
+                    worst_corridor = Some(worst_corridor.map_or(gap, |g| g.min(gap)));
+                }
+            }
+        }
+        if let Some(gap) = worst_corridor {
+            notes.push(format!(
+                "Internal line {} left out: An internal line is too close ({:.4} mm) to an outline or another line (minimum {:.1} mm)",
+                k + 1,
+                gap * 1000.,
+                MIN_PARALLEL_CORRIDOR_M * 1000.
+            ));
+            continue;
+        }
+        accepted[idx] = true;
+        sample_budget += samples.len();
+        let kept_len = candidate.points.len();
+        polygon.lines.push(candidate.clone());
         if deviation > 0. {
             notes.push(format!(
                 "Internal line {} simplified to {} points (within {:.2} mm)",
                 k + 1,
-                polygon.lines.last().unwrap().points.len(),
+                kept_len,
                 deviation * 1000.
             ));
         }
@@ -1338,34 +1412,32 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
     }
     // Invariant: any piece accepted by `convert` passes both compile's geometry validation
     // and default meshing (25 mm target spacing), so review approval cannot fail on add.
-    polygon.validate_geometry()?;
+    // `mesh_check.build` already runs `validate_for_build()` and caches the arrangement once
+    // on the happy path; arrangement-level rejections of internal lines enter the isolation
+    // fallback instead of aborting the whole piece.
+    let mut mesh_builds = 0usize;
     let mut mesh_check = polygon.clone();
     mesh_check.meshing = Some(MeshingSettings::default());
     let material = crate::model::Material::default();
+    mesh_builds += 1;
     if let Err(mesh_err) = mesh_check.build(&material) {
-        if !polygon.lines.is_empty() {
-            let candidates = std::mem::take(&mut polygon.lines);
-            let mut trial = polygon.clone();
-            trial.meshing = Some(MeshingSettings::default());
-            trial.build(&material)?;
-            for line in candidates {
-                trial.lines.push(line.clone());
-                if let Err(line_err) = trial.build(&material) {
-                    trial.lines.pop();
-                    let label = line
-                        .id
-                        .strip_prefix("line_")
-                        .map(|n| format!("Internal line {n}"))
-                        .unwrap_or_else(|| format!("Internal line {}", line.id));
-                    notes.push(format!("{label} left out: {line_err}"));
-                } else {
-                    polygon.lines.push(line);
-                }
+        if !polygon.lines.is_empty() && !is_candidate_pair_budget_error(&mesh_err) {
+            if let Err(err) = isolate_internal_lines(
+                &mut polygon,
+                &material,
+                mesh_err,
+                &mut notes,
+                &mut mesh_builds,
+            ) {
+                LAST_CONVERT_MESH_BUILDS.with(|c| c.set(mesh_builds));
+                return Err(err);
             }
         } else {
+            LAST_CONVERT_MESH_BUILDS.with(|c| c.set(mesh_builds));
             return Err(mesh_err);
         }
     }
+    LAST_CONVERT_MESH_BUILDS.with(|c| c.set(mesh_builds));
     Ok(Converted {
         polygon,
         grain_degrees,
@@ -1375,10 +1447,875 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
     })
 }
 
-/// Minimum clearance (0.1 mm) enforced by the DXF importer between an imported internal
-/// line and any outline, cutout, or other internal line. Shared `domain::validate` only
-/// forbids touching or crossing so existing saved patterns remain compatible.
-const MIN_LINE_CLEARANCE_M: f64 = 0.0001;
+std::thread_local! {
+    static LAST_CONVERT_MESH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of `PolygonPattern::build` calls executed by the most recent `convert` /
+/// `convert_with_rules` call on the current thread (diagnostic test hook).
+#[doc(hidden)]
+pub fn last_convert_mesh_builds() -> usize {
+    LAST_CONVERT_MESH_BUILDS.with(|c| c.get())
+}
+
+/// Near-touching end threshold (0.15 mm) for extending/projecting interior ends onto the
+/// outline or a hole rim.
+const INTERNAL_END_TOUCH_M: f64 = 0.00015;
+/// Exterior tail clipping / curved-outline refit band (0.30 mm, covering `0.1 mm` cubic refit,
+/// `0.25 mm` flattening shift, and `25.4 µm` imperial rounding).
+const FIT_BAND_M: f64 = 0.0003;
+/// Parallel-corridor pre-filter upper bound (0.1 mm = 100 µm) enforced by the DXF importer for
+/// non-intersecting corridors above `EPS_SNAP_M` (10 µm).
+const MIN_PARALLEL_CORRIDOR_M: f64 = 0.0001;
+const ON_BOUNDARY_M: f64 = 1e-12;
+const CORRIDOR_ANGLE_DEG: f64 = 15.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterialPoint {
+    OnBoundary,
+    StrictlyInside,
+    OutsideOuter,
+    InsideHole(usize),
+}
+
+fn classify_material_point(p: DVec2, outer: &[DVec2], holes: &[Hole]) -> MaterialPoint {
+    if distance_to(p, outer) <= ON_BOUNDARY_M
+        || holes
+            .iter()
+            .any(|h| distance_to(p, &h.points) <= ON_BOUNDARY_M)
+    {
+        return MaterialPoint::OnBoundary;
+    }
+    if !domain::inside(p, outer) {
+        return MaterialPoint::OutsideOuter;
+    }
+    if let Some(idx) = holes.iter().position(|h| domain::inside(p, &h.points)) {
+        return MaterialPoint::InsideHole(idx);
+    }
+    MaterialPoint::StrictlyInside
+}
+
+fn ring_aabb(ring: &[DVec2]) -> (DVec2, DVec2) {
+    let mut lo = DVec2::splat(f64::INFINITY);
+    let mut hi = DVec2::splat(f64::NEG_INFINITY);
+    for &p in ring {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    (lo, hi)
+}
+
+fn closest_point_on_ring(p: DVec2, ring: &[DVec2]) -> (f64, DVec2) {
+    let m = ring.len();
+    let mut best_d = f64::INFINITY;
+    let mut best_q = p;
+    for i in 0..m {
+        let a = ring[i];
+        let b = ring[(i + 1) % m];
+        let d = b - a;
+        let len_sq = d.length_squared();
+        let t = if len_sq > 0.0 {
+            ((p - a).dot(d) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = a + d * t;
+        let dist = p.distance(q);
+        if dist < best_d {
+            best_d = dist;
+            best_q = q;
+        }
+    }
+    (best_d, best_q)
+}
+
+/// Exact intersections of segment `a -> b` with edges of `ring`, sorted by parameter `t in [0, 1]`
+/// and deduplicated within `1e-9 m` along `a -> b`.
+fn segment_ring_crossings(a: DVec2, b: DVec2, ring: &[DVec2]) -> Vec<(f64, DVec2)> {
+    let ab = b - a;
+    let ab_len_sq = ab.length_squared();
+    if ab_len_sq <= 1e-30 {
+        return Vec::new();
+    }
+    let ab_len = ab_len_sq.sqrt();
+    let m = ring.len();
+    let mut hits: Vec<(f64, DVec2)> = Vec::new();
+    for i in 0..m {
+        let c = ring[i];
+        let d = ring[(i + 1) % m];
+        let cd = d - c;
+        let det = ab.perp_dot(cd);
+        if det.abs() >= 1e-15 {
+            let ac = c - a;
+            let t = ac.perp_dot(cd) / det;
+            let u = ac.perp_dot(ab) / det;
+            if (-1e-11..=1.0 + 1e-11).contains(&t) && (-1e-11..=1.0 + 1e-11).contains(&u) {
+                let tc = t.clamp(0.0, 1.0);
+                let uc = u.clamp(0.0, 1.0);
+                hits.push((tc, c + cd * uc));
+            }
+        } else {
+            // Nearly collinear segment: check endpoint projections onto `a -> b`.
+            let cd_len = cd.length();
+            if cd_len > 1e-12 && ab.perp_dot(c - a).abs() / ab_len <= 1e-11 {
+                for &pt in &[c, d] {
+                    let t = (pt - a).dot(ab) / ab_len_sq;
+                    if (-1e-11..=1.0 + 1e-11).contains(&t) {
+                        hits.push((t.clamp(0.0, 1.0), pt));
+                    }
+                }
+            }
+        }
+    }
+    hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut dedup: Vec<(f64, DVec2)> = Vec::with_capacity(hits.len());
+    for (t, q) in hits {
+        if dedup
+            .last()
+            .is_some_and(|&(pt, pq)| (t - pt) * ab_len <= 1e-9 || q.distance(pq) <= 1e-9)
+        {
+            continue;
+        }
+        dedup.push((t, q));
+    }
+    dedup
+}
+
+/// Deduplicated sorted crossings of segment `a -> b` with `outer` and all `holes`.
+fn segment_all_ring_crossings(
+    a: DVec2,
+    b: DVec2,
+    outer: &[DVec2],
+    holes: &[Hole],
+) -> Vec<(f64, DVec2)> {
+    let ab_len = a.distance(b);
+    if ab_len <= 1e-15 {
+        return Vec::new();
+    }
+    let mut hits = segment_ring_crossings(a, b, outer);
+    for hole in holes {
+        hits.extend(segment_ring_crossings(a, b, &hole.points));
+    }
+    hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut dedup: Vec<(f64, DVec2)> = Vec::with_capacity(hits.len());
+    for (t, q) in hits {
+        if dedup
+            .last()
+            .is_some_and(|&(pt, pq)| (t - pt) * ab_len <= 1e-9 || q.distance(pq) <= 1e-9)
+        {
+            continue;
+        }
+        dedup.push((t, q));
+    }
+    dedup
+}
+
+fn is_in_fabric(state: MaterialPoint) -> bool {
+    matches!(
+        state,
+        MaterialPoint::OnBoundary | MaterialPoint::StrictlyInside
+    )
+}
+
+/// Returns `true` if any open sub-interval of `a -> b` (partitioned by all boundary crossings)
+/// lies inside or on the boundary of the material domain.
+fn segment_enters_fabric(a: DVec2, b: DVec2, outer: &[DVec2], holes: &[Hole]) -> bool {
+    let ab_len = a.distance(b);
+    if ab_len <= 1e-15 {
+        return false;
+    }
+    let hits = segment_all_ring_crossings(a, b, outer, holes);
+    let mut ts: Vec<f64> = Vec::with_capacity(hits.len() + 2);
+    ts.push(0.0);
+    let mut last_t = 0.0;
+    for (t, _) in hits {
+        if (t - last_t) * ab_len > 1e-9 {
+            ts.push(t);
+            last_t = t;
+        }
+    }
+    if (1.0 - last_t) * ab_len > 1e-9 {
+        ts.push(1.0);
+    }
+    for w in ts.windows(2) {
+        let mid = a.lerp(b, 0.5 * (w[0] + w[1]));
+        if is_in_fabric(classify_material_point(mid, outer, holes)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the unique entry crossing nearest `a` where segment `a -> b` enters the fabric from
+/// exterior region `state_a` (`OutsideOuter` or `InsideHole`).
+///
+/// Rejects (`None`) any segment that exits fabric and re-enters within `a -> b` (e.g., across a
+/// concave bay, curved valley, or concave hole) so such lines are never silently truncated into
+/// fragments. When `allow_far_exit` is `true` (`b` is also outside fabric, as on a 2-point line
+/// protruding within `FIT_BAND_M` at both ends), permits a single trailing exterior sub-interval
+/// ending at `b`.
+fn single_entry_crossing(
+    a: DVec2,
+    b: DVec2,
+    state_a: MaterialPoint,
+    outer: &[DVec2],
+    holes: &[Hole],
+    allow_far_exit: bool,
+    has_following_vertices: bool,
+) -> Option<DVec2> {
+    let target_ring: &[DVec2] = match state_a {
+        MaterialPoint::OutsideOuter => outer,
+        MaterialPoint::InsideHole(h_idx) => &holes[h_idx].points,
+        _ => return None,
+    };
+    let ab_len = a.distance(b);
+    if ab_len <= 1e-15 {
+        return None;
+    }
+    let hits = segment_all_ring_crossings(a, b, outer, holes);
+    let &(t0, q0) = hits.first()?;
+    if distance_to(q0, target_ring) > 1e-9 {
+        return None;
+    }
+
+    let mut ts: Vec<f64> = Vec::with_capacity(hits.len() + 1);
+    let mut last_t = t0;
+    for &(t, _) in &hits {
+        ts.push(t);
+        last_t = t;
+    }
+    if (1.0 - last_t) * ab_len > 1e-9 {
+        ts.push(1.0);
+    }
+
+    if ts.len() == 1 {
+        // Segment stays outside until touching `target_ring` right at `b`. Only clip when more
+        // vertices follow `b` (never turning a pure exterior 2-point stub into a clipped hit).
+        if !allow_far_exit && has_following_vertices && hits.len() == 1 && q0.distance(b) <= 1e-9 {
+            return Some(q0);
+        }
+        return None;
+    }
+
+    let num_intervals = ts.len() - 1;
+    let mut interval_in = Vec::with_capacity(num_intervals);
+    for w in ts.windows(2) {
+        let mid = a.lerp(b, 0.5 * (w[0] + w[1]));
+        interval_in.push(is_in_fabric(classify_material_point(mid, outer, holes)));
+    }
+    // Must actually enter fabric at `t0` (not merely graze the boundary while staying outside).
+    if !interval_in[0] {
+        return None;
+    }
+    if allow_far_exit {
+        // Every interval before the final one must stay in fabric; the final interval may be
+        // outside (the far protruding tail) or in fabric (when `b` sits within 1e-9 m of a rim).
+        if interval_in[..num_intervals - 1]
+            .iter()
+            .any(|&inside| !inside)
+        {
+            return None;
+        }
+    } else if interval_in.iter().any(|&inside| !inside) {
+        return None;
+    }
+    Some(q0)
+}
+
+fn is_double_back(a: DVec2, b: DVec2, c: DVec2) -> bool {
+    domain::is_double_back(a, b, c)
+}
+
+fn segment_is_corridor_with_rings(a: DVec2, b: DVec2, outer: &[DVec2], holes: &[Hole]) -> bool {
+    let check_ring = |ring: &[DVec2]| -> bool {
+        let m = ring.len();
+        for i in 0..m {
+            if parallel_corridor_gap(a, b, ring[i], ring[(i + 1) % m]).is_some() {
+                return true;
+            }
+        }
+        false
+    };
+    check_ring(outer) || holes.iter().any(|h| check_ring(&h.points))
+}
+
+/// Check whether a ray starting at `q` along `seg_dir` meets any incident edge of `ring` at `q`
+/// at a non-collinear angle below `MIN_JUNCTION_ANGLE_DEG`.
+fn ray_violates_ring_angle(q: DVec2, seg_end: DVec2, ring: &[DVec2]) -> bool {
+    let seg_vec = seg_end - q;
+    let seg_len = seg_vec.length();
+    if seg_len <= 1e-12 {
+        return true;
+    }
+    let m = ring.len();
+    for i in 0..m {
+        let a = ring[i];
+        let b = ring[(i + 1) % m];
+        if super::read::segment_distance(q, a, b) > 1e-9 {
+            continue;
+        }
+        for target in [a, b] {
+            let edge_vec = target - q;
+            let edge_len = edge_vec.length();
+            if edge_len <= 1e-12 {
+                continue;
+            }
+            let perp = seg_vec.perp_dot(edge_vec).abs() / edge_len;
+            let along = seg_vec.dot(edge_vec) / edge_len;
+            if perp <= 1e-12 && along > 0.0 {
+                continue;
+            }
+            let deg = seg_vec
+                .perp_dot(edge_vec)
+                .abs()
+                .atan2(seg_vec.dot(edge_vec))
+                .to_degrees();
+            if deg < MIN_JUNCTION_ANGLE_DEG {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when segment `(p0, p1)` runs nearly parallel (`< MIN_JUNCTION_ANGLE_DEG`) to the
+/// closest edge of `ring` at `q`.
+fn segment_nearly_parallel_at_ring(p0: DVec2, p1: DVec2, q: DVec2, ring: &[DVec2]) -> bool {
+    let u = p1 - p0;
+    let lu = u.length();
+    if lu <= 1e-12 {
+        return true;
+    }
+    let u_hat = u / lu;
+    let sin_floor = MIN_JUNCTION_ANGLE_DEG.to_radians().sin();
+    let m = ring.len();
+    for i in 0..m {
+        let a = ring[i];
+        let b = ring[(i + 1) % m];
+        if super::read::segment_distance(q, a, b) > 1e-9 {
+            continue;
+        }
+        let e = b - a;
+        let le = e.length();
+        if le > 1e-12 && u_hat.perp_dot(e / le).abs() < sin_floor {
+            return true;
+        }
+    }
+    false
+}
+
+fn dedup_consecutive(points: &mut Vec<DVec2>, closed: bool) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut clean = vec![points[0]];
+    for &p in &points[1..] {
+        if let Some(&last) = clean.last()
+            && p.distance(last) >= 1e-6
+        {
+            clean.push(p);
+        }
+    }
+    if closed && clean.len() > 2 && clean.last().is_some_and(|&l| clean[0].distance(l) < 1e-6) {
+        clean.pop();
+    }
+    *points = clean;
+}
+
+fn clip_or_project_open_start(
+    points: &mut Vec<DVec2>,
+    outer: &[DVec2],
+    outline: &[DVec2],
+    holes: &[Hole],
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let in_band_for = |p: DVec2, state: MaterialPoint| -> bool {
+        match state {
+            MaterialPoint::OutsideOuter => {
+                distance_to(p, outer) <= FIT_BAND_M
+                    || distance_to(p, outline) <= INTERNAL_END_TOUCH_M
+            }
+            MaterialPoint::InsideHole(h_idx) => distance_to(p, &holes[h_idx].points) <= FIT_BAND_M,
+            _ => false,
+        }
+    };
+    let state0 = classify_material_point(points[0], outer, holes);
+    match state0 {
+        MaterialPoint::OnBoundary => {}
+        MaterialPoint::OutsideOuter | MaterialPoint::InsideHole(_) => {
+            let any_in = points
+                .iter()
+                .any(|&p| is_in_fabric(classify_material_point(p, outer, holes)));
+            if any_in {
+                let mut i = 0usize;
+                while i < points.len()
+                    && classify_material_point(points[i], outer, holes) == state0
+                    && in_band_for(points[i], state0)
+                {
+                    if i > 0 {
+                        let mid = points[i - 1].lerp(points[i], 0.5);
+                        if !in_band_for(mid, state0)
+                            || segment_enters_fabric(points[i - 1], points[i], outer, holes)
+                        {
+                            return;
+                        }
+                    }
+                    i += 1;
+                }
+                if i == 0 || i >= points.len() {
+                    return;
+                }
+                if !is_in_fabric(classify_material_point(points[i], outer, holes)) {
+                    return;
+                }
+                let p_out = points[i - 1];
+                let p_in = points[i];
+                if let Some(p_hit) = single_entry_crossing(
+                    p_out,
+                    p_in,
+                    state0,
+                    outer,
+                    holes,
+                    false,
+                    i + 1 < points.len(),
+                ) {
+                    replace_clipped_start(points, i, p_hit);
+                }
+            } else {
+                // No vertex sits inside/on-boundary (e.g., 2-point line with both ends outside
+                // `outer`, or outer-to-hole span). Find the unique spanning segment entering
+                // fabric, clip its start to `p_hit` (`OnBoundary`), and let the reverse pass clip
+                // the far end cleanly.
+                let mut k = 0usize;
+                while k + 1 < points.len() {
+                    if classify_material_point(points[k], outer, holes) != state0
+                        || !in_band_for(points[k], state0)
+                    {
+                        return;
+                    }
+                    if !segment_enters_fabric(points[k], points[k + 1], outer, holes) {
+                        let mid = points[k].lerp(points[k + 1], 0.5);
+                        if !in_band_for(mid, state0) {
+                            return;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    let state_end = classify_material_point(points[k + 1], outer, holes);
+                    if !matches!(
+                        state_end,
+                        MaterialPoint::OutsideOuter | MaterialPoint::InsideHole(_)
+                    ) {
+                        return;
+                    }
+                    if !points[k + 1..].iter().all(|&p| {
+                        classify_material_point(p, outer, holes) == state_end
+                            && in_band_for(p, state_end)
+                    }) {
+                        return;
+                    }
+                    if points[k + 1..].windows(2).any(|w| {
+                        !in_band_for(w[0].lerp(w[1], 0.5), state_end)
+                            || segment_enters_fabric(w[0], w[1], outer, holes)
+                    }) {
+                        return;
+                    }
+                    if let Some(p_hit) = single_entry_crossing(
+                        points[k],
+                        points[k + 1],
+                        state0,
+                        outer,
+                        holes,
+                        true,
+                        false,
+                    ) {
+                        replace_clipped_start(points, k + 1, p_hit);
+                    }
+                    return;
+                }
+            }
+        }
+        MaterialPoint::StrictlyInside => {
+            let p = points[0];
+            let d_outer = distance_to(p, outer);
+            let d_raw = distance_to(p, outline);
+            let mut target_ring: Option<(f64, &[DVec2])> = None;
+            if d_outer <= INTERNAL_END_TOUCH_M
+                || (d_raw <= INTERNAL_END_TOUCH_M && d_outer <= FIT_BAND_M)
+            {
+                target_ring = Some((d_outer, outer));
+            }
+            for hole in holes {
+                let d_hole = distance_to(p, &hole.points);
+                if d_hole <= INTERNAL_END_TOUCH_M
+                    && target_ring.is_none_or(|(best_d, _)| d_hole < best_d)
+                {
+                    target_ring = Some((d_hole, hole.points.as_slice()));
+                }
+            }
+            let Some((_, ring)) = target_ring else {
+                return;
+            };
+            // Never project an endpoint of a segment that already forms a 10..100 µm parallel
+            // corridor against `outer` or a hole rim: let the corridor pre-filter drop it with
+            // its `"too close"` note instead of collapsing it onto the contour or creating a
+            // sub-2° wedge.
+            if segment_is_corridor_with_rings(points[0], points[1], outer, holes) {
+                return;
+            }
+            // Try forward ray extension first within `FIT_BAND_M` (never reversing direction).
+            let dir = (points[0] - points[1]).normalize_or_zero();
+            if dir != DVec2::ZERO {
+                let all_rings: Vec<&[DVec2]> = std::iter::once(outer)
+                    .chain(holes.iter().map(|h| h.points.as_slice()))
+                    .collect();
+                if let Some(t) = ray_hit(points[0], dir, &all_rings)
+                    && t <= FIT_BAND_M
+                {
+                    let extended = points[0] + dir * t;
+                    let hit_ring = all_rings
+                        .iter()
+                        .copied()
+                        .min_by(|r1, r2| {
+                            distance_to(extended, r1).total_cmp(&distance_to(extended, r2))
+                        })
+                        .unwrap_or(ring);
+                    if snapped_start_is_simple(points, extended)
+                        && !ray_violates_ring_angle(extended, points[1], hit_ring)
+                        && !segment_is_corridor_with_rings(extended, points[1], outer, holes)
+                    {
+                        points[0] = extended;
+                        return;
+                    }
+                }
+            }
+            // Fall back to orthogonal projection onto the closest point on the qualifying ring
+            // only when `q` advances forward past `points[0]` (never pulling backwards past
+            // `points[1]`), does not create a self-crossing or double-back, approaches the ring
+            // (not parallel to it), and does not create a sub-2° wedge or a parallel corridor.
+            let (_, q) = closest_point_on_ring(points[0], ring);
+            if (points[0] - points[1]).dot(q - points[0]) <= 0.0
+                || !snapped_start_is_simple(points, q)
+                || segment_nearly_parallel_at_ring(points[0], points[1], q, ring)
+                || ray_violates_ring_angle(q, points[1], ring)
+                || segment_is_corridor_with_rings(q, points[1], outer, holes)
+            {
+                return;
+            }
+            project_start_to_point(points, q);
+        }
+    }
+}
+
+fn snapped_start_is_simple(points: &[DVec2], new_start: DVec2) -> bool {
+    if points.len() < 2 || new_start.distance(points[1]) < 1e-6 {
+        return false;
+    }
+    if points.len() >= 3 && is_double_back(new_start, points[1], points[2]) {
+        return false;
+    }
+    for j in 2..points.len().saturating_sub(1) {
+        if segments_intersect_eps(new_start, points[1], points[j], points[j + 1]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn replace_clipped_start(points: &mut Vec<DVec2>, first_in_idx: usize, p_hit: DVec2) {
+    let mut tail: Vec<DVec2> = Vec::with_capacity(points.len() - first_in_idx + 1);
+    tail.push(p_hit);
+    for &pt in &points[first_in_idx..] {
+        if let Some(&last) = tail.last()
+            && pt.distance(last) >= 1e-6
+        {
+            tail.push(pt);
+        }
+    }
+    while tail.len() >= 3 && is_double_back(tail[0], tail[1], tail[2]) {
+        tail.remove(1);
+    }
+    *points = tail;
+}
+
+fn project_start_to_point(points: &mut Vec<DVec2>, q: DVec2) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut tail: Vec<DVec2> = Vec::with_capacity(points.len());
+    tail.push(q);
+    for &pt in &points[1..] {
+        if let Some(&last) = tail.last()
+            && pt.distance(last) >= 1e-6
+        {
+            tail.push(pt);
+        }
+    }
+    while tail.len() >= 3 && is_double_back(tail[0], tail[1], tail[2]) {
+        tail.remove(1);
+    }
+    *points = tail;
+}
+
+fn clip_or_project_open_line(
+    points: &mut Vec<DVec2>,
+    outer: &[DVec2],
+    outline: &[DVec2],
+    holes: &[Hole],
+) {
+    clip_or_project_open_start(points, outer, outline, holes);
+    if points.len() < 2 {
+        return;
+    }
+    points.reverse();
+    clip_or_project_open_start(points, outer, outline, holes);
+    points.reverse();
+}
+
+fn clip_closed_shape(points: &mut Vec<DVec2>, outer: &[DVec2], outline: &[DVec2], holes: &[Hole]) {
+    let m = points.len();
+    if m < 3 {
+        return;
+    }
+    let states: Vec<MaterialPoint> = points
+        .iter()
+        .map(|&p| classify_material_point(p, outer, holes))
+        .collect();
+    let is_in =
+        |s: MaterialPoint| matches!(s, MaterialPoint::OnBoundary | MaterialPoint::StrictlyInside);
+    if states.iter().all(|&s| is_in(s)) {
+        return;
+    }
+    let Some(first_in) = states.iter().position(|&s| is_in(s)) else {
+        return;
+    };
+    // Require every outside vertex to stay within `FIT_BAND_M` of its boundary (or
+    // `INTERNAL_END_TOUCH_M` of raw `outline` for `OutsideOuter`); otherwise leave unclipped
+    // so genuinely out-of-bounds shapes are rejected.
+    for (&p, &s) in points.iter().zip(&states) {
+        match s {
+            MaterialPoint::OnBoundary | MaterialPoint::StrictlyInside => {}
+            MaterialPoint::OutsideOuter => {
+                if distance_to(p, outer) > FIT_BAND_M
+                    && distance_to(p, outline) > INTERNAL_END_TOUCH_M
+                {
+                    return;
+                }
+            }
+            MaterialPoint::InsideHole(h_idx) => {
+                if distance_to(p, &holes[h_idx].points) > FIT_BAND_M {
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut rot_pts = Vec::with_capacity(m);
+    let mut rot_states = Vec::with_capacity(m);
+    for k in 0..m {
+        let idx = (first_in + k) % m;
+        rot_pts.push(points[idx]);
+        rot_states.push(states[idx]);
+    }
+
+    let mut out: Vec<DVec2> = Vec::with_capacity(m + 4);
+    let mut i = 0usize;
+    while i < m {
+        if is_in(rot_states[i]) {
+            out.push(rot_pts[i]);
+            i += 1;
+            continue;
+        }
+        let kind = rot_states[i];
+        let start = i;
+        while i < m && rot_states[i] == kind {
+            i += 1;
+        }
+        let end = i;
+        let next_idx = end % m;
+        if !is_in(rot_states[next_idx]) {
+            return;
+        }
+        let ring: &[DVec2] = match kind {
+            MaterialPoint::OutsideOuter => outer,
+            MaterialPoint::InsideHole(h_idx) => &holes[h_idx].points,
+            _ => continue,
+        };
+        let prev_in = rot_pts[start - 1];
+        let next_in = rot_pts[next_idx];
+        let Some(p_exit) =
+            single_entry_crossing(rot_pts[start], prev_in, kind, outer, holes, false, true)
+        else {
+            return;
+        };
+        let Some(p_enter) =
+            single_entry_crossing(rot_pts[end - 1], next_in, kind, outer, holes, false, true)
+        else {
+            return;
+        };
+        out.push(p_exit);
+        if end - start > 1 {
+            for &p_out in &rot_pts[start..end] {
+                let (_, q) = closest_point_on_ring(p_out, ring);
+                out.push(q);
+            }
+        }
+        out.push(p_enter);
+    }
+
+    dedup_consecutive(&mut out, true);
+    // Collapse any 180° fold-back vertex in cyclic order.
+    let mut changed = true;
+    while changed && out.len() >= 3 {
+        changed = false;
+        let len = out.len();
+        for idx in 0..len {
+            let a = out[(idx + len - 1) % len];
+            let b = out[idx];
+            let c = out[(idx + 1) % len];
+            if is_double_back(a, b, c) {
+                out.remove(idx);
+                changed = true;
+                break;
+            }
+        }
+    }
+    *points = out;
+}
+
+/// Returns `true` when segment `(q0, q1)` is nearly collinear (`< MIN_JUNCTION_ANGLE_DEG`) with
+/// some `outer` or `hole` ring edge with positive overlap (`> 1e-9 m`) and perpendicular distance
+/// `<= EPS_SNAP_M` across the overlap — matching `PlanarArrangement::build` Step 3 Case A.
+fn segment_collinear_with_boundary(q0: DVec2, q1: DVec2, outer: &[DVec2], holes: &[Hole]) -> bool {
+    let s = q1 - q0;
+    let len_s = s.length();
+    if len_s <= 1e-15 {
+        return false;
+    }
+    let sin_limit = MIN_JUNCTION_ANGLE_DEG.to_radians().sin();
+    const MIN_COLLINEAR_OVERLAP_M: f64 = 1e-9;
+
+    let ring_matches = |ring: &[DVec2]| -> bool {
+        let n = ring.len();
+        for i in 0..n {
+            let p0 = ring[i];
+            let p1 = ring[(i + 1) % n];
+            let r = p1 - p0;
+            let len_r = r.length();
+            if len_r <= 1e-15 {
+                continue;
+            }
+            let sin_theta = r.perp_dot(s).abs() / (len_r * len_s);
+            if sin_theta >= sin_limit {
+                continue;
+            }
+            let dir_hi = r / len_r;
+            let u0 = (q0 - p0).dot(dir_hi);
+            let u1 = (q1 - p0).dot(dir_hi);
+            let s0 = u0.min(u1).max(0.0);
+            let s1 = u0.max(u1).min(len_r);
+            let du = u1 - u0;
+            if s1 - s0 <= MIN_COLLINEAR_OVERLAP_M || du.abs() <= MIN_COLLINEAR_OVERLAP_M {
+                continue;
+            }
+            let alpha0 = ((s0 - u0) / du).clamp(0.0, 1.0);
+            let alpha1 = ((s1 - u0) / du).clamp(0.0, 1.0);
+            let dist0 = q0.lerp(q1, alpha0).distance(p0 + dir_hi * s0);
+            let dist1 = q0.lerp(q1, alpha1).distance(p0 + dir_hi * s1);
+            if dist0.max(dist1) <= EPS_SNAP_M {
+                return true;
+            }
+        }
+        false
+    };
+
+    ring_matches(outer) || holes.iter().any(|h| ring_matches(&h.points))
+}
+
+fn sample_strictly_outside_material(
+    samples: &[DVec2],
+    outer: &[DVec2],
+    outer_lo: DVec2,
+    outer_hi: DVec2,
+    holes: &[Hole],
+) -> bool {
+    let pad = EPS_SNAP_M;
+    for &p in samples {
+        if !p.is_finite()
+            || p.x < outer_lo.x - pad
+            || p.x > outer_hi.x + pad
+            || p.y < outer_lo.y - pad
+            || p.y > outer_hi.y + pad
+        {
+            return true;
+        }
+        if !domain::inside(p, outer) && distance_to(p, outer) > EPS_SNAP_M {
+            return true;
+        }
+        if holes
+            .iter()
+            .any(|h| domain::inside(p, &h.points) && distance_to(p, &h.points) > EPS_SNAP_M)
+        {
+            return true;
+        }
+    }
+    // Reject pure exterior `<= 10 µm` stubs before Stage 3:
+    // - when no vertex or segment midpoint sits strictly inside fabric while at least one vertex is
+    //   strictly outside and another touches the boundary (`any_on_boundary`), drop immediately;
+    // - when detached (`!any_on_boundary`), drop unless every segment is nearly collinear
+    //   (`< MIN_JUNCTION_ANGLE_DEG`) with an `outer`/`hole` edge within `EPS_SNAP_M` (which
+    //   `PlanarArrangement::build` Step 3 intentionally projects onto the boundary).
+    let mut any_strictly_inside = false;
+    let mut any_on_boundary = false;
+    let mut any_outside = false;
+    for &p in samples {
+        match classify_material_point(p, outer, holes) {
+            MaterialPoint::StrictlyInside => any_strictly_inside = true,
+            MaterialPoint::OnBoundary => any_on_boundary = true,
+            MaterialPoint::OutsideOuter | MaterialPoint::InsideHole(_) => any_outside = true,
+        }
+    }
+    if !any_strictly_inside && any_outside {
+        let any_mid_inside = samples.windows(2).any(|w| {
+            matches!(
+                classify_material_point(w[0].lerp(w[1], 0.5), outer, holes),
+                MaterialPoint::StrictlyInside
+            )
+        });
+        if !any_mid_inside {
+            if any_on_boundary {
+                return true;
+            }
+            if !samples
+                .windows(2)
+                .all(|w| segment_collinear_with_boundary(w[0], w[1], outer, holes))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Small tolerance (`0.01 nm`) isolating the `10 µm` / `100 µm` corridor thresholds from 1-ULP
+/// floating-point rounding across arbitrary absolute coordinates while keeping `0.01 µm` (`10 nm`)
+/// steps distinct.
+const CORRIDOR_BAND_TOL_M: f64 = 1e-11;
+
+fn segments_intersect_eps(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
+    let eps = 1e-12;
+    if a.min(b).x > c.max(d).x + eps
+        || c.min(d).x > a.max(b).x + eps
+        || a.min(b).y > c.max(d).y + eps
+        || c.min(d).y > a.max(b).y + eps
+    {
+        return false;
+    }
+    let cross = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
+    cross(a, b, c) * cross(a, b, d) <= eps * eps && cross(c, d, a) * cross(c, d, b) <= eps * eps
+}
 
 fn segment_segment_distance(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> f64 {
     super::read::segment_distance(a, c, d)
@@ -1387,77 +2324,598 @@ fn segment_segment_distance(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> f64 {
         .min(super::read::segment_distance(d, a, b))
 }
 
-/// Minimum distance from `candidate` segments to `outer`, `holes`, and `existing_lines`.
-/// Assumes `domain::validate` already rejected intersecting segments.
-fn min_internal_line_clearance(
-    candidate: &[DVec2],
-    outer: &[DVec2],
-    holes: &[Hole],
-    existing_lines: &[Vec<DVec2>],
-) -> f64 {
-    let mut min_gap = f64::INFINITY;
-    let check_pair = |a: DVec2, b: DVec2, p: DVec2, q: DVec2, min_gap: &mut f64| {
-        if a.min(b).x > p.max(q).x + MIN_LINE_CLEARANCE_M
-            || p.min(q).x > a.max(b).x + MIN_LINE_CLEARANCE_M
-            || a.min(b).y > p.max(q).y + MIN_LINE_CLEARANCE_M
-            || p.min(q).y > a.max(b).y + MIN_LINE_CLEARANCE_M
-        {
-            return;
-        }
-        *min_gap = (*min_gap).min(segment_segment_distance(a, b, p, q));
+/// Returns `Some(gap)` when non-intersecting segments `(a, b)` and `(c, d)` form an elongated
+/// parallel corridor with clearance strictly inside `(EPS_SNAP_M, MIN_PARALLEL_CORRIDOR_M)`
+/// (`10..100 µm`). Crossings, T-junctions, and `<= 10 µm` near-misses return `None`.
+/// Evaluated in local coordinates relative to `a` with `CORRIDOR_BAND_TOL_M` so boundary outcomes
+/// at `10 µm` and `100 µm` do not depend on absolute panel offsets.
+fn parallel_corridor_gap(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<f64> {
+    if a.min(b).x > c.max(d).x + MIN_PARALLEL_CORRIDOR_M
+        || c.min(d).x > a.max(b).x + MIN_PARALLEL_CORRIDOR_M
+        || a.min(b).y > c.max(d).y + MIN_PARALLEL_CORRIDOR_M
+        || c.min(d).y > a.max(b).y + MIN_PARALLEL_CORRIDOR_M
+    {
+        return None;
+    }
+    let a0 = DVec2::ZERO;
+    let b0 = b - a;
+    let c0 = c - a;
+    let d0 = d - a;
+    if segments_intersect_eps(a0, b0, c0, d0) {
+        return None;
+    }
+    let gap = segment_segment_distance(a0, b0, c0, d0);
+    if gap <= EPS_SNAP_M - CORRIDOR_BAND_TOL_M
+        || gap >= MIN_PARALLEL_CORRIDOR_M - CORRIDOR_BAND_TOL_M
+    {
+        return None;
+    }
+    let u = b0;
+    let v = d0 - c0;
+    let lu = u.length();
+    let lv = v.length();
+    if lu < 1e-12 || lv < 1e-12 {
+        return None;
+    }
+    let u_hat = u / lu;
+    let v_hat = v / lv;
+    let sin_limit = CORRIDOR_ANGLE_DEG.to_radians().sin();
+    if u_hat.perp_dot(v_hat).abs() >= sin_limit {
+        return None;
+    }
+    let tc = c0.dot(u_hat);
+    let td = d0.dot(u_hat);
+    let lo_u = tc.min(td).max(0.0);
+    let hi_u = tc.max(td).min(lu);
+    let overlap_u = (hi_u - lo_u).max(0.0);
+
+    let ta = (-c0).dot(v_hat);
+    let tb = (b0 - c0).dot(v_hat);
+    let lo_v = ta.min(tb).max(0.0);
+    let hi_v = ta.max(tb).min(lv);
+    let overlap_v = (hi_v - lo_v).max(0.0);
+
+    let in_band = |dist: f64| {
+        dist > EPS_SNAP_M - CORRIDOR_BAND_TOL_M
+            && dist < MIN_PARALLEL_CORRIDOR_M - CORRIDOR_BAND_TOL_M
     };
-    for seg in candidate.windows(2) {
-        let (a, b) = (seg[0], seg[1]);
-        for ring in std::iter::once(outer).chain(holes.iter().map(|h| h.points.as_slice())) {
-            let m = ring.len();
-            for i in 0..m {
-                check_pair(a, b, ring[i], ring[(i + 1) % m], &mut min_gap);
-            }
-        }
-        for prev in existing_lines {
-            for w in prev.windows(2) {
-                check_pair(a, b, w[0], w[1], &mut min_gap);
-            }
+    if overlap_u > 1e-6 {
+        let d_lo = super::read::segment_distance(u_hat * lo_u, c0, d0);
+        let d_hi = super::read::segment_distance(u_hat * hi_u, c0, d0);
+        if in_band(d_lo) && in_band(d_hi) {
+            return Some(gap);
         }
     }
-    min_gap
+    if overlap_v > 1e-6 {
+        let d_lo = super::read::segment_distance(c0 + v_hat * lo_v, a0, b0);
+        let d_hi = super::read::segment_distance(c0 + v_hat * hi_v, a0, b0);
+        if in_band(d_lo) && in_band(d_hi) {
+            return Some(gap);
+        }
+    }
+    None
 }
 
-/// Pull the start of an open polyline inward by `distance` metres along the polyline itself.
-/// Returns the distance removed.
-fn trim_polyline_start(points: &mut Vec<DVec2>, distance: f64) -> f64 {
-    if points.len() < 2 || distance <= 0. {
-        return 0.;
-    }
-    let mut left = distance;
-    for i in 0..points.len() - 1 {
-        let seg = points[i].distance(points[i + 1]);
-        if seg <= 1e-12 {
-            continue;
-        }
-        if left < seg {
-            if seg - left < 1e-6 && i + 2 < points.len() {
-                *points = points[i + 1..].to_vec();
-            } else {
-                let new_start = points[i].lerp(points[i + 1], left / seg);
-                let mut out = Vec::with_capacity(points.len() - i);
-                out.push(new_start);
-                out.extend_from_slice(&points[i + 1..]);
-                *points = out;
-            }
-            return distance;
-        }
-        left -= seg;
-    }
-    0.
+#[derive(Clone, Copy)]
+struct PolyRef<'a> {
+    pts: &'a [DVec2],
+    wrap: bool,
+    seg_count: usize,
 }
 
-/// Pull the end of an open polyline inward by `distance` metres along the polyline itself.
-fn trim_polyline_end(points: &mut Vec<DVec2>, distance: f64) -> f64 {
-    points.reverse();
-    let trimmed = trim_polyline_start(points, distance);
-    points.reverse();
-    trimmed
+impl<'a> PolyRef<'a> {
+    fn ring(pts: &'a [DVec2]) -> Self {
+        Self {
+            pts,
+            wrap: true,
+            seg_count: pts.len(),
+        }
+    }
+
+    fn line_samples(samples: &'a [DVec2], closed: bool) -> Self {
+        Self {
+            pts: samples,
+            wrap: closed,
+            seg_count: samples.len().saturating_sub(1),
+        }
+    }
+
+    fn seg(&self, i: usize) -> (DVec2, DVec2) {
+        (self.pts[i], self.pts[(i + 1) % self.pts.len()])
+    }
+}
+
+/// Projection interval `[min_proj, max_proj]` along `v_hat` (relative to `c`) spanned by the
+/// smoothly continuing stretch of `poly` containing chord `seg_idx`.
+fn smooth_projection_span(poly: PolyRef<'_>, seg_idx: usize, c: DVec2, v_hat: DVec2) -> (f64, f64) {
+    let (s0, s1) = poly.seg(seg_idx);
+    let mut min_p = (s0 - c).dot(v_hat).min((s1 - c).dot(v_hat));
+    let mut max_p = (s0 - c).dot(v_hat).max((s1 - c).dot(v_hat));
+    let sin_floor = MIN_JUNCTION_ANGLE_DEG.to_radians().sin();
+
+    // Forward smooth continuation.
+    let mut cur = seg_idx;
+    let mut cur_dir = v_hat;
+    for _ in 0..poly.seg_count.saturating_sub(1) {
+        let next = if cur + 1 < poly.seg_count {
+            cur + 1
+        } else if poly.wrap {
+            0
+        } else {
+            break;
+        };
+        if next == seg_idx {
+            break;
+        }
+        let (p0, p1) = poly.seg(next);
+        let d = p1 - p0;
+        let ld = d.length();
+        if ld < 1e-12 {
+            break;
+        }
+        let d_hat = d / ld;
+        if cur_dir.dot(d_hat) <= 0.0
+            || cur_dir.perp_dot(d_hat).abs() >= sin_floor
+            || v_hat.dot(d_hat) <= 0.5
+        {
+            break;
+        }
+        let proj = (p1 - c).dot(v_hat);
+        min_p = min_p.min(proj);
+        max_p = max_p.max(proj);
+        cur = next;
+        cur_dir = d_hat;
+    }
+
+    // Backward smooth continuation.
+    cur = seg_idx;
+    cur_dir = v_hat;
+    for _ in 0..poly.seg_count.saturating_sub(1) {
+        let prev = if cur > 0 {
+            cur - 1
+        } else if poly.wrap {
+            poly.seg_count - 1
+        } else {
+            break;
+        };
+        if prev == seg_idx {
+            break;
+        }
+        let (p0, p1) = poly.seg(prev);
+        let d = p1 - p0;
+        let ld = d.length();
+        if ld < 1e-12 {
+            break;
+        }
+        let d_hat = d / ld;
+        if cur_dir.dot(d_hat) <= 0.0
+            || cur_dir.perp_dot(d_hat).abs() >= sin_floor
+            || v_hat.dot(d_hat) <= 0.5
+        {
+            break;
+        }
+        let proj = (p0 - c).dot(v_hat);
+        min_p = min_p.min(proj);
+        max_p = max_p.max(proj);
+        cur = prev;
+        cur_dir = d_hat;
+    }
+
+    (min_p, max_p)
+}
+
+/// Checks whether chord `seg_a` of `poly_a` belongs to a smoothly continuing stretch that diverges
+/// at `>= MIN_JUNCTION_ANGLE_DEG` (`2.0°`) from chord `seg_b` of `poly_b`, reaching perpendicular
+/// distance `>= MIN_PARALLEL_CORRIDOR_M` from `(c, d)`'s supporting line **within** `poly_b`'s
+/// smooth-continuation projection along `(c, d)`.
+fn diverges_from_other_continuation(
+    poly_a: PolyRef<'_>,
+    seg_a: usize,
+    poly_b: PolyRef<'_>,
+    seg_b: usize,
+) -> bool {
+    if seg_a >= poly_a.seg_count || seg_b >= poly_b.seg_count {
+        return false;
+    }
+    let (a, b) = poly_a.seg(seg_a);
+    let (c, d) = poly_b.seg(seg_b);
+    let u = b - a;
+    let v = d - c;
+    let lu = u.length();
+    let lv = v.length();
+    if lu < 1e-12 || lv < 1e-12 {
+        return false;
+    }
+    let u_hat = u / lu;
+    let v_hat = v / lv;
+    let sin_floor = MIN_JUNCTION_ANGLE_DEG.to_radians().sin();
+    if u_hat.perp_dot(v_hat).abs() < sin_floor {
+        return false;
+    }
+    let (b_min_proj, b_max_proj) = smooth_projection_span(poly_b, seg_b, c, v_hat);
+    let threshold = MIN_PARALLEL_CORRIDOR_M - CORRIDOR_BAND_TOL_M;
+
+    let seg_clears_band_in_projection = |p0: DVec2, p1: DVec2| -> bool {
+        let t0 = (p0 - c).dot(v_hat);
+        let t1 = (p1 - c).dot(v_hat);
+        let seg_lo = t0.min(t1);
+        let seg_hi = t0.max(t1);
+        let ov_lo = seg_lo.max(b_min_proj);
+        let ov_hi = seg_hi.min(b_max_proj);
+        if ov_lo > ov_hi + 1e-12 {
+            return false;
+        }
+        let dt = t1 - t0;
+        let (s_lo, s_hi) = if dt.abs() > 1e-15 {
+            (
+                ((ov_lo - t0) / dt).clamp(0.0, 1.0),
+                ((ov_hi - t0) / dt).clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 1.0)
+        };
+        let q_lo = p0 + (p1 - p0) * s_lo;
+        let q_hi = p0 + (p1 - p0) * s_hi;
+        let perp_lo = (q_lo - c).perp_dot(v_hat).abs();
+        let perp_hi = (q_hi - c).perp_dot(v_hat).abs();
+        perp_lo >= threshold || perp_hi >= threshold
+    };
+
+    if seg_clears_band_in_projection(a, b) {
+        return true;
+    }
+
+    // Walk forward along smoothly continuing segments (< 2.0° turn) of `poly_a`.
+    let mut cur = seg_a;
+    let mut cur_dir = u_hat;
+    for _ in 0..poly_a.seg_count.saturating_sub(1) {
+        let next = if cur + 1 < poly_a.seg_count {
+            cur + 1
+        } else if poly_a.wrap {
+            0
+        } else {
+            break;
+        };
+        if next == seg_a {
+            break;
+        }
+        let (p0, p1) = poly_a.seg(next);
+        let nxt = p1 - p0;
+        let ln = nxt.length();
+        if ln < 1e-12 {
+            break;
+        }
+        let n_hat = nxt / ln;
+        if cur_dir.dot(n_hat) <= 0.0 || cur_dir.perp_dot(n_hat).abs() >= sin_floor {
+            break;
+        }
+        cur = next;
+        cur_dir = n_hat;
+        if seg_clears_band_in_projection(p0, p1) {
+            return true;
+        }
+    }
+
+    // Walk backward along smoothly continuing segments (< 2.0° turn) of `poly_a`.
+    cur = seg_a;
+    cur_dir = u_hat;
+    for _ in 0..poly_a.seg_count.saturating_sub(1) {
+        let prev = if cur > 0 {
+            cur - 1
+        } else if poly_a.wrap {
+            poly_a.seg_count - 1
+        } else {
+            break;
+        };
+        if prev == seg_a {
+            break;
+        }
+        let (p0, p1) = poly_a.seg(prev);
+        let prv = p1 - p0;
+        let lp = prv.length();
+        if lp < 1e-12 {
+            break;
+        }
+        let p_hat = prv / lp;
+        if cur_dir.dot(p_hat) <= 0.0 || cur_dir.perp_dot(p_hat).abs() >= sin_floor {
+            break;
+        }
+        cur = prev;
+        cur_dir = p_hat;
+        if seg_clears_band_in_projection(p0, p1) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Symmetric, order-independent diverging-chord exemption: returns `true` when either polyline
+/// diverges cleanly out of the `100 µm` band relative to the other's supporting line within their
+/// overlapping smooth-continuation projection.
+fn is_diverging_chord_pair(
+    poly_a: PolyRef<'_>,
+    seg_a: usize,
+    poly_b: PolyRef<'_>,
+    seg_b: usize,
+) -> bool {
+    diverges_from_other_continuation(poly_a, seg_a, poly_b, seg_b)
+        || diverges_from_other_continuation(poly_b, seg_b, poly_a, seg_a)
+}
+
+fn line_note_label(id: &str) -> String {
+    id.strip_prefix("line_")
+        .map(|n| format!("Internal line {n}"))
+        .unwrap_or_else(|| format!("Internal line {id}"))
+}
+
+/// Extract quoted `'line_<digits>'` IDs from an arrangement/validation error message.
+fn quoted_line_ids(err: &str) -> Vec<&str> {
+    let mut ids = Vec::new();
+    let bytes = err.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'\'' {
+                end += 1;
+            }
+            if end < bytes.len() {
+                let token = &err[start..end];
+                if let Some(rest) = token.strip_prefix("line_")
+                    && !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                {
+                    ids.push(token);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    ids
+}
+
+fn is_candidate_pair_budget_error(err: &str) -> bool {
+    err.contains("candidate segment-pair budget exceeded")
+}
+
+/// Drop failing internal lines via verified arrangement error attribution (never permanently
+/// dropping an innocent line quoted in a pairwise error) and divide-and-conquer binary isolation
+/// (O(log N) builds per unattributed or multi-error bad line).
+fn isolate_internal_lines(
+    polygon: &mut PolygonPattern,
+    material: &crate::model::Material,
+    initial_err: String,
+    notes: &mut Vec<String>,
+    mesh_builds: &mut usize,
+) -> Result<(), String> {
+    if is_candidate_pair_budget_error(&initial_err) {
+        return Err(initial_err);
+    }
+    let mut pending = std::mem::take(&mut polygon.lines);
+    let mut current_err = initial_err;
+    let mut base_verified = false;
+    let mut base_trial = polygon.clone();
+    base_trial.meshing = Some(MeshingSettings::default());
+    base_trial.lines.clear();
+
+    while !pending.is_empty() {
+        if is_candidate_pair_budget_error(&current_err) {
+            return Err(current_err);
+        }
+        let quoted = quoted_line_ids(&current_err);
+        let mut q_positions: Vec<usize> = quoted
+            .iter()
+            .filter_map(|&id| pending.iter().position(|l| l.id == id))
+            .collect();
+        q_positions.sort_unstable();
+        q_positions.dedup();
+        if q_positions.is_empty() {
+            break;
+        }
+        if q_positions.len() == 1 {
+            // Only one internal line is named (e.g. against an outline/hole edge): drop it.
+            let pos = q_positions[0];
+            let dropped = pending.remove(pos);
+            notes.push(format!(
+                "{} left out: {current_err}",
+                line_note_label(&dropped.id)
+            ));
+            let mut trial = base_trial.clone();
+            trial.lines = pending.clone();
+            *mesh_builds += 1;
+            match trial.build(material) {
+                Ok(_) => {
+                    polygon.lines = pending;
+                    return Ok(());
+                }
+                Err(next_err) => {
+                    if pending.is_empty() {
+                        return Err(next_err);
+                    }
+                    current_err = next_err;
+                    continue;
+                }
+            }
+        }
+
+        // Pairwise/multi-line error: tentatively test removing each quoted candidate (latest
+        // first so the common single-conflict case finishes in 1 retry build) without committing
+        // any drop until proven safe.
+        let mut resolved = false;
+        for &pos in q_positions.iter().rev() {
+            let mut trial = base_trial.clone();
+            trial.lines.reserve(pending.len() - 1);
+            trial.lines.extend(pending[..pos].iter().cloned());
+            trial.lines.extend(pending[pos + 1..].iter().cloned());
+            *mesh_builds += 1;
+            if trial.build(material).is_ok() {
+                let dropped = pending.remove(pos);
+                notes.push(format!(
+                    "{} left out: {current_err}",
+                    line_note_label(&dropped.id)
+                ));
+                polygon.lines = pending;
+                return Ok(());
+            }
+        }
+
+        // Multiple errors remain in `pending`. Check each quoted line solo against the bare
+        // outline + holes so any line that is invalid on its own is dropped without blaming an
+        // innocent valid partner.
+        if !base_verified {
+            *mesh_builds += 1;
+            base_trial.build(material)?;
+            base_verified = true;
+        }
+        let mut solo_bad: Vec<(usize, String)> = Vec::new();
+        for &pos in &q_positions {
+            let mut solo = base_trial.clone();
+            solo.lines.push(pending[pos].clone());
+            *mesh_builds += 1;
+            if let Err(solo_err) = solo.build(material) {
+                if is_candidate_pair_budget_error(&solo_err) {
+                    return Err(solo_err);
+                }
+                solo_bad.push((pos, solo_err));
+            }
+        }
+        if !solo_bad.is_empty() {
+            for (pos, solo_err) in solo_bad.into_iter().rev() {
+                let dropped = pending.remove(pos);
+                notes.push(format!(
+                    "{} left out: {solo_err}",
+                    line_note_label(&dropped.id)
+                ));
+            }
+            let mut trial = base_trial.clone();
+            trial.lines = pending.clone();
+            *mesh_builds += 1;
+            match trial.build(material) {
+                Ok(_) => {
+                    polygon.lines = pending;
+                    return Ok(());
+                }
+                Err(next_err) => {
+                    if pending.is_empty() {
+                        return Err(next_err);
+                    }
+                    current_err = next_err;
+                    resolved = true;
+                }
+            }
+        }
+        if !resolved {
+            // All quoted candidates are valid solo and other errors coexist in `pending`: fall
+            // back to ordered divide-and-conquer binary isolation so earlier valid lines win.
+            break;
+        }
+    }
+
+    // Verify bare outline + holes build without internal lines before isolating lines.
+    if !base_verified {
+        *mesh_builds += 1;
+        base_trial.build(material)?;
+    }
+
+    if is_candidate_pair_budget_error(&current_err) {
+        return Err(current_err);
+    }
+    let mut kept: Vec<InternalLine> = Vec::with_capacity(pending.len());
+    isolate_batch(
+        &base_trial,
+        material,
+        &mut kept,
+        &pending,
+        notes,
+        mesh_builds,
+        Some(current_err),
+    )?;
+    polygon.lines = kept;
+    Ok(())
+}
+
+fn isolate_batch(
+    base_trial: &PolygonPattern,
+    material: &crate::model::Material,
+    kept: &mut Vec<InternalLine>,
+    batch: &[InternalLine],
+    notes: &mut Vec<String>,
+    mesh_builds: &mut usize,
+    known_err: Option<String>,
+) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let batch_err = match known_err {
+        Some(err) => err,
+        None => {
+            let mut trial = base_trial.clone();
+            trial.lines.reserve(kept.len() + batch.len());
+            trial.lines.extend(kept.iter().cloned());
+            trial.lines.extend(batch.iter().cloned());
+            *mesh_builds += 1;
+            match trial.build(material) {
+                Ok(_) => {
+                    kept.extend(batch.iter().cloned());
+                    return Ok(());
+                }
+                Err(err) => err,
+            }
+        }
+    };
+    if is_candidate_pair_budget_error(&batch_err) {
+        return Err(batch_err);
+    }
+    if batch.len() == 1 {
+        notes.push(format!(
+            "{} left out: {batch_err}",
+            line_note_label(&batch[0].id)
+        ));
+        return Ok(());
+    }
+    let quoted = quoted_line_ids(&batch_err);
+    let mut quoted_in_batch: Vec<usize> = quoted
+        .iter()
+        .filter_map(|&id| batch.iter().position(|l| l.id == id))
+        .collect();
+    quoted_in_batch.sort_unstable();
+    quoted_in_batch.dedup();
+    if quoted_in_batch.len() == 1 {
+        // Exactly one line inside `batch` is named (the partner, if any, is an outline edge or an
+        // already-accepted line in `kept`): safe to drop it directly.
+        let pos = quoted_in_batch[0];
+        notes.push(format!(
+            "{} left out: {batch_err}",
+            line_note_label(&batch[pos].id)
+        ));
+        let mut rest = Vec::with_capacity(batch.len() - 1);
+        rest.extend_from_slice(&batch[..pos]);
+        rest.extend_from_slice(&batch[pos + 1..]);
+        return isolate_batch(base_trial, material, kept, &rest, notes, mesh_builds, None);
+    }
+    let mid = batch.len() / 2;
+    isolate_batch(
+        base_trial,
+        material,
+        kept,
+        &batch[..mid],
+        notes,
+        mesh_builds,
+        None,
+    )?;
+    isolate_batch(
+        base_trial,
+        material,
+        kept,
+        &batch[mid..],
+        notes,
+        mesh_builds,
+        None,
+    )
 }
 
 /// How far, metres, a mirror line's ends and a boundary's ends may be apart and still be the

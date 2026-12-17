@@ -247,8 +247,23 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
     geometry.inactive_seams.clear();
     geometry.seam_folds.clear();
     geometry.seam_zippers.clear();
-    let garment = geometry.compile()?;
+    let (garment, used_ogc_rescue) = geometry.compile_with_ogc_rescue_flag(true)?;
+    let (audit, active_compile_would_fail) = audit_against_garment(template, &garment);
+    if used_ogc_rescue && active_compile_would_fail {
+        // Mirror GarmentTemplate::compile_with_mesh_budget's single order-independent
+        // garment-level legacy retry when OGC arrangement rescue caused a seam failure.
+        let (legacy_garment, _) = geometry.compile_with_ogc_rescue_flag(false)?;
+        return Ok(audit_against_garment(template, &legacy_garment).0);
+    }
+    Ok(audit)
+}
+
+fn audit_against_garment(
+    template: &GarmentTemplate,
+    garment: &CompiledGarment,
+) -> (SewingAudit, bool) {
     let mut seams = Vec::new();
+    let mut active_compile_would_fail = false;
     let mut endpoints = Endpoints::new();
     let mut ids: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let unsewn: BTreeSet<&str> = template
@@ -301,21 +316,30 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                 "too_many_segments",
                 "Sewing side needs 1..128 segments",
             ));
+            active_compile_would_fail = true;
             seams.push(item);
             continue;
         }
-        let side_a = side(template, &garment, spec, index, false, &mut endpoints);
-        let side_b = side(template, &garment, spec, index, true, &mut endpoints);
+        let side_a = side(template, garment, spec, index, false, &mut endpoints);
+        let side_b = side(template, garment, spec, index, true, &mut endpoints);
+        let suppressed = template.inactive_seams.contains(&spec.id)
+            || spec.references().any(|r| unsewn.contains(r.panel.as_str()));
+        let closed = template.seam_zippers.get(&spec.id).map_or(1., |z| z.closed);
+        let is_active = !suppressed && closed > 1e-9;
         item.a = side_a.segments;
         item.b = side_b.segments;
+        if is_active && item.a.iter().chain(&item.b).any(|r| !r.errors.is_empty()) {
+            active_compile_would_fail = true;
+        }
         let mut valid_refs = side_a.valid_refs;
         valid_refs.extend(side_b.valid_refs);
         let curves = if let (Some(a), Some(b)) = (side_a.chain, side_b.chain) {
             let lengths = [a.length, b.length];
             item.lengths_m = Some(lengths);
             item.difference_m = Some(lengths[1] - lengths[0]);
-            if let Err(e) = CompiledSeam::compile_until_ref(spec, &a, &b, 1., &[]) {
+            if is_active && let Err(e) = CompiledSeam::compile_until_ref(spec, &a, &b, 1., &[]) {
                 item.errors.push(diagnostic("invalid_correspondence", e));
+                active_compile_would_fail = true;
             }
             // Inspect the same correspondence even when explicit easing is
             // missing. This local copy never changes the authored seam policy.
@@ -342,8 +366,6 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         } else {
             None
         };
-        let suppressed = template.inactive_seams.contains(&spec.id)
-            || spec.references().any(|r| unsewn.contains(r.panel.as_str()));
         let until = template
             .seam_zippers
             .get(&spec.id)
@@ -403,6 +425,9 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         })
         .collect();
     let ownership = validate_ownership(&ownership_inputs);
+    if ownership.compile_error.is_some() {
+        active_compile_would_fail = true;
+    }
     // At most one "overlapping_ownership" diagnostic per (seam_index, BoundaryKey).
     for (i, key) in ownership.boundary_conflicts {
         let message = if ownership.cut_overflow_conflicts.contains(&(i, key.clone()))
@@ -597,13 +622,16 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
     let valid = seams
         .iter()
         .all(|s| s.errors.is_empty() && s.a.iter().chain(&s.b).all(|r| r.errors.is_empty()));
-    Ok(SewingAudit {
-        format: "fashioncraft-sewing-audit",
-        version: 1,
-        geometry_basis: "compiled_material_rest_boundaries",
-        valid,
-        seams,
-        junctions,
-        warnings,
-    })
+    (
+        SewingAudit {
+            format: "fashioncraft-sewing-audit",
+            version: 1,
+            geometry_basis: "compiled_material_rest_boundaries",
+            valid,
+            seams,
+            junctions,
+            warnings,
+        },
+        active_compile_would_fail,
+    )
 }

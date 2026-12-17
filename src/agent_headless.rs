@@ -446,9 +446,15 @@ impl HeadlessSession {
 
     /// The project saved at `path`.
     pub fn open(path: &Path, options: HeadlessOptions) -> Result<Self, String> {
-        let project = FittingProject::load(path)?;
+        let (project, warnings) = FittingProject::load_with_warnings(path)?;
         let mut session = Self::new(project, options)?;
         session.path = Some(path.to_owned());
+        for warning in &warnings {
+            eprintln!("fashioncraft: {warning}");
+        }
+        if !warnings.is_empty() {
+            session.status = warnings.join(" · ");
+        }
         Ok(session)
     }
 
