@@ -285,7 +285,8 @@ fn audit_against_garment(
         torn: Vec<[f64; 2]>,
     }
     let mut owned_seams: Vec<OwnedAuditSeam<'_>> = Vec::with_capacity(template.seams.len());
-    let mut inactive_correspondence_warnings: Vec<Diagnostic> = Vec::new();
+    let mut seam_segment_errors_fatal: Vec<bool> = Vec::with_capacity(template.seams.len());
+    let mut inactive_seam_warnings: Vec<Diagnostic> = Vec::new();
     for (index, spec) in template.seams.iter().enumerate() {
         let mut item = SeamAudit {
             seam_index: index,
@@ -318,6 +319,7 @@ fn audit_against_garment(
                 "Sewing side needs 1..128 segments",
             ));
             active_compile_would_fail = true;
+            seam_segment_errors_fatal.push(true);
             seams.push(item);
             continue;
         }
@@ -327,9 +329,12 @@ fn audit_against_garment(
             || spec.references().any(|r| unsewn.contains(r.panel.as_str()));
         let closed = template.seam_zippers.get(&spec.id).map_or(1., |z| z.closed);
         let is_active = !suppressed && closed > 1e-9;
+        let v1_named_edge = template.version == 1 && spec.references().any(|r| r.edge.is_some());
+        let segment_errors_fatal = is_active || v1_named_edge;
         item.a = side_a.segments;
         item.b = side_b.segments;
-        if is_active && item.a.iter().chain(&item.b).any(|r| !r.errors.is_empty()) {
+        let has_segment_errors = item.a.iter().chain(&item.b).any(|r| !r.errors.is_empty());
+        if segment_errors_fatal && has_segment_errors {
             active_compile_would_fail = true;
         }
         let mut valid_refs = side_a.valid_refs;
@@ -343,7 +348,7 @@ fn audit_against_garment(
                     item.errors.push(diagnostic("invalid_correspondence", e));
                     active_compile_would_fail = true;
                 } else {
-                    inactive_correspondence_warnings.push(diagnostic(
+                    inactive_seam_warnings.push(diagnostic(
                         "inactive_invalid_correspondence",
                         format!(
                             "Inactive or open seam {} ({:.6}, {:.6} m) would fail if reactivated or closed: {e}",
@@ -375,6 +380,32 @@ fn audit_against_garment(
             }
             Some((a, b))
         } else {
+            if !segment_errors_fatal && has_segment_errors {
+                let seg_errors: Vec<&str> = item
+                    .a
+                    .iter()
+                    .chain(&item.b)
+                    .flat_map(|r| r.errors.iter())
+                    .map(|d| d.message.as_str())
+                    .collect();
+                let detail = if seg_errors.len() == 1 {
+                    seg_errors[0].to_string()
+                } else {
+                    format!(
+                        "{} (+{} more segment error{})",
+                        seg_errors[0],
+                        seg_errors.len() - 1,
+                        if seg_errors.len() == 2 { "" } else { "s" }
+                    )
+                };
+                inactive_seam_warnings.push(diagnostic(
+                    "inactive_invalid_reference",
+                    format!(
+                        "Inactive or open seam {} has an invalid boundary reference or chain that would fail if reactivated or closed: {detail}",
+                        spec.id
+                    ),
+                ));
+            }
             None
         };
         let until = template
@@ -399,18 +430,24 @@ fn audit_against_garment(
                     .collect()
             })
             .unwrap_or_default();
+        let (a_keys, b_keys) = if curves.is_some() {
+            (side_a.leaf_keys, side_b.leaf_keys)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         owned_seams.push(OwnedAuditSeam {
             seam_idx: index,
             id: &spec.id,
             suppressed,
             valid_refs,
-            a_keys: side_a.leaf_keys,
-            b_keys: side_b.leaf_keys,
+            a_keys,
+            b_keys,
             curves,
             notches: &spec.notches,
             until,
             torn,
         });
+        seam_segment_errors_fatal.push(segment_errors_fatal);
         seams.push(item);
     }
     for indices in ids.values().filter(|v| v.len() > 1) {
@@ -614,7 +651,7 @@ fn audit_against_garment(
         };
         warnings.push(diagnostic("inactive_overlapping_ownership", message));
     }
-    warnings.extend(inactive_correspondence_warnings);
+    warnings.extend(inactive_seam_warnings);
     let junctions = endpoints
         .into_iter()
         .filter_map(|((panel_id, x, y), endpoints)| {
@@ -633,7 +670,11 @@ fn audit_against_garment(
         .collect();
     let valid = seams
         .iter()
-        .all(|s| s.errors.is_empty() && s.a.iter().chain(&s.b).all(|r| r.errors.is_empty()));
+        .zip(&seam_segment_errors_fatal)
+        .all(|(s, &seg_fatal)| {
+            s.errors.is_empty()
+                && (!seg_fatal || s.a.iter().chain(&s.b).all(|r| r.errors.is_empty()))
+        });
     (
         SewingAudit {
             format: "fashioncraft-sewing-audit",

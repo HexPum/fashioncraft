@@ -85,17 +85,26 @@ non-fatal `inactive_overlapping_ownership` warning per deactivated piece
 (`sewing: true`), naming the piece, when reactivating that piece alone (active
 seams plus the seams that piece's reactivation would activate) would fail,
 without turning `valid` false. Top-level `valid` reflects compiled material
-geometry, active Rules 1–4 ownership, and correspondence on active seams,
-agreeing with `template.compile().is_ok()` on suppressed or open seams: when a
-seam is switched off (`inactive_seams`), on a deactivated piece
+geometry, active Rules 1–4 ownership, and references/chains/correspondence on
+active seams, agreeing with `template.compile().is_ok()` on suppressed or open
+seams: when a seam is switched off (`inactive_seams`), on a deactivated piece
 (`deactivated_panels` with `sewing: true`), or fully open (`SeamZipper` with
 `closed <= 1e-9`) and its sides have unequal lengths (`allow_ease: false`) or
 correspondence that would fail if turned back on or closed, `valid` stays
 `true` (matching `template.compile()`) and `audit::report` emits one
 deduplicated non-fatal `inactive_invalid_correspondence` warning naming the
-seam and both lengths. (An active seam with `seam_tears = [[0.0, 1.0]]` and
-`closed > 1e-9` still runs correspondence in `template.compile()`, so both
-`compile()` and `audit::report` reject it when `!allow_ease` lengths differ.)
+seam and both lengths. Likewise, when a suppressed or fully open seam has an
+`invalid_reference` or `invalid_chain` segment error (such as a missing panel
+or boundary, degenerate/inverted/non-finite range, or missing named edge on a
+v2 polygon), per-segment `errors` retain the diagnostic details while top-level
+`valid` stays `true` (matching `template.compile()`) and `audit::report` emits
+at most one deduplicated non-fatal `inactive_invalid_reference` warning per
+seam naming the seam and the reference/chain failure; `too_many_segments`
+(`>= 128` tail segments) and named edges on v1 templates remain fatal even when
+inactive, matching `template.compile()`. (An active seam with
+`seam_tears = [[0.0, 1.0]]` and `closed > 1e-9` still runs correspondence in
+`template.compile()`, so both `compile()` and `audit::report` reject it when
+`!allow_ease` lengths differ.)
 One inherited exception remains where `valid` and `template.compile().is_ok()`
 can differ: unknown seam IDs or out-of-range/non-finite values in seam
 simulation maps (`seam_zippers`, `seam_folds`, `seam_tears`, `seam_strengths`,

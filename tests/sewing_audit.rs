@@ -1008,3 +1008,376 @@ mod track_a_fix3_l1 {
         }
     }
 }
+
+mod join_fix1_b1 {
+    use fashioncraft::garment::{
+        meshing::MeshingSettings,
+        pins::{DeactivatedPanel, MaterialPinTarget, topology_fingerprint},
+        seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side, audit::report},
+        shapes::{self, Primitive},
+        template::{GarmentTemplate, Panel, Placement, SeamZipper},
+    };
+    use fashioncraft::model::Pattern;
+    use glam::{DVec2, DVec3};
+    use std::path::Path;
+
+    fn v2_two_panel() -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        let fabric = t.fabrics[0].id.clone();
+        let ms = MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        };
+        let mk_panel = |id: &str, x: f64| Panel {
+            id: id.into(),
+            name: id.into(),
+            pattern: Pattern {
+                width: 0.20,
+                height: 0.20,
+                nx: 1,
+                ny: 1,
+            },
+            polygon: Some(
+                shapes::primitive(
+                    Primitive::Rectangle,
+                    DVec2::new(0.20, 0.20),
+                    90.0,
+                    ms.clone(),
+                )
+                .unwrap(),
+            ),
+            fabric: fabric.clone(),
+            grain_degrees: 90.0,
+            placement: Placement {
+                translation: DVec3::new(x, 1.2, 0.35),
+                ..Default::default()
+            },
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+            layout_2d: Some(DVec2::new(x, 0.0)),
+            layout_rotation_degrees: 0.0,
+        };
+        t.panels = vec![mk_panel("P0", 0.0), mk_panel("P1", 0.30)];
+        t.seams = vec![SeamSpec {
+            id: "s_test".into(),
+            a: BoundaryRef {
+                panel: "P0".into(),
+                side: Side::Right,
+                edge: Some("edge_1".into()),
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            b: BoundaryRef {
+                panel: "P1".into(),
+                side: Side::Left,
+                edge: Some("edge_1".into()),
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: false,
+        }];
+        t.inactive_seams.clear();
+        t.deactivated_panels.clear();
+        t.seam_zippers.clear();
+        t.seam_tears.clear();
+        t.seam_folds.clear();
+        t.seam_strengths.clear();
+        t
+    }
+
+    fn deactivate_panel(t: &mut GarmentTemplate, panel_id: &str) {
+        let mut clean = t.clone();
+        clean.seams.clear();
+        clean.inactive_seams.clear();
+        clean.seam_zippers.clear();
+        clean.deactivated_panels.clear();
+        let g0 = clean.compile().unwrap();
+        let pr = g0.panels.iter().find(|p| p.id == panel_id).unwrap();
+        let targets = pr
+            .vertices
+            .clone()
+            .map(|v| MaterialPinTarget {
+                panel: panel_id.into(),
+                uv: g0.mesh.uv[v],
+                world: g0.initial_state.x[v],
+            })
+            .collect();
+        t.deactivated_panels.push(DeactivatedPanel {
+            panel: panel_id.into(),
+            topology: topology_fingerprint(&g0, panel_id).unwrap(),
+            targets,
+            sewing: true,
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum InactiveMode {
+        InactiveSeam,
+        DeactivatedPanel,
+        ZipperZero,
+        ZipperThreshold,
+    }
+
+    impl InactiveMode {
+        const ALL: [Self; 4] = [
+            Self::InactiveSeam,
+            Self::DeactivatedPanel,
+            Self::ZipperZero,
+            Self::ZipperThreshold,
+        ];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::InactiveSeam => "inactive_seams",
+                Self::DeactivatedPanel => "deactivated_panels(sewing:true)",
+                Self::ZipperZero => "zipper(0.0)",
+                Self::ZipperThreshold => "zipper(1e-9)",
+            }
+        }
+
+        fn apply(self, t: &mut GarmentTemplate, seam_id: &str) {
+            match self {
+                Self::InactiveSeam => {
+                    t.inactive_seams.insert(seam_id.into());
+                }
+                Self::DeactivatedPanel => {
+                    deactivate_panel(t, "P0");
+                }
+                Self::ZipperZero => {
+                    t.seam_zippers.insert(
+                        seam_id.into(),
+                        SeamZipper {
+                            closed: 0.0,
+                            width_m: 0.012,
+                        },
+                    );
+                }
+                Self::ZipperThreshold => {
+                    t.seam_zippers.insert(
+                        seam_id.into(),
+                        SeamZipper {
+                            closed: 1e-9,
+                            width_m: 0.012,
+                        },
+                    );
+                }
+            }
+        }
+
+        fn reactivate(self, t: &mut GarmentTemplate, seam_id: &str) {
+            match self {
+                Self::InactiveSeam => {
+                    t.inactive_seams.remove(seam_id);
+                }
+                Self::DeactivatedPanel => {
+                    t.deactivated_panels.clear();
+                }
+                Self::ZipperZero | Self::ZipperThreshold => {
+                    t.seam_zippers.insert(
+                        seam_id.into(),
+                        SeamZipper {
+                            closed: 1e-8,
+                            width_m: 0.012,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b1_inactive_invalid_reference_and_chain_parity_matrix() {
+        type Mutator = (&'static str, fn(&mut SeamSpec));
+        let invalid_forms: [Mutator; 7] = [
+            ("nonexistent_boundary", |s| {
+                s.b.edge = Some("nonexistent_edge".into());
+            }),
+            ("nonexistent_panel", |s| {
+                s.b.panel = "P_missing".into();
+            }),
+            ("zero_length_range", |s| {
+                s.b.range = [0.3, 0.3];
+            }),
+            ("inverted_range", |s| {
+                s.b.range = [0.8, 0.2];
+            }),
+            ("non_finite_range", |s| {
+                s.b.range = [f64::NAN, 1.0];
+            }),
+            ("v2_polygon_edge_none", |s| {
+                s.b.edge = None;
+            }),
+            ("broken_a_tail_chain", |s| {
+                s.a_tail.push(BoundaryRef {
+                    panel: "P0".into(),
+                    side: Side::Right,
+                    edge: Some("nonexistent_tail_edge".into()),
+                    range: [0.0, 1.0],
+                    reversed: false,
+                });
+            }),
+        ];
+
+        for mode in InactiveMode::ALL {
+            for (form_name, mutate) in invalid_forms {
+                let label = format!("{} x {}", mode.name(), form_name);
+                let mut t = v2_two_panel();
+                mutate(&mut t.seams[0]);
+                mode.apply(&mut t, "s_test");
+
+                assert!(
+                    t.compile().is_ok(),
+                    "{label}: expected compile() Ok when !is_active, got {:?}",
+                    t.compile().err()
+                );
+                let aud = report(&t).expect("audit::report Ok");
+                assert!(
+                    aud.valid,
+                    "{label}: audit.valid must match compile().is_ok() (true), seams={:?}, warnings={:?}",
+                    aud.seams, aud.warnings
+                );
+                let ref_warns: Vec<_> = aud
+                    .warnings
+                    .iter()
+                    .filter(|w| w.code == "inactive_invalid_reference")
+                    .collect();
+                assert_eq!(
+                    ref_warns.len(),
+                    1,
+                    "{label}: expected exactly 1 inactive_invalid_reference warning, got {:?}",
+                    aud.warnings
+                );
+                assert!(
+                    ref_warns[0].message.contains("s_test"),
+                    "{label}: warning must name seam ID, got: {}",
+                    ref_warns[0].message
+                );
+                // Per-segment diagnostic details remain preserved on the failing segment.
+                assert!(
+                    aud.seams[0]
+                        .a
+                        .iter()
+                        .chain(&aud.seams[0].b)
+                        .any(|seg| !seg.errors.is_empty()),
+                    "{label}: expected per-segment diagnostic detail to be preserved"
+                );
+
+                // Re-enabling / setting closed: 1e-8 must flip BOTH compile() and audit to invalid.
+                mode.reactivate(&mut t, "s_test");
+                assert!(
+                    t.compile().is_err(),
+                    "{label}: reactivating must fail compile()"
+                );
+                let aud_active = report(&t).expect("active audit::report Ok");
+                assert!(
+                    !aud_active.valid,
+                    "{label}: reactivating must make audit.valid == false"
+                );
+                assert!(
+                    !aud_active
+                        .warnings
+                        .iter()
+                        .any(|w| w.code == "inactive_invalid_reference"),
+                    "{label}: active seam must not emit inactive_invalid_reference warning, got {:?}",
+                    aud_active.warnings
+                );
+            }
+        }
+
+        // Deduplication: both sides invalid + all suppression flags simultaneously -> still 1 warning max.
+        {
+            let mut t = v2_two_panel();
+            t.seams[0].a.edge = Some("missing_a".into());
+            t.seams[0].b.panel = "P_missing".into();
+            t.seams[0].a_tail.push(BoundaryRef {
+                panel: "P0".into(),
+                side: Side::Top,
+                edge: Some("missing_tail".into()),
+                range: [0.8, 0.2],
+                reversed: false,
+            });
+            t.inactive_seams.insert("s_test".into());
+            deactivate_panel(&mut t, "P0");
+            t.seam_zippers.insert(
+                "s_test".into(),
+                SeamZipper {
+                    closed: 0.0,
+                    width_m: 0.012,
+                },
+            );
+            assert!(t.compile().is_ok());
+            let aud = report(&t).unwrap();
+            assert!(aud.valid);
+            let ref_warns: Vec<_> = aud
+                .warnings
+                .iter()
+                .filter(|w| w.code == "inactive_invalid_reference")
+                .collect();
+            assert_eq!(
+                ref_warns.len(),
+                1,
+                "expected 1 deduplicated warning even when both sides fail and all suppression flags apply, got {:?}",
+                aud.warnings
+            );
+            assert!(ref_warns[0].message.contains("s_test"));
+        }
+
+        // too_many_segments (>= 128 tail) stays fatal even when inactive, matching template.rs:2084-2086.
+        {
+            let mut t = v2_two_panel();
+            let seg = t.seams[0].a.clone();
+            t.seams[0].a_tail = vec![seg; 128];
+            t.inactive_seams.insert("s_test".into());
+            assert!(
+                t.compile().is_err(),
+                "too_many_segments must fail compile() even when inactive"
+            );
+            let aud = report(&t).unwrap();
+            assert!(
+                !aud.valid,
+                "too_many_segments must keep audit.valid == false even when inactive"
+            );
+            assert!(
+                aud.seams[0]
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "too_many_segments")
+            );
+        }
+
+        // v1 template with named edge stays fatal even when inactive, matching template.rs:1787-1790.
+        {
+            let mut t = GarmentTemplate::two_panel_demo();
+            assert_eq!(t.version, 1);
+            let id = t.seams[0].id.clone();
+            t.seams[0].a.edge = Some("edge_1".into());
+            t.inactive_seams.insert(id);
+            assert!(
+                t.compile().is_err(),
+                "v1 named edge must fail compile() even when inactive"
+            );
+            let aud = report(&t).unwrap();
+            assert!(
+                !aud.valid,
+                "v1 named edge must keep audit.valid == false even when inactive"
+            );
+        }
+
+        // Documentation contract check.
+        let doc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/sewing-audit.md"),
+        )
+        .unwrap();
+        assert!(
+            doc.contains("inactive_invalid_reference"),
+            "docs/sewing-audit.md must document inactive_invalid_reference"
+        );
+    }
+}
