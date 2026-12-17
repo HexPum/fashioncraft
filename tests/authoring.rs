@@ -3682,3 +3682,947 @@ mod track_a_fix2_partner_mirror {
         }
     }
 }
+
+mod track_a_fix3 {
+    use super::*;
+    use fashioncraft::garment::polygon::PolygonPattern;
+    use fashioncraft::garment::seam::{DEFAULT_SEAM_STIFFNESS, SeamSpec};
+    use fashioncraft::garment::shapes::{BooleanOp, MirrorAxis};
+    use fashioncraft::garment::shapes2d::InternalShapeKind;
+    use fashioncraft::garment::template::{Panel, Placement, SeamFold, SeamZipper};
+    use fashioncraft::model::Pattern;
+
+    fn edge_ref(panel: &str, edge: &str, range: [f64; 2], reversed: bool) -> BoundaryRef {
+        BoundaryRef {
+            panel: panel.into(),
+            side: Side::Top,
+            edge: Some(edge.into()),
+            range,
+            reversed,
+        }
+    }
+
+    fn run(t: &GarmentTemplate, cmd: Command) -> GarmentTemplate {
+        authoring::apply(t, cmd)
+            .expect("command must succeed")
+            .template
+    }
+
+    fn v2_square(id: &str, origin: DVec2, width: f64, height: f64) -> Panel {
+        Panel {
+            id: id.into(),
+            name: id.into(),
+            pattern: Pattern {
+                width,
+                height,
+                nx: 1,
+                ny: 1,
+            },
+            polygon: Some(PolygonPattern {
+                points: vec![
+                    DVec2::new(0.0, 0.0),
+                    DVec2::new(width, 0.0),
+                    DVec2::new(width, height),
+                    DVec2::new(0.0, height),
+                ],
+                edges: vec![
+                    "edge_1".into(),
+                    "edge_2".into(),
+                    "edge_3".into(),
+                    "edge_4".into(),
+                ],
+                subdivisions: 0,
+                meshing: Some(MeshingSettings {
+                    target_edge_m: 0.05,
+                    ..Default::default()
+                }),
+                curves: Default::default(),
+                holes: vec![],
+                lines: vec![],
+                target_lengths: Default::default(),
+                seam_allowances: Default::default(),
+                notches: Default::default(),
+                corner_treatments: Default::default(),
+            }),
+            fabric: "cotton".into(),
+            grain_degrees: 90.0,
+            placement: Placement {
+                translation: DVec3::new(origin.x, 1.2, 0.35),
+                ..Default::default()
+            },
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+            layout_2d: Some(origin),
+            layout_rotation_degrees: 0.0,
+        }
+    }
+
+    fn base_v2_template(mut panels: Vec<Panel>) -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let fabric = t.fabrics[0].id.clone();
+        for p in &mut panels {
+            p.fabric = fabric.clone();
+        }
+        t.version = 2;
+        t.panels = panels;
+        t.seams.clear();
+        t.mirror_links.clear();
+        t.archive.clear();
+        t.seam_folds.clear();
+        t.seam_zippers.clear();
+        t.seam_tears.clear();
+        t.seam_strengths.clear();
+        t.inactive_seams.clear();
+        t
+    }
+
+    fn attach_all_five_maps(t: &mut GarmentTemplate, seam_id: &str) {
+        t.seam_folds.insert(
+            seam_id.into(),
+            SeamFold {
+                angle: 115.0,
+                strength: 1.4,
+            },
+        );
+        t.seam_zippers.insert(
+            seam_id.into(),
+            SeamZipper {
+                closed: 0.75,
+                width_m: 0.008,
+            },
+        );
+        t.seam_tears.insert(seam_id.into(), vec![[0.1, 0.2]]);
+        t.seam_strengths.insert(seam_id.into(), 260.0);
+        t.inactive_seams.insert(seam_id.into());
+    }
+
+    fn assert_seam_maps_absent(t: &GarmentTemplate, seam_id: &str, ctx: &str) {
+        assert!(
+            !t.seams.iter().any(|s| s.id == seam_id),
+            "{ctx}: seam {seam_id} should be pruned"
+        );
+        assert!(
+            !t.seam_folds.contains_key(seam_id),
+            "{ctx}: seam_folds[{seam_id}] should be pruned"
+        );
+        assert!(
+            !t.seam_zippers.contains_key(seam_id),
+            "{ctx}: seam_zippers[{seam_id}] should be pruned"
+        );
+        assert!(
+            !t.seam_tears.contains_key(seam_id),
+            "{ctx}: seam_tears[{seam_id}] should be pruned"
+        );
+        assert!(
+            !t.seam_strengths.contains_key(seam_id),
+            "{ctx}: seam_strengths[{seam_id}] should be pruned"
+        );
+        assert!(
+            !t.inactive_seams.contains(seam_id),
+            "{ctx}: inactive_seams[{seam_id}] should be pruned"
+        );
+    }
+
+    fn assert_seam_maps_present(t: &GarmentTemplate, seam_id: &str, ctx: &str) {
+        assert!(
+            t.seams.iter().any(|s| s.id == seam_id),
+            "{ctx}: untouched seam {seam_id} should be kept"
+        );
+        assert!(
+            t.seam_folds.contains_key(seam_id),
+            "{ctx}: seam_folds[{seam_id}] should be kept"
+        );
+        assert!(
+            t.seam_zippers.contains_key(seam_id),
+            "{ctx}: seam_zippers[{seam_id}] should be kept"
+        );
+        assert!(
+            t.seam_tears.contains_key(seam_id),
+            "{ctx}: seam_tears[{seam_id}] should be kept"
+        );
+        assert!(
+            t.seam_strengths.contains_key(seam_id),
+            "{ctx}: seam_strengths[{seam_id}] should be kept"
+        );
+        assert!(
+            t.inactive_seams.contains(seam_id),
+            "{ctx}: inactive_seams[{seam_id}] should be kept"
+        );
+    }
+
+    #[test]
+    fn fix3_m1_boolean_prunes_a_and_dropped_b_keeps_kept_b() {
+        for allow_ease in [false, true] {
+            for keep_tool in [false, true] {
+                for is_inactive in [false, true] {
+                    let mut t = base_v2_template(vec![
+                        v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                        v2_square("P1", DVec2::new(0.0, 0.40), 0.04, 0.24),
+                        v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                        v2_square("cutter", DVec2::new(0.48, -0.02), 0.04, 0.24),
+                    ]);
+                    t.seams.push(SeamSpec {
+                        id: "s_a".into(),
+                        a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                        b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                        a_tail: vec![],
+                        b_tail: vec![],
+                        reverse_b: false,
+                        notches: vec![],
+                        stiffness: DEFAULT_SEAM_STIFFNESS,
+                        allow_ease,
+                    });
+                    t.seams.push(SeamSpec {
+                        id: "s_b".into(),
+                        a: edge_ref("P1", "edge_1", [0.0, 1.0], false),
+                        b: edge_ref("cutter", "edge_1", [0.0, 1.0], false),
+                        a_tail: vec![],
+                        b_tail: vec![],
+                        reverse_b: false,
+                        notches: vec![],
+                        stiffness: DEFAULT_SEAM_STIFFNESS,
+                        allow_ease,
+                    });
+                    t.compile().unwrap();
+                    attach_all_five_maps(&mut t, "s_a");
+                    attach_all_five_maps(&mut t, "s_b");
+                    if !is_inactive {
+                        t.inactive_seams.clear();
+                    }
+                    t.compile().unwrap();
+
+                    let mut history = History::default();
+                    let arch_ed = authoring::apply(
+                        &t,
+                        Command::ArchivePanels {
+                            panels: vec!["P0".into(), "P1".into()],
+                        },
+                    )
+                    .unwrap();
+                    history.record_named(t.clone(), "Archive pieces");
+                    t = arch_ed.template;
+
+                    let bool_ed = authoring::apply(
+                        &t,
+                        Command::Boolean {
+                            a: "B".into(),
+                            b: "cutter".into(),
+                            op: BooleanOp::Difference,
+                            keep_tool,
+                        },
+                    )
+                    .unwrap();
+                    history.record_named(t.clone(), "Boolean");
+                    t = bool_ed.template;
+
+                    let ctx = format!(
+                        "Boolean(allow_ease={allow_ease}, keep_tool={keep_tool}, inactive={is_inactive})"
+                    );
+                    assert!(
+                        !t.archive[0].seams.iter().any(|s| s.id == "s_a"),
+                        "{ctx}: s_a must be pruned immediately from archive"
+                    );
+                    if keep_tool {
+                        assert!(
+                            t.archive[0].seams.iter().any(|s| s.id == "s_b"),
+                            "{ctx}: s_b on kept tool must remain in archive"
+                        );
+                    } else {
+                        assert!(
+                            !t.archive[0].seams.iter().any(|s| s.id == "s_b"),
+                            "{ctx}: s_b on removed tool must be pruned immediately from archive"
+                        );
+                    }
+
+                    let aid = t.archive[0].id.clone();
+                    let rest_ed =
+                        authoring::apply(&t, Command::RestoreArchived { id: aid }).unwrap();
+                    history.record_named(t.clone(), "Restore archived");
+                    t = rest_ed.template;
+                    t.compile().unwrap();
+
+                    assert_seam_maps_absent(&t, "s_a", &ctx);
+                    if keep_tool {
+                        assert!(t.seams.iter().any(|s| s.id == "s_b"), "{ctx}: s_b kept");
+                        assert!(t.seam_folds.contains_key("s_b"));
+                        assert!(t.seam_zippers.contains_key("s_b"));
+                        assert!(t.seam_tears.contains_key("s_b"));
+                        assert!(t.seam_strengths.contains_key("s_b"));
+                        assert_eq!(t.inactive_seams.contains("s_b"), is_inactive);
+                    } else {
+                        assert_seam_maps_absent(&t, "s_b", &ctx);
+                    }
+
+                    // Undo RestoreArchived + Undo Boolean restores pre-Boolean archive state cleanly.
+                    let undone_restore = history.restore(&t, false).unwrap().template;
+                    let undone_bool = history.restore(&undone_restore, false).unwrap().template;
+                    assert!(undone_bool.archive[0].seams.iter().any(|s| s.id == "s_a"));
+                    assert!(undone_bool.archive[0].seams.iter().any(|s| s.id == "s_b"));
+                    let redone_bool = history.restore(&undone_bool, true).unwrap().template;
+                    let redone_restore = history.restore(&redone_bool, true).unwrap().template;
+                    assert_seam_maps_absent(&redone_restore, "s_a", &ctx);
+                    if keep_tool {
+                        assert!(redone_restore.seams.iter().any(|s| s.id == "s_b"));
+                    } else {
+                        assert_seam_maps_absent(&redone_restore, "s_b", &ctx);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fix3_m1_split_trim_extend_line_prune_changed_keep_untouched() {
+        let make_line_fixture = |points: Vec<DVec2>, closed: bool| -> GarmentTemplate {
+            let mut t = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+            ]);
+            let tangents = vec![DVec2::ZERO; points.len()];
+            t = if closed {
+                run(
+                    &t,
+                    Command::InternalPolygon {
+                        panel: "B".into(),
+                        points,
+                        tangents,
+                    },
+                )
+            } else {
+                run(
+                    &t,
+                    Command::InternalLine {
+                        panel: "B".into(),
+                        points,
+                        tangents,
+                    },
+                )
+            };
+            let line_id = t.panels[1].polygon.as_ref().unwrap().lines[0].id.clone();
+            t.seams.push(SeamSpec {
+                id: "s_line".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                b: edge_ref("B", &line_id, [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: true,
+            });
+            t.seams.push(SeamSpec {
+                id: "s_keep".into(),
+                a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_3", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t.compile().unwrap();
+            attach_all_five_maps(&mut t, "s_line");
+            attach_all_five_maps(&mut t, "s_keep");
+            t.compile().unwrap();
+            run(
+                &t,
+                Command::ArchivePanels {
+                    panels: vec!["P0".into()],
+                },
+            )
+        };
+
+        // SplitLine
+        {
+            let arch = make_line_fixture(
+                vec![
+                    DVec2::new(0.02, 0.10),
+                    DVec2::new(0.10, 0.10),
+                    DVec2::new(0.18, 0.10),
+                ],
+                false,
+            );
+            let edited = run(
+                &arch,
+                Command::SplitLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    point: 1,
+                },
+            );
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(&rest, "s_line", "SplitLine");
+            assert_seam_maps_present(&rest, "s_keep", "SplitLine");
+        }
+
+        // TrimLine (end segment -> single surviving line_1)
+        {
+            let arch = make_line_fixture(
+                vec![
+                    DVec2::new(0.02, 0.10),
+                    DVec2::new(0.10, 0.10),
+                    DVec2::new(0.18, 0.10),
+                ],
+                false,
+            );
+            let edited = run(
+                &arch,
+                Command::TrimLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    segment: 1,
+                },
+            );
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(&rest, "s_line", "TrimLine(end)");
+            assert_seam_maps_present(&rest, "s_keep", "TrimLine(end)");
+        }
+
+        // TrimLine (middle segment -> splits into line_1 + line_1_2)
+        {
+            let arch = make_line_fixture(
+                vec![
+                    DVec2::new(0.02, 0.10),
+                    DVec2::new(0.07, 0.10),
+                    DVec2::new(0.13, 0.10),
+                    DVec2::new(0.18, 0.10),
+                ],
+                false,
+            );
+            let edited = run(
+                &arch,
+                Command::TrimLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    segment: 1,
+                },
+            );
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(&rest, "s_line", "TrimLine(mid)");
+            assert_seam_maps_present(&rest, "s_keep", "TrimLine(mid)");
+        }
+
+        // TrimLine (closed shape -> opens shape_1)
+        {
+            let arch = make_line_fixture(
+                vec![
+                    DVec2::new(0.05, 0.05),
+                    DVec2::new(0.15, 0.05),
+                    DVec2::new(0.15, 0.15),
+                    DVec2::new(0.05, 0.15),
+                ],
+                true,
+            );
+            let edited = run(
+                &arch,
+                Command::TrimLine {
+                    panel: "B".into(),
+                    line: "shape_1".into(),
+                    segment: 0,
+                },
+            );
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(&rest, "s_line", "TrimLine(closed)");
+            assert_seam_maps_present(&rest, "s_keep", "TrimLine(closed)");
+        }
+
+        // ExtendLine (both ends)
+        for at_start in [false, true] {
+            let arch =
+                make_line_fixture(vec![DVec2::new(0.05, 0.10), DVec2::new(0.15, 0.10)], false);
+            let edited = run(
+                &arch,
+                Command::ExtendLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    at_start,
+                },
+            );
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            let ctx = format!("ExtendLine(at_start={at_start})");
+            assert_seam_maps_absent(&rest, "s_line", &ctx);
+            assert_seam_maps_present(&rest, "s_keep", &ctx);
+        }
+    }
+
+    #[test]
+    fn fix3_m1_clean_up_points_prunes_merged_edges_and_mutated_lines_keeps_untouched() {
+        let mut t = base_v2_template(vec![
+            v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+            v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+        ]);
+        t = run(
+            &t,
+            Command::SplitBoundary {
+                panel: "B".into(),
+                edge: "edge_1".into(),
+                at_m: 0.10,
+            },
+        );
+        // line_1 has an overlapping interior anchor (< 2 mm); line_2 is clean.
+        t = run(
+            &t,
+            Command::InternalLine {
+                panel: "B".into(),
+                points: vec![
+                    DVec2::new(0.03, 0.06),
+                    DVec2::new(0.10, 0.06),
+                    DVec2::new(0.1008, 0.06),
+                    DVec2::new(0.17, 0.06),
+                ],
+                tangents: vec![DVec2::ZERO; 4],
+            },
+        );
+        t = run(
+            &t,
+            Command::InternalLine {
+                panel: "B".into(),
+                points: vec![DVec2::new(0.03, 0.14), DVec2::new(0.17, 0.14)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        );
+        t.seams.push(SeamSpec {
+            id: "s_half".into(),
+            a: edge_ref("P0", "edge_1", [0.0, 0.5], false),
+            b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        t.seams.push(SeamSpec {
+            id: "s_edge_keep".into(),
+            a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+            b: edge_ref("B", "edge_3", [0.0, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: false,
+        });
+        t.seams.push(SeamSpec {
+            id: "s_line_mut".into(),
+            a: edge_ref("P0", "edge_2", [0.0, 1.0], false),
+            b: edge_ref("B", "line_1", [0.0, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        t.seams.push(SeamSpec {
+            id: "s_line_keep".into(),
+            a: edge_ref("P0", "edge_4", [0.0, 1.0], false),
+            b: edge_ref("B", "line_2", [0.0, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        t.compile().unwrap();
+        for id in ["s_half", "s_edge_keep", "s_line_mut", "s_line_keep"] {
+            attach_all_five_maps(&mut t, id);
+        }
+        t.compile().unwrap();
+
+        let arch = run(
+            &t,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        let cleaned = run(
+            &arch,
+            Command::CleanUpPoints {
+                panels: vec!["B".into()],
+                overlap_m: 0.002,
+                straight_degrees: Some(5.0),
+            },
+        );
+        let aid = cleaned.archive[0].id.clone();
+        let rest = run(&cleaned, Command::RestoreArchived { id: aid });
+        rest.compile().unwrap();
+
+        assert_seam_maps_absent(&rest, "s_half", "CleanUpPoints(edge)");
+        assert_seam_maps_absent(&rest, "s_line_mut", "CleanUpPoints(line)");
+        assert_seam_maps_present(&rest, "s_edge_keep", "CleanUpPoints(edge)");
+        assert_seam_maps_present(&rest, "s_line_keep", "CleanUpPoints(line)");
+    }
+
+    #[test]
+    fn fix3_m1_convert_to_internal_shape_prunes_hole_edges_keeps_untouched() {
+        let mut t = base_v2_template(vec![
+            v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+            v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+        ]);
+        t = run(
+            &t,
+            Command::InternalShape {
+                panel: "B".into(),
+                kind: InternalShapeKind::Rectangle,
+                center: DVec2::new(0.10, 0.10),
+                size: DVec2::new(0.08, 0.08),
+                count: 1,
+                interval_m: 0.0,
+                angle_degrees: 0.0,
+            },
+        );
+        t = run(
+            &t,
+            Command::ConvertToHole {
+                panel: "B".into(),
+                line: "shape_1".into(),
+            },
+        );
+        let hole_edge = t.panels[1].polygon.as_ref().unwrap().holes[0].edges[0].clone();
+        t.seams.push(SeamSpec {
+            id: "s_hole".into(),
+            a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+            b: edge_ref("B", &hole_edge, [0.0, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        t.seams.push(SeamSpec {
+            id: "s_keep".into(),
+            a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+            b: edge_ref("B", "edge_3", [0.0, 1.0], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: false,
+        });
+        t.compile().unwrap();
+        attach_all_five_maps(&mut t, "s_hole");
+        attach_all_five_maps(&mut t, "s_keep");
+        t.compile().unwrap();
+
+        let arch = run(
+            &t,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        let filled = run(
+            &arch,
+            Command::ConvertToInternalShape {
+                panel: "B".into(),
+                hole: 0,
+            },
+        );
+        assert!(
+            !filled.archive[0].seams.iter().any(|s| s.id == "s_hole"),
+            "ConvertToInternalShape must prune s_hole immediately"
+        );
+        // Cut a brand-new hole reusing the same hole edge name before RestoreArchived.
+        let recut = run(
+            &filled,
+            Command::ConvertToHole {
+                panel: "B".into(),
+                line: "shape_1".into(),
+            },
+        );
+        let aid = recut.archive[0].id.clone();
+        let rest = run(&recut, Command::RestoreArchived { id: aid });
+        rest.compile().unwrap();
+
+        assert_seam_maps_absent(&rest, "s_hole", "ConvertToInternalShape");
+        assert_seam_maps_present(&rest, "s_keep", "ConvertToInternalShape");
+    }
+
+    #[test]
+    fn fix3_m1_linked_mirror_partner_pruning_across_synced_commands() {
+        // Helper: P0 archived with seams onto B_mirror (the linked mirror twin of B),
+        // then mutate B (which synchronizes onto B_mirror via linked::synchronize).
+        let setup_linked = |prep: &dyn Fn(&GarmentTemplate) -> GarmentTemplate,
+                            target_edge: &str,
+                            allow_ease: bool|
+         -> (GarmentTemplate, String) {
+            let mut t = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+            ]);
+            t = prep(&t);
+            let linked = run(
+                &t,
+                Command::LinkedMirror {
+                    panel: "B".into(),
+                    axis: MirrorAxis::X,
+                },
+            );
+            let twin_id = linked.mirror_links[0].b.clone();
+            let mut t = linked;
+            t.seams.push(SeamSpec {
+                id: "s_twin_changed".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                b: edge_ref(&twin_id, target_edge, [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease,
+            });
+            t.seams.push(SeamSpec {
+                id: "s_twin_keep".into(),
+                a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                b: edge_ref(&twin_id, "edge_3", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t.compile().unwrap();
+            attach_all_five_maps(&mut t, "s_twin_changed");
+            attach_all_five_maps(&mut t, "s_twin_keep");
+            t.compile().unwrap();
+            let arch = run(
+                &t,
+                Command::ArchivePanels {
+                    panels: vec!["P0".into()],
+                },
+            );
+            (arch, twin_id)
+        };
+
+        // 1. RemoveLine on B -> synced to twin (and re-add line_1 before restore)
+        {
+            let (arch, _) = setup_linked(
+                &|t| {
+                    run(
+                        t,
+                        Command::InternalLine {
+                            panel: "B".into(),
+                            points: vec![DVec2::new(0.03, 0.10), DVec2::new(0.17, 0.10)],
+                            tangents: vec![DVec2::ZERO; 2],
+                        },
+                    )
+                },
+                "line_1",
+                true,
+            );
+            let edited = run(
+                &arch,
+                Command::RemoveLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                },
+            );
+            let readded = run(
+                &edited,
+                Command::InternalLine {
+                    panel: "B".into(),
+                    points: vec![DVec2::new(0.03, 0.05), DVec2::new(0.17, 0.05)],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            );
+            let aid = readded.archive[0].id.clone();
+            let rest = run(&readded, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(&rest, "s_twin_changed", "LinkedMirror+RemoveLine");
+            assert_seam_maps_present(&rest, "s_twin_keep", "LinkedMirror+RemoveLine");
+        }
+
+        // 2. ConvertToHole on B -> synced to twin
+        {
+            let (arch, _) = setup_linked(
+                &|t| {
+                    run(
+                        t,
+                        Command::InternalShape {
+                            panel: "B".into(),
+                            kind: InternalShapeKind::Rectangle,
+                            center: DVec2::new(0.10, 0.10),
+                            size: DVec2::new(0.06, 0.06),
+                            count: 1,
+                            interval_m: 0.0,
+                            angle_degrees: 0.0,
+                        },
+                    )
+                },
+                "shape_1",
+                true,
+            );
+            let edited = run(
+                &arch,
+                Command::ConvertToHole {
+                    panel: "B".into(),
+                    line: "shape_1".into(),
+                },
+            );
+            assert!(
+                !edited.archive[0]
+                    .seams
+                    .iter()
+                    .any(|s| s.id == "s_twin_changed"),
+                "LinkedMirror+ConvertToHole must prune archived seam on linked twin immediately"
+            );
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(&rest, "s_twin_changed", "LinkedMirror+ConvertToHole");
+            assert_seam_maps_present(&rest, "s_twin_keep", "LinkedMirror+ConvertToHole");
+        }
+
+        // 3. ConvertToInternalShape on B -> synced to twin
+        {
+            let (arch, _) = setup_linked(
+                &|t| {
+                    let t = run(
+                        t,
+                        Command::InternalShape {
+                            panel: "B".into(),
+                            kind: InternalShapeKind::Rectangle,
+                            center: DVec2::new(0.10, 0.10),
+                            size: DVec2::new(0.06, 0.06),
+                            count: 1,
+                            interval_m: 0.0,
+                            angle_degrees: 0.0,
+                        },
+                    );
+                    run(
+                        &t,
+                        Command::ConvertToHole {
+                            panel: "B".into(),
+                            line: "shape_1".into(),
+                        },
+                    )
+                },
+                "shape_1_1",
+                true,
+            );
+            let edited = run(
+                &arch,
+                Command::ConvertToInternalShape {
+                    panel: "B".into(),
+                    hole: 0,
+                },
+            );
+            assert!(
+                !edited.archive[0]
+                    .seams
+                    .iter()
+                    .any(|s| s.id == "s_twin_changed"),
+                "LinkedMirror+ConvertToInternalShape must prune archived seam on linked twin"
+            );
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(
+                &rest,
+                "s_twin_changed",
+                "LinkedMirror+ConvertToInternalShape",
+            );
+            assert_seam_maps_present(&rest, "s_twin_keep", "LinkedMirror+ConvertToInternalShape");
+        }
+
+        // 4. SplitLine, TrimLine, ExtendLine on B -> synced to twin
+        for (label, cmd) in [
+            (
+                "LinkedMirror+SplitLine",
+                Command::SplitLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    point: 1,
+                },
+            ),
+            (
+                "LinkedMirror+TrimLine",
+                Command::TrimLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    segment: 1,
+                },
+            ),
+            (
+                "LinkedMirror+ExtendLine",
+                Command::ExtendLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    at_start: false,
+                },
+            ),
+        ] {
+            let (arch, _) = setup_linked(
+                &|t| {
+                    run(
+                        t,
+                        Command::InternalLine {
+                            panel: "B".into(),
+                            points: vec![
+                                DVec2::new(0.03, 0.10),
+                                DVec2::new(0.10, 0.10),
+                                DVec2::new(0.17, 0.10),
+                            ],
+                            tangents: vec![DVec2::ZERO; 3],
+                        },
+                    )
+                },
+                "line_1",
+                true,
+            );
+            let edited = run(&arch, cmd);
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(&rest, "s_twin_changed", label);
+            assert_seam_maps_present(&rest, "s_twin_keep", label);
+        }
+
+        // 5. CleanUpPoints on B -> synced to twin
+        {
+            let (arch, _) = setup_linked(
+                &|t| {
+                    run(
+                        t,
+                        Command::SplitBoundary {
+                            panel: "B".into(),
+                            edge: "edge_1".into(),
+                            at_m: 0.10,
+                        },
+                    )
+                },
+                "edge_1",
+                true,
+            );
+            let edited = run(
+                &arch,
+                Command::CleanUpPoints {
+                    panels: vec!["B".into()],
+                    overlap_m: 0.001,
+                    straight_degrees: Some(5.0),
+                },
+            );
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            rest.compile().unwrap();
+            assert_seam_maps_absent(&rest, "s_twin_changed", "LinkedMirror+CleanUpPoints");
+            assert_seam_maps_present(&rest, "s_twin_keep", "LinkedMirror+CleanUpPoints");
+        }
+    }
+}

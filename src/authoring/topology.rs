@@ -1356,6 +1356,7 @@ pub(super) fn extend_line(
     let k = if at_start { 0 } else { l.points.len() - 1 };
     l.points[k] = end;
     l.samples()?;
+    super::prune_archived_boundaries(template, panel, &[line.to_string()]);
     Ok(())
 }
 
@@ -1443,6 +1444,7 @@ pub(super) fn split_line(
         })
         .collect();
     template.line_folds.extend(folds);
+    super::prune_archived_boundaries(template, panel, &[line.to_string()]);
     Ok(())
 }
 
@@ -1490,6 +1492,7 @@ pub(super) fn trim_line(
         open.tangents = order.iter().map(|&k| l.tangents[k]).collect();
         open.samples()?;
         polygon.lines[index] = open;
+        super::prune_archived_boundaries(template, panel, &[line.to_string()]);
         return Ok(());
     }
     if n < 3 {
@@ -1516,6 +1519,7 @@ pub(super) fn trim_line(
         let mut only = parts.into_iter().next().unwrap();
         only.id = line.to_string();
         polygon.lines[index] = only;
+        super::prune_archived_boundaries(template, panel, &[line.to_string()]);
         return Ok(());
     }
     let fresh = (2..)
@@ -1549,6 +1553,7 @@ pub(super) fn trim_line(
         })
         .collect();
     template.line_folds.extend(folds);
+    super::prune_archived_boundaries(template, panel, &[line.to_string()]);
     Ok(())
 }
 

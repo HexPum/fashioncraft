@@ -2337,6 +2337,39 @@ pub(super) fn prune_archived_seams(
     }
 }
 
+/// Return `panel` together with any linked mirror partners in `template.mirror_links`
+/// whose polygon `linked::synchronize` overwrites whenever `panel`'s polygon changes.
+pub(super) fn panel_and_mirror_partners(template: &GarmentTemplate, panel: &str) -> Vec<String> {
+    let mut ids = vec![panel.to_string()];
+    for link in &template.mirror_links {
+        if link.a == panel && !ids.iter().any(|id| id == &link.b) {
+            ids.push(link.b.clone());
+        } else if link.b == panel && !ids.iter().any(|id| id == &link.a) {
+            ids.push(link.a.clone());
+        }
+    }
+    ids
+}
+
+/// Prune archived crossing seams referencing any named boundary in `edges` on `panel` or its
+/// linked mirror partners (keeping archived seams on untouched boundaries intact).
+pub(super) fn prune_archived_boundaries(
+    template: &mut GarmentTemplate,
+    panel: &str,
+    edges: &[String],
+) {
+    if edges.is_empty() {
+        return;
+    }
+    let panels = panel_and_mirror_partners(template, panel);
+    prune_archived_seams(template, |s| {
+        s.references().any(|r| {
+            panels.iter().any(|p| p == &r.panel)
+                && r.edge.as_ref().is_some_and(|e| edges.contains(e))
+        })
+    });
+}
+
 /// Millimetres to metres. Division by 1000 is correctly rounded, so 400 mm is
 /// the exact f64 0.4; `mm * 0.001` is not.
 pub fn mm_to_m(mm: f64) -> f64 {
@@ -3024,10 +3057,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 return Err("Internal line not found".into());
             }
             poly.lines.retain(|l| l.id != line);
-            prune_archived_seams(&mut template, |s| {
-                s.references()
-                    .any(|r| r.panel == panel && r.edge.as_deref() == Some(line.as_str()))
-            });
+            prune_archived_boundaries(&mut template, &panel, &[line]);
             selected = Some(panel);
         }
         Command::Ruffle {
@@ -3093,10 +3123,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let hole = crate::garment::shapes2d::shape_to_hole(&poly.lines[at])?;
             poly.lines.remove(at);
             poly.holes.push(hole);
-            prune_archived_seams(&mut template, |s| {
-                s.references()
-                    .any(|r| r.panel == panel && r.edge.as_deref() == Some(line.as_str()))
-            });
+            prune_archived_boundaries(&mut template, &panel, &[line]);
             selected = Some(panel);
         }
         Command::ConvertToInternalShape { panel, hole } => {
@@ -3119,6 +3146,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let id = unused_id("shape", poly.paths()?.into_iter().map(|(name, _)| name));
             poly.lines
                 .push(crate::garment::shapes2d::hole_to_shape(id, &rim)?);
+            prune_archived_boundaries(&mut template, &panel, &edges);
             selected = Some(panel);
         }
         Command::Spiral {
@@ -3743,20 +3771,30 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                         || polygon.corner_treatments.contains_key(e)
                 };
                 let points = lines2d::removable_points(polygon, overlap_m, straight_degrees, keep);
+                let mut changed_edges = Vec::new();
                 for k in &points {
+                    let n = polygon.edges.len();
+                    let prev = (*k + n - 1) % n;
+                    changed_edges.push(polygon.edges[prev].clone());
                     polygon.points.remove(*k);
                     let edge = polygon.edges.remove(*k);
+                    changed_edges.push(edge.clone());
                     polygon.curves.remove(&edge);
                 }
                 changed += points.len();
                 for line in &mut polygon.lines {
-                    for k in lines2d::removable_line_points(line, overlap_m) {
-                        line.points.remove(k);
-                        line.tangents.remove(k);
-                        changed += 1;
+                    let removed_line_pts = lines2d::removable_line_points(line, overlap_m);
+                    if !removed_line_pts.is_empty() {
+                        changed_edges.push(line.id.clone());
+                        for k in removed_line_pts {
+                            line.points.remove(k);
+                            line.tangents.remove(k);
+                            changed += 1;
+                        }
                     }
                 }
                 normalize(p);
+                prune_archived_boundaries(&mut template, id, &changed_edges);
             }
             if changed == 0 {
                 return Err("No points to remove".into());

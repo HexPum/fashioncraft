@@ -241,6 +241,10 @@ pub(super) fn boolean(
     let polygons = shapes::boolean(ap, &bp, op)?;
     let origin = layout(t, ai);
     t.panels.retain(|p| p.id != a && (keep_tool || p.id != b));
+    prune_archived_seams(t, |s| {
+        s.references()
+            .any(|r| r.panel == a || (!keep_tool && r.panel == b))
+    });
     for (i, polygon) in polygons.into_iter().enumerate() {
         let mut p = original.clone();
         p.id = if i == 0 { a.into() } else { unused_panel_id(t) };
