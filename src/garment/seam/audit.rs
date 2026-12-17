@@ -285,6 +285,7 @@ fn audit_against_garment(
         torn: Vec<[f64; 2]>,
     }
     let mut owned_seams: Vec<OwnedAuditSeam<'_>> = Vec::with_capacity(template.seams.len());
+    let mut inactive_correspondence_warnings: Vec<Diagnostic> = Vec::new();
     for (index, spec) in template.seams.iter().enumerate() {
         let mut item = SeamAudit {
             seam_index: index,
@@ -337,9 +338,19 @@ fn audit_against_garment(
             let lengths = [a.length, b.length];
             item.lengths_m = Some(lengths);
             item.difference_m = Some(lengths[1] - lengths[0]);
-            if is_active && let Err(e) = CompiledSeam::compile_until_ref(spec, &a, &b, 1., &[]) {
-                item.errors.push(diagnostic("invalid_correspondence", e));
-                active_compile_would_fail = true;
+            if let Err(e) = CompiledSeam::compile_until_ref(spec, &a, &b, 1., &[]) {
+                if is_active {
+                    item.errors.push(diagnostic("invalid_correspondence", e));
+                    active_compile_would_fail = true;
+                } else {
+                    inactive_correspondence_warnings.push(diagnostic(
+                        "inactive_invalid_correspondence",
+                        format!(
+                            "Inactive or open seam {} ({:.6}, {:.6} m) would fail if reactivated or closed: {e}",
+                            spec.id, lengths[0], lengths[1]
+                        ),
+                    ));
+                }
             }
             // Inspect the same correspondence even when explicit easing is
             // missing. This local copy never changes the authored seam policy.
@@ -603,6 +614,7 @@ fn audit_against_garment(
         };
         warnings.push(diagnostic("inactive_overlapping_ownership", message));
     }
+    warnings.extend(inactive_correspondence_warnings);
     let junctions = endpoints
         .into_iter()
         .filter_map(|((panel_id, x, y), endpoints)| {

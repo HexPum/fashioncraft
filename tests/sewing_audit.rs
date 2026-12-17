@@ -462,23 +462,39 @@ fn hostile_afix_h15_audit_inherited_exceptions_preserved_and_documented() {
         t
     };
 
-    // 1(a) Suppressed via inactive_seams with unequal lengths (allow_ease: false)
+    // 1(a) Suppressed via inactive_seams with unequal lengths (allow_ease: false):
+    // audit.valid matches compile().is_ok() (true), with 0 fatal errors and 1 non-fatal
+    // warning naming the seam and both lengths.
     let mut t1a = make_stack(0.08);
     t1a.inactive_seams.insert("s_hb".into());
     assert!(t1a.compile().is_ok());
     let r1a = report(&t1a).unwrap();
-    assert!(!r1a.valid);
+    assert!(r1a.valid);
     assert!(
         r1a.seams
             .iter()
             .find(|s| s.seam_id == "s_hb")
             .unwrap()
             .errors
-            .iter()
-            .any(|e| e.code == "invalid_correspondence")
+            .is_empty()
+    );
+    let w1a: Vec<_> = r1a
+        .warnings
+        .iter()
+        .filter(|w| w.code == "inactive_invalid_correspondence")
+        .collect();
+    assert_eq!(w1a.len(), 1, "expected 1 warning, got {:?}", r1a.warnings);
+    assert!(
+        w1a[0].message.contains("s_hb")
+            && w1a[0].message.contains("0.100000")
+            && w1a[0].message.contains("0.080000"),
+        "warning must name seam and both lengths, got: {}",
+        w1a[0].message
     );
 
-    // 1(b) Suppressed via open zipper (closed: 0.0) with unequal lengths
+    // 1(b) Suppressed via open zipper (closed: 0.0) with unequal lengths:
+    // audit.valid matches compile().is_ok() (true), with 0 fatal errors and 1 non-fatal
+    // warning naming the seam and both lengths.
     let mut t1b = make_stack(0.08);
     t1b.seam_zippers.insert(
         "s_hb".into(),
@@ -489,15 +505,27 @@ fn hostile_afix_h15_audit_inherited_exceptions_preserved_and_documented() {
     );
     assert!(t1b.compile().is_ok());
     let r1b = report(&t1b).unwrap();
-    assert!(!r1b.valid);
+    assert!(r1b.valid);
     assert!(
         r1b.seams
             .iter()
             .find(|s| s.seam_id == "s_hb")
             .unwrap()
             .errors
-            .iter()
-            .any(|e| e.code == "invalid_correspondence")
+            .is_empty()
+    );
+    let w1b: Vec<_> = r1b
+        .warnings
+        .iter()
+        .filter(|w| w.code == "inactive_invalid_correspondence")
+        .collect();
+    assert_eq!(w1b.len(), 1, "expected 1 warning, got {:?}", r1b.warnings);
+    assert!(
+        w1b[0].message.contains("s_hb")
+            && w1b[0].message.contains("0.100000")
+            && w1b[0].message.contains("0.080000"),
+        "warning must name seam and both lengths, got: {}",
+        w1b[0].message
     );
 
     // 2(c) Unknown seam ID in seam_zippers -> compile Err, audit valid
@@ -539,7 +567,7 @@ fn hostile_afix_h15_audit_inherited_exceptions_preserved_and_documented() {
         !doc.contains("(keeping `valid == compile().is_ok()`)"),
         "docs/sewing-audit.md must not state unqualified valid == compile().is_ok()"
     );
-    assert!(doc.contains("invalid_correspondence"));
+    assert!(doc.contains("inactive_invalid_correspondence"));
     assert!(doc.contains("seam_zippers") && doc.contains("seam_folds"));
 }
 
