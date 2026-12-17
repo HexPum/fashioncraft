@@ -52,6 +52,15 @@ const MAX_EDGE_CELLS: usize = 64;
 const MAX_QUERY_CELLS: usize = MAX_EDGE_CELLS * 4;
 const CELL_COORD_LIMIT: f64 = 4.5e18;
 
+/// Maximum number of candidate segment pairs collected by `EdgeGrid::try_candidate_pairs`.
+///
+/// Realistic large grids stay orders of magnitude below this cap (`60x60` straight post-split:
+/// ~21.6k pairs; `100x100` straight post-split: ~60k pairs; `60x60` 20-segment zigzag and
+/// `60x60` curved grids: tens to a few hundred thousand pairs), while pathological files with
+/// thousands of overlapping segments stacked in the same bounding box are refused deterministically
+/// during collection before unbounded memory allocation.
+pub const MAX_CANDIDATE_SEGMENT_PAIRS: usize = 4_000_000;
+
 /// Overflow-safe cell-count check over `[x0..=x1] x [y0..=y1]` using `i128`/`u128`.
 #[inline]
 fn cell_span_exceeds(x0: i64, y0: i64, x1: i64, y1: i64, max_cells: usize) -> bool {
@@ -379,6 +388,19 @@ impl EdgeGrid {
     /// Collect all candidate pairs `(i, j)` (`i < j`) whose AABBs are within `pad`,
     /// sorted in strict canonical ascending `(i, j)` order.
     pub fn candidate_pairs(&self, segments: &[(DVec2, DVec2)], pad: f64) -> Vec<(usize, usize)> {
+        self.try_candidate_pairs(segments, pad, usize::MAX)
+            .unwrap_or_default()
+    }
+
+    /// Collect all candidate pairs `(i, j)` (`i < j`) whose AABBs are within `pad`,
+    /// sorted in strict canonical ascending `(i, j)` order, returning an explicit error as soon
+    /// as the collected pair count would exceed `max_pairs`.
+    pub fn try_candidate_pairs(
+        &self,
+        segments: &[(DVec2, DVec2)],
+        pad: f64,
+        max_pairs: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
         let mut pairs = Vec::new();
         let mut buf = Vec::new();
         let pad_v = DVec2::splat(pad);
@@ -388,11 +410,16 @@ impl EdgeGrid {
             self.query_aabb(lo, hi, &mut buf);
             for &j in &buf {
                 if j > i {
+                    if pairs.len() >= max_pairs {
+                        return Err(format!(
+                            "Planar arrangement candidate segment-pair budget exceeded ({max_pairs})"
+                        ));
+                    }
                     pairs.push((i, j));
                 }
             }
         }
-        pairs
+        Ok(pairs)
     }
 }
 
@@ -706,7 +733,7 @@ impl PlanarArrangement {
             // Step 5: Post-pass planarity verification when pass converged or on final pass.
             if !changed || pass + 1 == MAX_ARRANGE_ITERS {
                 let active_edges = build_working_edges(&source_paths);
-                if verify_zero_crossings(&vertices, &active_edges) {
+                if verify_zero_crossings(&vertices, &active_edges)? {
                     converged = true;
                     break;
                 }
@@ -2023,7 +2050,8 @@ fn run_step3_intersections_and_collinear(
         .map(|e| (vertices[e.u].pos, vertices[e.v].pos))
         .collect();
     let edge_grid = EdgeGrid::new(&seg_coords, 2.0 * EPS_SNAP_M);
-    let pairs = edge_grid.candidate_pairs(&seg_coords, EPS_SNAP_M);
+    let pairs =
+        edge_grid.try_candidate_pairs(&seg_coords, EPS_SNAP_M, MAX_CANDIDATE_SEGMENT_PAIRS)?;
     if pairs.is_empty() {
         return Ok(false);
     }
@@ -3056,16 +3084,19 @@ fn apply_edge_splits(
 
 /// Independent sorted-`EdgeGrid` verification confirming zero proper crossings, zero endpoint-on-interior
 /// touches, and zero positive-length collinear overlaps remain across all atomic edges.
-fn verify_zero_crossings(vertices: &[ArrangementVertex], edges: &[WorkingEdge]) -> bool {
+fn verify_zero_crossings(
+    vertices: &[ArrangementVertex],
+    edges: &[WorkingEdge],
+) -> Result<bool, String> {
     if edges.len() < 2 {
-        return true;
+        return Ok(true);
     }
     let seg_coords: Vec<(DVec2, DVec2)> = edges
         .iter()
         .map(|e| (vertices[e.u].pos, vertices[e.v].pos))
         .collect();
     let grid = EdgeGrid::new(&seg_coords, 2.0 * EPS_SNAP_M);
-    let pairs = grid.candidate_pairs(&seg_coords, 1e-11);
+    let pairs = grid.try_candidate_pairs(&seg_coords, 1e-11, MAX_CANDIDATE_SEGMENT_PAIRS)?;
     let adj = build_adjacency(vertices.len(), edges);
 
     for (i, j) in pairs {
@@ -3083,7 +3114,7 @@ fn verify_zero_crossings(vertices: &[ArrangementVertex], edges: &[WorkingEdge]) 
         let len_r = r.length();
         let len_s = s.length();
         if len_r <= 1e-15 || len_s <= 1e-15 {
-            return false;
+            return Ok(false);
         }
         let cross = r.perp_dot(s);
         let sin_theta = cross.abs() / (len_r * len_s);
@@ -3098,7 +3129,7 @@ fn verify_zero_crossings(vertices: &[ArrangementVertex], edges: &[WorkingEdge]) 
                 let u1 = (d - a).dot(dir);
                 let ov = u0.max(u1).min(len_r) - u0.min(u1).max(0.0);
                 if ov > MIN_COLLINEAR_OVERLAP_M {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
@@ -3121,14 +3152,14 @@ fn verify_zero_crossings(vertices: &[ArrangementVertex], edges: &[WorkingEdge]) 
                 && !adj[e_i.v].contains(&e_j.v)
                 && point_segment_distance(b, c, d) <= EXACT_COINCIDENCE_M);
         if unsplit_touch {
-            return false;
+            return Ok(false);
         }
 
         if sin_theta > PARALLEL_SIN_TOL && canonical_segment_intersection(a, b, c, d).is_some() {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Finalize and compact the converged PSLG into a `PlanarArrangement`.
@@ -4682,7 +4713,7 @@ mod tests {
             },
         ];
         assert!(
-            !verify_zero_crossings(&verts, &unsplit),
+            !verify_zero_crossings(&verts, &unsplit).unwrap(),
             "post-pass verifier must detect unsplit crossing"
         );
     }
@@ -5646,7 +5677,7 @@ mod tests {
             },
         ];
         assert!(
-            !verify_zero_crossings(&raw_verts, &raw_edges),
+            !verify_zero_crossings(&raw_verts, &raw_edges).unwrap(),
             "verify_zero_crossings must reject an unsplit <= 1e-12 m endpoint-on-segment touch"
         );
     }

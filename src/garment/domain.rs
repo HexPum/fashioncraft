@@ -2,7 +2,7 @@
 use super::{
     curves,
     meshing::MeshingSettings,
-    planar_arrangement::{EPS_SNAP_M, EdgeGrid, PlanarArrangement},
+    planar_arrangement::{EPS_SNAP_M, EdgeGrid, MAX_CANDIDATE_SEGMENT_PAIRS, PlanarArrangement},
     polygon::PolygonPattern,
 };
 use glam::DVec2;
@@ -324,7 +324,7 @@ pub(crate) fn validate_and_arrange_raw(
             }
         }
         let grid = EdgeGrid::new(&contour_segs, 2.0 * EPS_SNAP_M);
-        for (i, j) in grid.candidate_pairs(&contour_segs, 2e-12) {
+        for (i, j) in grid.try_candidate_pairs(&contour_segs, 2e-12, MAX_CANDIDATE_SEGMENT_PAIRS)? {
             if contour_tags[i] == contour_tags[j] {
                 continue;
             }
@@ -439,7 +439,9 @@ pub(crate) fn validate_and_arrange_raw(
             }
         }
         let grid = EdgeGrid::new(&all_segs, 2.0 * EPS_SNAP_M);
-        for (i, j) in grid.candidate_pairs(&all_segs, EPS_SNAP_M) {
+        for (i, j) in
+            grid.try_candidate_pairs(&all_segs, EPS_SNAP_M, MAX_CANDIDATE_SEGMENT_PAIRS)?
+        {
             let ti = all_tags[i];
             let tj = all_tags[j];
             if ti == tj || (ti < line_tag_start && tj < line_tag_start) {

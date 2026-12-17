@@ -263,3 +263,191 @@ fn final_item2_seam_fold_omits_zero_length_side_hinges_at_corners_and_crossings(
         &[edges_90[0].as_str(), edges_90[2].as_str()],
     );
 }
+
+#[test]
+fn final_item3_candidate_pair_cap_refuses_dense_bundle_and_keeps_grids_ok() {
+    use fashioncraft::{garment::polygon::PolygonPattern, model::Material};
+    use std::collections::BTreeMap;
+
+    let make_rect = |w: f64, h: f64, meshing: MeshingSettings| PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(w, 0.0),
+            DVec2::new(w, h),
+            DVec2::new(0.0, h),
+        ],
+        edges: vec!["bottom".into(), "right".into(), "top".into(), "left".into()],
+        subdivisions: 0,
+        meshing: Some(meshing),
+        curves: BTreeMap::new(),
+        holes: vec![],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+
+    // 0. Direct EdgeGrid::try_candidate_pairs boundary check (exact cap vs cap - 1).
+    {
+        use fashioncraft::garment::planar_arrangement::{EPS_SNAP_M, EdgeGrid};
+        let segs: Vec<(DVec2, DVec2)> = (0..20)
+            .map(|i| {
+                let y = 0.1 + (i as f64) * 1e-6;
+                (DVec2::new(0.0, y), DVec2::new(1.0, y))
+            })
+            .collect();
+        let grid = EdgeGrid::new(&segs, 2.0 * EPS_SNAP_M);
+        let unbounded = grid.candidate_pairs(&segs, EPS_SNAP_M);
+        assert_eq!(unbounded.len(), 190);
+        let at_cap = grid
+            .try_candidate_pairs(&segs, EPS_SNAP_M, 190)
+            .expect("exact cap must succeed");
+        assert_eq!(at_cap, unbounded);
+        let under_cap = grid
+            .try_candidate_pairs(&segs, EPS_SNAP_M, 189)
+            .expect_err("cap - 1 must refuse during collection");
+        assert!(under_cap.contains("candidate segment-pair budget exceeded (189)"));
+    }
+
+    // 1. Pathological dense overlapping bundles: 150 simple 30-segment zigzags (4,500 segments,
+    //    well under MAX_PANEL_SAMPLES = 32,768) packed into a 7.5 mm y-band so all segments share
+    //    the same EdgeGrid row (~10.1M candidate pairs > MAX_CANDIDATE_SEGMENT_PAIRS = 4,000,000).
+    //    Test both strictly interior (caught in domain::validate_and_arrange_raw) and
+    //    boundary-touching (caught directly in PlanarArrangement::build Step 3).
+    for (label, x_left) in [("interior", 0.10), ("boundary_touching", 0.0)] {
+        let mut dense = make_rect(1.0, 1.0, MeshingSettings::default());
+        for i in 0..150 {
+            let base_y = 0.40 + (i as f64) * 5.0e-5;
+            let mut pts = Vec::with_capacity(31);
+            for k in 0..=30 {
+                let x = if k % 2 == 0 { x_left } else { 0.90 };
+                let y = base_y + (k as f64) * 1.5e-5;
+                pts.push(DVec2::new(x, y));
+            }
+            dense.lines.push(InternalLine {
+                id: format!("bundle_{i:03}"),
+                tangents: vec![DVec2::ZERO; pts.len()],
+                points: pts,
+                closed: false,
+                group: None,
+            });
+        }
+        let err = dense.validate_geometry().err().unwrap_or_else(|| {
+            panic!(
+                "{label}: dense multi-overlap bundle exceeding candidate pair cap must be refused"
+            )
+        });
+        assert!(
+            err.contains("candidate segment-pair budget exceeded"),
+            "{label}: expected candidate segment-pair cap refusal, got: {err}"
+        );
+        let err_build = dense.build(&Material::default()).err().unwrap_or_else(|| {
+            panic!("{label}: build on dense bundle must also refuse with pair cap")
+        });
+        assert_eq!(err_build, err);
+    }
+
+    // 2. Realistic 60x60 straight grid stays comfortably below the cap and meshes cleanly.
+    let mat = Material::default();
+    let grid_settings = MeshingSettings {
+        target_edge_m: 0.12,
+        max_vertices: 80_000,
+        ..MeshingSettings::default()
+    };
+    let mut g60 = make_rect(1.0, 1.0, grid_settings.clone());
+    for i in 1..=60 {
+        let c = i as f64 / 61.0;
+        g60.lines.push(InternalLine {
+            id: format!("h_{i:02}"),
+            points: vec![DVec2::new(0.0, c), DVec2::new(1.0, c)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        g60.lines.push(InternalLine {
+            id: format!("v_{i:02}"),
+            points: vec![DVec2::new(c, 0.0), DVec2::new(c, 1.0)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+    }
+    let built_g60 = g60.build(&mat).expect("60x60 straight grid must build");
+    assert_eq!(built_g60.junction_vertices.len(), 3600 + 240);
+
+    // 3. Realistic 60x60 20-segment zigzag grid stays below the cap and builds cleanly.
+    let mut gzz = make_rect(1.0, 1.0, grid_settings.clone());
+    for i in 0..60 {
+        let base = 0.05 + 0.90 * (i as f64 / 59.0);
+        let mut h_pts = Vec::with_capacity(21);
+        let mut v_pts = Vec::with_capacity(21);
+        for k in 0..=20 {
+            let t = 0.02 + 0.96 * (k as f64 / 20.0);
+            let amp = if k % 2 == 0 { 0.002 } else { -0.002 };
+            h_pts.push(DVec2::new(t, base + amp));
+            v_pts.push(DVec2::new(base + amp, t));
+        }
+        gzz.lines.push(InternalLine {
+            id: format!("zh_{i:02}"),
+            tangents: vec![DVec2::ZERO; h_pts.len()],
+            points: h_pts,
+            closed: false,
+            group: None,
+        });
+        gzz.lines.push(InternalLine {
+            id: format!("zv_{i:02}"),
+            tangents: vec![DVec2::ZERO; v_pts.len()],
+            points: v_pts,
+            closed: false,
+            group: None,
+        });
+    }
+    let built_zz = gzz
+        .build(&mat)
+        .expect("60x60 20-segment zigzag grid must build");
+    assert!(built_zz.junction_vertices.len() >= 3600);
+
+    // 4. Realistic 60x60 curved grid (clean crossings) stays below the cap and builds cleanly.
+    let base_arch = InternalLine {
+        id: "ch_00".into(),
+        points: vec![DVec2::new(0.03, 0.04), DVec2::new(0.53, 0.04)],
+        tangents: vec![DVec2::new(0.16, 0.020), DVec2::new(0.16, -0.020)],
+        closed: false,
+        group: None,
+    };
+    let arch_s = base_arch.samples().unwrap();
+    let mut gcurv = make_rect(0.56, 0.56, grid_settings);
+    for i in 0..60 {
+        let dy = (i as f64) * 0.008;
+        gcurv.lines.push(InternalLine {
+            id: format!("ch_{i:02}"),
+            points: base_arch
+                .points
+                .iter()
+                .map(|&p| DVec2::new(p.x, p.y + dy))
+                .collect(),
+            tangents: base_arch.tangents.clone(),
+            closed: false,
+            group: None,
+        });
+    }
+    let mut vj = 0usize;
+    for k in 1..=15 {
+        let x0 = arch_s[k].x;
+        let x1 = arch_s[k + 1].x;
+        for frac in [0.15, 0.38, 0.62, 0.85] {
+            let xv = x0 + (x1 - x0) * frac;
+            gcurv.lines.push(InternalLine {
+                id: format!("cv_{vj:02}"),
+                points: vec![DVec2::new(xv, 0.02), DVec2::new(xv, 0.54)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            vj += 1;
+        }
+    }
+    let built_curv = gcurv.build(&mat).expect("60x60 curved grid must build");
+    assert_eq!(built_curv.junction_vertices.len(), 3600);
+}
