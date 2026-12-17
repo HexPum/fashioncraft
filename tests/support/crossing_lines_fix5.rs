@@ -2388,3 +2388,183 @@ fn fix5_m2_split_boundary_and_cut_and_extend_keep_line_springs() {
         );
     }
 }
+
+#[test]
+fn fix5_m3_1_offset_extend_false_unclamped() {
+    use fashioncraft::authoring::{self, Command};
+    use fashioncraft::garment::{lines2d, meshing::MeshingSettings, template::GarmentTemplate};
+
+    let mut t = GarmentTemplate::two_panel_demo();
+    t.version = 2;
+    t.panels.clear();
+    t.seams.clear();
+    let fabric = t.fabrics[0].id.clone();
+    t = authoring::apply(
+        &t,
+        Command::Polygon {
+            points: vec![
+                DVec2::ZERO,
+                DVec2::new(0.40, 0.0),
+                DVec2::new(0.40, 0.30),
+                DVec2::new(0.0, 0.30),
+            ],
+            tangents: vec![],
+            meshing: MeshingSettings::default(),
+            fabric,
+            replace: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let pid = t.panels[0].id.clone();
+    let mut poly = t.panels[0].polygon.clone().unwrap();
+    let top = poly.edges[0].clone();
+    poly.curves.insert(
+        top.clone(),
+        [DVec2::new(0.12, 0.045), DVec2::new(0.28, 0.045)],
+    );
+    t = authoring::apply(
+        &t,
+        Command::Shape {
+            panel: pid.clone(),
+            polygon: poly,
+        },
+    )
+    .unwrap()
+    .template;
+    let ed = authoring::apply(
+        &t,
+        Command::OffsetAsLines {
+            panel: pid,
+            path: Some(top),
+            count: 3,
+            distance_m: 0.025,
+            reverse: false,
+            extend: false,
+        },
+    )
+    .unwrap();
+    let after = ed.template.panels[0].polygon.as_ref().unwrap();
+    assert_eq!(after.lines.len(), 3);
+    let mut unclamped_count = 0usize;
+    let mut clamped_count = 0usize;
+    for line in &after.lines {
+        let n = line.points.len();
+        for i in 1..n.saturating_sub(1) {
+            let (a, p, b) = (line.points[i - 1], line.points[i], line.points[i + 1]);
+            if (p - a).angle_to(b - p).abs().to_degrees() < 35.0 {
+                let expected = (b - a) / 6.0;
+                if line.tangents[i].distance(expected) <= 1e-15 {
+                    unclamped_count += 1;
+                } else {
+                    // Only allowed when the unclamped Catmull-Rom handle on an adjacent span
+                    // actually shoots outside the fabric boundary `[0, 0.40] x [0, 0.30]`.
+                    let prev_c2 = p - expected;
+                    let next_c1 = p + expected;
+                    let leaves_box = |q: DVec2| q.x < 0.0 || q.x > 0.40 || q.y < 0.0 || q.y > 0.30;
+                    assert!(
+                        leaves_box(prev_c2) || leaves_box(next_c1),
+                        "M3.1 tangent at {}[{i}] was clamped even though unclamped controls stay inside fabric: got {:?}, expected {:?}",
+                        line.id,
+                        line.tangents[i],
+                        expected
+                    );
+                    clamped_count += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        unclamped_count >= 35 && clamped_count <= 4,
+        "M3.1 expected ordinary interior anchors unclamped (got unclamped={unclamped_count}, clamped={clamped_count})"
+    );
+
+    // Direct `line_from_polyline` must also return unclamped `(b - a) / 6.0`.
+    let uneven = vec![
+        DVec2::new(0.0, 0.0),
+        DVec2::new(0.01, 0.001),
+        DVec2::new(0.10, 0.012),
+        DVec2::new(0.15, 0.020),
+    ];
+    let direct = lines2d::line_from_polyline("direct".into(), &uneven).unwrap();
+    let expected_t1 = (direct.points[2] - direct.points[0]) / 6.0;
+    assert!(
+        direct.tangents[1].distance(expected_t1) <= 1e-15,
+        "M3.1 line_from_polyline must not clamp tangents unconditionally"
+    );
+}
+
+#[test]
+fn fix5_m3_2_encroached_split_refinement_error_names_lines() {
+    use fashioncraft::garment::{
+        domain::InternalLine, meshing::MeshingSettings, polygon::PolygonPattern,
+    };
+    use fashioncraft::model::Material;
+
+    let poly = PolygonPattern {
+        points: vec![
+            DVec2::new(0.4, 0.3),
+            DVec2::new(0.0, 0.3),
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.4, 0.0),
+        ],
+        edges: vec!["e2".into(), "e1".into(), "e0".into(), "e3".into()],
+        subdivisions: 0,
+        meshing: Some(MeshingSettings {
+            target_edge_m: 0.025,
+            anisotropy: 1.0,
+            axis_degrees: 180.0,
+            min_angle_degrees: 25.0,
+            max_vertices: 20_000,
+            quads: false,
+            refine: vec![],
+        }),
+        curves: BTreeMap::new(),
+        holes: vec![],
+        lines: vec![
+            InternalLine {
+                id: "L0".into(),
+                points: vec![
+                    DVec2::new(0.19541338086473584, 0.1599486455287307),
+                    DVec2::new(0.29368652981766485, 0.17845238014840745),
+                ],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            },
+            InternalLine {
+                id: "L1".into(),
+                points: vec![
+                    DVec2::new(0.20118832796656794, 0.194095678464925),
+                    DVec2::new(0.28791158271260026, 0.14430534721221314),
+                ],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            },
+            InternalLine {
+                id: "L2".into(),
+                points: vec![
+                    DVec2::new(0.2739312128318967, 0.20965717741063108),
+                    DVec2::new(0.24454995534206855, 0.16920051283832552),
+                ],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            },
+        ],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+    let mat = Material::default();
+    let err = poly
+        .build(&mat)
+        .err()
+        .expect("M3.2 reproducer should refuse sub-nanometre encroached micro-edge");
+    assert!(
+        err.contains("'L0'") || err.contains("'L1'") || err.contains("'L2'"),
+        "M3.2 refinement error must name offending lines, got: {err}"
+    );
+}

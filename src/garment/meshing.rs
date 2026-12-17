@@ -1090,12 +1090,81 @@ fn classify_split_candidate(
     }
 }
 
+fn format_encroached_split_error(
+    arrangement: &PlanarArrangement,
+    handle_to_arr: &BTreeMap<usize, usize>,
+    settings: &MeshingSettings,
+    v0: FixedVertexHandle,
+    v1: FixedVertexHandle,
+    v0_orig: Option<[usize; 2]>,
+    v1_orig: Option<[usize; 2]>,
+    p0: Point2<f64>,
+    p1: Point2<f64>,
+    reason: &str,
+) -> String {
+    let mut arr_verts: BTreeSet<usize> = BTreeSet::new();
+    for h_idx in [Some(v0.index()), Some(v1.index())]
+        .into_iter()
+        .flatten()
+        .chain(v0_orig.into_iter().flatten())
+        .chain(v1_orig.into_iter().flatten())
+    {
+        if let Some(&av) = handle_to_arr.get(&h_idx) {
+            arr_verts.insert(av);
+        }
+    }
+    let mid_mat = settings.material_point(DVec2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5));
+    let mut line_names: BTreeSet<&str> = BTreeSet::new();
+    let mut all_names: BTreeSet<&str> = BTreeSet::new();
+    for e in &arrangement.edges {
+        let touches_vert = arr_verts.contains(&e.u) || arr_verts.contains(&e.v);
+        let near_mid = point_to_seg_dist(
+            mid_mat,
+            arrangement.vertices[e.u].pos,
+            arrangement.vertices[e.v].pos,
+        ) <= 1e-5;
+        if touches_vert || near_mid {
+            for &prov in &e.provenance {
+                let name = arrangement.semantic_name(prov);
+                if !name.is_empty() {
+                    if matches!(prov.source, crate::garment::planar_arrangement::SourceId::Line(_))
+                    {
+                        line_names.insert(name);
+                    }
+                    all_names.insert(name);
+                }
+            }
+        }
+    }
+    let chosen = if !line_names.is_empty() {
+        line_names
+    } else {
+        all_names
+    };
+    if chosen.is_empty() {
+        format!("Delaunay refinement failed to split encroached constraint edge: {reason}")
+    } else {
+        let list = chosen
+            .into_iter()
+            .map(|n| format!("'{n}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Delaunay refinement failed to split encroached constraint edge near {list}: {reason}"
+        )
+    }
+}
+
 /// Adapted from `spade` 2.15.1 `resolve_encroachment` (`src/delaunay_core/refinement.rs`,
 /// Copyright (c) 2017 The Spade Developers, MIT OR Apache-2.0).
 /// Returns `Ok(false)` only for stale edge handles already split earlier in the loop; returns
 /// `Err(...)` instead of silently skipping if an encroached constraint edge cannot be split.
+#[allow(clippy::too_many_arguments)]
 fn split_arrangement_constraint(
     cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    arrangement: &PlanarArrangement,
+    handle_to_arr: &BTreeMap<usize, usize>,
+    settings: &MeshingSettings,
     encroached_segments: &mut VecDeque<FixedUndirectedEdgeHandle>,
     skinny_faces: &mut VecDeque<FixedFaceHandle<InnerTag>>,
     constraint_edge_map: &mut BTreeMap<usize, [usize; 2]>,
@@ -1113,15 +1182,26 @@ fn split_arrangement_constraint(
 
     let v0_orig = constraint_edge_map.get(&v0.index()).copied();
     let v1_orig = constraint_edge_map.get(&v1.index()).copied();
+    let split_err = |reason: &str| {
+        format_encroached_split_error(
+            arrangement,
+            handle_to_arr,
+            settings,
+            v0,
+            v1,
+            v0_orig,
+            v1_orig,
+            p0,
+            p1,
+            reason,
+        )
+    };
     let (w0, w1) = match (v0_orig, v1_orig) {
         (None, None) => (0.5, 0.5),
         _ => {
             let half_len = segment.length_2().sqrt() * 0.5;
             if half_len <= 0.0 || !half_len.is_finite() {
-                return Err(
-                    "Delaunay refinement failed to split encroached constraint edge: degenerate edge length"
-                        .into(),
-                );
+                return Err(split_err("degenerate edge length"));
             }
             let nearest_pow2 = half_len.log2().round().exp2();
             let other_w = 0.5 * nearest_pow2 / half_len;
@@ -1135,10 +1215,7 @@ fn split_arrangement_constraint(
     };
     let raw_pos = Point2::new(p0.x * w0 + p1.x * w1, p0.y * w0 + p1.y * w1);
     if !raw_pos.x.is_finite() || !raw_pos.y.is_finite() {
-        return Err(
-            "Delaunay refinement failed to split encroached constraint edge: non-finite midpoint"
-                .into(),
-        );
+        return Err(split_err("non-finite midpoint"));
     }
 
     let left_face = segment.face().fix().as_inner();
@@ -1193,19 +1270,16 @@ fn split_arrangement_constraint(
             }
         }
         let Some((cand, loc, _, _)) = best else {
-            return Err(
-                "Delaunay refinement failed to split encroached constraint edge: no valid split position"
-                    .into(),
-            );
+            return Err(split_err("no valid split position"));
         };
         (cand, loc)
     };
 
     let (new_v, new_edges): (FixedVertexHandle, Vec<FixedUndirectedEdgeHandle>) = match placement {
         SplitPlacement::OnEdge => {
-            let v = cdt.insert_with_hint(final_pos, v0).map_err(|e| {
-                format!("Delaunay refinement failed to split encroached constraint edge: {e}")
-            })?;
+            let v = cdt
+                .insert_with_hint(final_pos, v0)
+                .map_err(|e| split_err(&e.to_string()))?;
             let mut edges = Vec::with_capacity(2);
             if let Some(e1) = cdt.get_edge_from_neighbors(v0, v) {
                 edges.push(e1.as_undirected().fix());
@@ -1214,9 +1288,7 @@ fn split_arrangement_constraint(
                 edges.push(e2.as_undirected().fix());
             }
             if edges.len() != 2 {
-                return Err(
-                    "Delaunay refinement failed to recover split constraint sub-edges".into(),
-                );
+                return Err(split_err("failed to recover split constraint sub-edges"));
             }
             (v, edges)
         }
@@ -1226,15 +1298,11 @@ fn split_arrangement_constraint(
                 Ok(v) => v,
                 Err(e) => {
                     let _ = cdt.try_add_constraint(v0, v1);
-                    return Err(format!(
-                        "Delaunay refinement failed to split encroached constraint edge: {e}"
-                    ));
+                    return Err(split_err(&e.to_string()));
                 }
             };
             if !cdt.can_add_constraint(v0, v) || !cdt.can_add_constraint(v, v1) {
-                return Err(
-                    "Delaunay refinement failed to restore split constraint sub-edges".into(),
-                );
+                return Err(split_err("failed to restore split constraint sub-edges"));
             }
             let mut edges = Vec::with_capacity(2);
             for de in cdt.try_add_constraint(v0, v) {
@@ -1244,9 +1312,7 @@ fn split_arrangement_constraint(
                 edges.push(de.as_undirected());
             }
             if edges.len() < 2 {
-                return Err(
-                    "Delaunay refinement failed to restore split constraint sub-edges".into(),
-                );
+                return Err(split_err("failed to restore split constraint sub-edges"));
             }
             (v, edges)
         }
@@ -1408,8 +1474,12 @@ impl<'a> MaterialFaceClassifier<'a> {
 /// outline (such as narrow V slits) or inside holes never drives refinement or receives Steiner
 /// vertices, while a material face whose circumcenter falls on or across a boundary edge still
 /// runs the encroachment check so encroached boundary constraints are split.
+#[allow(clippy::too_many_arguments)]
 fn refine_arrangement_material(
     cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    arrangement: &PlanarArrangement,
+    handle_to_arr: &BTreeMap<usize, usize>,
+    settings: &MeshingSettings,
     classifier: &mut MaterialFaceClassifier<'_>,
     max_area: f64,
     angle_limit: AngleLimit,
@@ -1446,6 +1516,9 @@ fn refine_arrangement_material(
         if let Some(seg) = forcibly_split_segments_buffer.pop() {
             if split_arrangement_constraint(
                 cdt,
+                arrangement,
+                handle_to_arr,
+                settings,
                 &mut encroached_segments,
                 &mut skinny_faces,
                 &mut constraint_edge_map,
@@ -1486,6 +1559,9 @@ fn refine_arrangement_material(
             if encroached {
                 let _ = split_arrangement_constraint(
                     cdt,
+                    arrangement,
+                    handle_to_arr,
+                    settings,
                     &mut encroached_segments,
                     &mut skinny_faces,
                     &mut constraint_edge_map,
@@ -1805,6 +1881,9 @@ fn triangulate_arrangement(
         let max_additional = settings.max_vertices.saturating_sub(cdt.num_vertices());
         let refinement_complete = refine_arrangement_material(
             &mut cdt,
+            arrangement,
+            &handle_to_arr,
+            settings,
             &mut classifier,
             max_area,
             AngleLimit::from_deg(settings.min_angle_degrees),

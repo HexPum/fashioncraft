@@ -445,16 +445,7 @@ pub fn line_from_polyline(id: String, points: &[DVec2]) -> Result<InternalLine, 
             }
             let (a, p, b) = (points[i - 1], points[i], points[i + 1]);
             if (p - a).angle_to(b - p).abs().to_degrees() < SMOOTH_TURN_DEGREES {
-                let mut t = (b - a) / 6.;
-                // Keep each handle within one third of the shorter adjacent chord so strongly
-                // uneven spacing (such as an extended offset line meeting the outline) cannot
-                // shoot backwards past an endpoint and bow outside the fabric.
-                let max_len = (p - a).length().min((b - p).length()) / 3.;
-                let len = t.length();
-                if len > max_len && len > 0. {
-                    t *= max_len / len;
-                }
-                t
+                (b - a) / 6.
             } else {
                 DVec2::ZERO
             }
@@ -523,8 +514,31 @@ pub fn line_from_polyline_inside(
                 }
             }
             if leaves_material {
-                line.tangents[i] = DVec2::ZERO;
-                line.tangents[i + 1] = DVec2::ZERO;
+                // First try clamping this span's handles to 1/3 of the shorter adjacent chord
+                // (for strongly uneven spacing such as an extended offset end); if that already
+                // matches or still bows outside the fabric, fall back to a straight chord.
+                let clamp_at = |idx: usize, tangents: &mut [DVec2]| -> bool {
+                    if idx == 0 || idx + 1 >= line.points.len() {
+                        return false;
+                    }
+                    let max_len = (line.points[idx] - line.points[idx - 1])
+                        .length()
+                        .min((line.points[idx + 1] - line.points[idx]).length())
+                        / 3.0;
+                    let len = tangents[idx].length();
+                    if len > max_len + 1e-15 && len > 0.0 {
+                        tangents[idx] *= max_len / len;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let c0 = clamp_at(i, &mut line.tangents);
+                let c1 = clamp_at(i + 1, &mut line.tangents);
+                if !c0 && !c1 {
+                    line.tangents[i] = DVec2::ZERO;
+                    line.tangents[i + 1] = DVec2::ZERO;
+                }
                 changed = true;
             }
         }
