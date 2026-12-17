@@ -115,8 +115,6 @@ fn orient_seg(a: DVec2, b: DVec2) -> (DVec2, DVec2) {
 }
 fn intersects(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
     let eps = 1e-12;
-    let (a, b) = orient_seg(a, b);
-    let (c, d) = orient_seg(c, d);
     if a.min(b).x > c.max(d).x + eps
         || c.min(d).x > a.max(b).x + eps
         || a.min(b).y > c.max(d).y + eps
@@ -216,7 +214,6 @@ fn aabb_overlaps(a_lo: DVec2, a_hi: DVec2, b_lo: DVec2, b_hi: DVec2, eps: f64) -
 }
 
 fn point_segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
-    let (a, b) = orient_seg(a, b);
     let d = b - a;
     let len_sq = d.length_squared();
     let t = if len_sq > 0.0 {
@@ -437,7 +434,7 @@ pub(crate) fn validate_and_arrange_raw(
         }
         for (l_idx, pts) in line_samples.iter().enumerate() {
             for w in pts.windows(2) {
-                all_segs.push((w[0], w[1]));
+                all_segs.push(orient_seg(w[0], w[1]));
                 all_tags.push(line_tag_start + l_idx);
             }
         }
