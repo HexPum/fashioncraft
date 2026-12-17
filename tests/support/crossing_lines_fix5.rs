@@ -114,13 +114,15 @@ fn fix5_b1_outer_contour_constraint_never_panics_and_names_edges() {
 
     // 4. Same contour with a disjoint interior line (enters LegacyDisjoint path, not boundary-only).
     let mut poly_with_line = poly.clone();
-    poly_with_line.lines.push(fashioncraft::garment::domain::InternalLine {
-        id: "L_inner".into(),
-        points: vec![DVec2::new(0.05, 0.14), DVec2::new(0.09, 0.18)],
-        tangents: vec![DVec2::ZERO; 2],
-        closed: false,
-        group: None,
-    });
+    poly_with_line
+        .lines
+        .push(fashioncraft::garment::domain::InternalLine {
+            id: "L_inner".into(),
+            points: vec![DVec2::new(0.05, 0.14), DVec2::new(0.09, 0.18)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
     match poly_with_line.build(&mat) {
         Ok(built) => {
             assert!(!built.mesh.triangles.is_empty());
@@ -244,7 +246,11 @@ mod b2_helpers {
     }
 
     fn canonical_bits(x: f64) -> u64 {
-        if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() }
+        if x == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            x.to_bits()
+        }
     }
 
     type CanonicalMesh = (
@@ -427,7 +433,10 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
     // Review B2 #2: sub-femtometre/femtometre 3-full-line crossing (1e-17..1e-15 m).
     {
         let c = DVec2::new(0.20, 0.15);
-        let k0 = sline("K0", vec![c - DVec2::new(0.05, 0.0), c + DVec2::new(0.05, 0.0)]);
+        let k0 = sline(
+            "K0",
+            vec![c - DVec2::new(0.05, 0.0), c + DVec2::new(0.05, 0.0)],
+        );
         let k1 = sline(
             "K1",
             vec![
@@ -454,7 +463,10 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
             0.40,
             0.30,
             vec![
-                sline("L1", vec![DVec2::new(0.10, 0.15), DVec2::new(0.12, 0.1507015)]),
+                sline(
+                    "L1",
+                    vec![DVec2::new(0.10, 0.15), DVec2::new(0.12, 0.1507015)],
+                ),
                 sline("L2", vec![DVec2::new(0.10, y2), DVec2::new(0.35, y2)]),
                 sline("L3", vec![DVec2::new(0.20, 0.05), DVec2::new(0.20, 0.25)]),
             ],
@@ -472,10 +484,22 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
             0.40,
             0.30,
             vec![
-                sline("L1", vec![DVec2::new(0.100000, 0.15), DVec2::new(0.0, 0.03)]),
-                sline("L2", vec![DVec2::new(0.100007, 0.15), DVec2::new(0.04, 0.27)]),
-                sline("L3", vec![DVec2::new(0.100015, 0.15), DVec2::new(0.28, 0.27)]),
-                sline("L4", vec![DVec2::new(0.100024, 0.15), DVec2::new(0.28, 0.03)]),
+                sline(
+                    "L1",
+                    vec![DVec2::new(0.100000, 0.15), DVec2::new(0.0, 0.03)],
+                ),
+                sline(
+                    "L2",
+                    vec![DVec2::new(0.100007, 0.15), DVec2::new(0.04, 0.27)],
+                ),
+                sline(
+                    "L3",
+                    vec![DVec2::new(0.100015, 0.15), DVec2::new(0.28, 0.27)],
+                ),
+                sline(
+                    "L4",
+                    vec![DVec2::new(0.100024, 0.15), DVec2::new(0.28, 0.03)],
+                ),
             ],
         );
         p.holes.push(cw_hole("h1", 0.31, 0.12, 0.36, 0.18));
@@ -519,10 +543,7 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
         assert_with_mirrors("H04a", &p3, size);
         let l4 = sline(
             "L4",
-            vec![
-                DVec2::new(0.05, 0.150000125),
-                DVec2::new(0.35, 0.150000125),
-            ],
+            vec![DVec2::new(0.05, 0.150000125), DVec2::new(0.35, 0.150000125)],
         );
         let p4 = rect(0.40, 0.30, vec![l1, l2, l3, l4]);
         assert_with_mirrors("H04b", &p4, size);
@@ -530,7 +551,10 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
 
     // H05a (60 deg) and H05b (~2.0 deg) in Arranged mode (with L_touch per H05 spec).
     {
-        let l_touch = sline("L_touch", vec![DVec2::new(0.0, 0.04), DVec2::new(0.08, 0.04)]);
+        let l_touch = sline(
+            "L_touch",
+            vec![DVec2::new(0.0, 0.04), DVec2::new(0.08, 0.04)],
+        );
         let p5a = rect(
             0.40,
             0.30,
@@ -573,9 +597,18 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
             0.40,
             0.30,
             vec![
-                sline("L1", vec![DVec2::new(0.03, 0.15 - dy), DVec2::new(0.27, 0.15 + dy)]),
-                sline("L2", vec![DVec2::new(0.03, 0.15 + dy), DVec2::new(0.27, 0.15 - dy)]),
-                sline("L3", vec![DVec2::new(0.150013, 0.15), DVec2::new(0.40, 0.15)]),
+                sline(
+                    "L1",
+                    vec![DVec2::new(0.03, 0.15 - dy), DVec2::new(0.27, 0.15 + dy)],
+                ),
+                sline(
+                    "L2",
+                    vec![DVec2::new(0.03, 0.15 + dy), DVec2::new(0.27, 0.15 - dy)],
+                ),
+                sline(
+                    "L3",
+                    vec![DVec2::new(0.150013, 0.15), DVec2::new(0.40, 0.15)],
+                ),
             ],
         );
         let (ok, _) = assert_with_mirrors("H06a", &p6a, size);
@@ -594,7 +627,10 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
                         DVec2::new(0.30, 0.15 - dy_v),
                     ],
                 ),
-                sline("Lt", vec![DVec2::new(0.150013, 0.15), DVec2::new(0.40, 0.15)]),
+                sline(
+                    "Lt",
+                    vec![DVec2::new(0.150013, 0.15), DVec2::new(0.40, 0.15)],
+                ),
             ],
         );
         let (ok, _) = assert_with_mirrors("H06b", &p6b, size);
@@ -608,7 +644,10 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
             0.30,
             vec![
                 sline("L_car", vec![DVec2::new(0.0, 0.15), DVec2::new(0.40, 0.15)]),
-                sline("La", vec![DVec2::new(0.20, 0.150008), DVec2::new(0.12, 0.27)]),
+                sline(
+                    "La",
+                    vec![DVec2::new(0.20, 0.150008), DVec2::new(0.12, 0.27)],
+                ),
                 sline(
                     "Lb",
                     vec![DVec2::new(0.20000008, 0.149992), DVec2::new(0.20, 0.03)],
@@ -630,7 +669,10 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
             0.30,
             vec![
                 sline("L1", vec![DVec2::new(0.0, 0.15), DVec2::new(0.25, 0.15)]),
-                sline("L2", vec![DVec2::new(0.15, 0.150006), DVec2::new(0.40, 0.150006)]),
+                sline(
+                    "L2",
+                    vec![DVec2::new(0.15, 0.150006), DVec2::new(0.40, 0.150006)],
+                ),
             ],
         );
         let (ok, _) = assert_with_mirrors("H08a", &p8a, size);
@@ -840,8 +882,14 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
                         DVec2::new(0.140004, 0.20),
                     ],
                 ),
-                sline("L3", vec![DVec2::new(0.220009, 0.14), DVec2::new(0.36, 0.14)]),
-                sline("L4", vec![DVec2::new(0.220004, 0.04), DVec2::new(0.26, 0.26)]),
+                sline(
+                    "L3",
+                    vec![DVec2::new(0.220009, 0.14), DVec2::new(0.36, 0.14)],
+                ),
+                sline(
+                    "L4",
+                    vec![DVec2::new(0.220004, 0.04), DVec2::new(0.26, 0.26)],
+                ),
             ],
         );
         p15.holes.push(cw_hole("h1", 0.26, 0.06, 0.33, 0.13));
@@ -853,9 +901,8 @@ fn fix5_b2_review_reproducers_and_hostile_h01_to_h15() {
 #[test]
 fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
     use fashioncraft::authoring::{
-        self,
+        self, Command, ConstructionRef, History, PointConstruction, SpreadSide,
         arrange2d::{AlignMode, SegmentEnd},
-        Command, ConstructionRef, History, PointConstruction, SpreadSide,
     };
     use fashioncraft::garment::{
         curves,
@@ -946,11 +993,23 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
         let top_pts = poly.edge_points(2).unwrap();
         let top_touch = curves::arclength_point(&top_pts, 0.45);
         poly.lines = vec![
-            sline("L_int_str", vec![DVec2::new(0.18, 0.0), DVec2::new(0.18, 0.14)], false),
-            sline("L_near_corner", vec![DVec2::new(0.40, 0.001), DVec2::new(0.26, 0.08)], false),
+            sline(
+                "L_int_str",
+                vec![DVec2::new(0.18, 0.0), DVec2::new(0.18, 0.14)],
+                false,
+            ),
+            sline(
+                "L_near_corner",
+                vec![DVec2::new(0.40, 0.001), DVec2::new(0.26, 0.08)],
+                false,
+            ),
             sline(
                 "L_at_corner",
-                vec![DVec2::new(0.40, 0.30), DVec2::new(0.30, 0.22), DVec2::new(0.24, 0.16)],
+                vec![
+                    DVec2::new(0.40, 0.30),
+                    DVec2::new(0.30, 0.22),
+                    DVec2::new(0.24, 0.16),
+                ],
                 false,
             ),
             sline(
@@ -968,7 +1027,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
                 ],
                 true,
             ),
-            sline("L_ctrl_interior", vec![DVec2::new(0.12, 0.10), DVec2::new(0.22, 0.10)], false),
+            sline(
+                "L_ctrl_interior",
+                vec![DVec2::new(0.12, 0.10), DVec2::new(0.22, 0.10)],
+                false,
+            ),
         ];
         make_template_with_poly(poly)
     };
@@ -991,8 +1054,16 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             curves: BTreeMap::new(),
             holes: vec![],
             lines: vec![
-                sline("L_unmoved_c3", vec![DVec2::new(0.07, 0.2309), DVec2::new(0.15, 0.10)], false),
-                sline("L_moved_c2", vec![DVec2::new(0.3709, 0.29), DVec2::new(0.25, 0.10)], false),
+                sline(
+                    "L_unmoved_c3",
+                    vec![DVec2::new(0.07, 0.2309), DVec2::new(0.15, 0.10)],
+                    false,
+                ),
+                sline(
+                    "L_moved_c2",
+                    vec![DVec2::new(0.3709, 0.29), DVec2::new(0.25, 0.10)],
+                    false,
+                ),
             ],
             target_lengths: BTreeMap::new(),
             seam_allowances: BTreeMap::new(),
@@ -1002,34 +1073,35 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
         make_template_with_poly(poly)
     };
 
-    let assert_all_touches_preserved = |label: &str, before: &PolygonPattern, after: &PolygonPattern| {
-        for lb in &before.lines {
-            for (pi, &pt) in lb.points.iter().enumerate() {
-                if min_outer_gap(before, pt) <= 1e-9 {
-                    let la = after
-                        .lines
-                        .iter()
-                        .find(|l| l.id == lb.id)
-                        .unwrap_or_else(|| panic!("{label}: line '{}' disappeared", lb.id));
-                    let new_pt = if pi == 0 {
-                        la.points[0]
-                    } else if !lb.closed && pi + 1 == lb.points.len() {
-                        *la.points.last().unwrap()
-                    } else if pi < la.points.len() {
-                        la.points[pi]
-                    } else {
-                        continue;
-                    };
-                    let gap = min_outer_gap(after, new_pt);
-                    assert!(
-                        gap <= 1e-9,
-                        "{label}: touching anchor {}[{pi}] detached to {gap:.3e} m (> 1e-9 m)",
-                        lb.id
-                    );
+    let assert_all_touches_preserved =
+        |label: &str, before: &PolygonPattern, after: &PolygonPattern| {
+            for lb in &before.lines {
+                for (pi, &pt) in lb.points.iter().enumerate() {
+                    if min_outer_gap(before, pt) <= 1e-9 {
+                        let la = after
+                            .lines
+                            .iter()
+                            .find(|l| l.id == lb.id)
+                            .unwrap_or_else(|| panic!("{label}: line '{}' disappeared", lb.id));
+                        let new_pt = if pi == 0 {
+                            la.points[0]
+                        } else if !lb.closed && pi + 1 == lb.points.len() {
+                            *la.points.last().unwrap()
+                        } else if pi < la.points.len() {
+                            la.points[pi]
+                        } else {
+                            continue;
+                        };
+                        let gap = min_outer_gap(after, new_pt);
+                        assert!(
+                            gap <= 1e-9,
+                            "{label}: touching anchor {}[{pi}] detached to {gap:.3e} m (> 1e-9 m)",
+                            lb.id
+                        );
+                    }
                 }
             }
-        }
-    };
+        };
 
     // --- 1. H17: Command::TransformPointGroups ---
     {
@@ -1040,7 +1112,12 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             ("H17a", DVec2::new(0.0, 0.15), 0.0, DVec2::new(1.15, 1.05)),
             ("H17b", DVec2::new(0.20, 0.15), 8.0, DVec2::new(1.15, 1.10)),
             ("M1_rot_neg", DVec2::new(0.20, 0.15), -8.0, DVec2::ONE),
-            ("M1_scale_down", DVec2::new(0.20, 0.15), 0.0, DVec2::new(0.88, 0.88)),
+            (
+                "M1_scale_down",
+                DVec2::new(0.20, 0.15),
+                0.0,
+                DVec2::new(0.88, 0.88),
+            ),
         ] {
             match authoring::apply(
                 &rich,
@@ -1148,11 +1225,19 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             let pid = t.panels[0].id.clone();
             let mut poly = t.panels[0].polygon.clone().unwrap();
             let top = poly.edges[0].clone();
-            poly.curves
-                .insert(top.clone(), [DVec2::new(0.12, bow_y), DVec2::new(0.28, bow_y)]);
-            t = authoring::apply(&t, Command::Shape { panel: pid.clone(), polygon: poly })
-                .unwrap()
-                .template;
+            poly.curves.insert(
+                top.clone(),
+                [DVec2::new(0.12, bow_y), DVec2::new(0.28, bow_y)],
+            );
+            t = authoring::apply(
+                &t,
+                Command::Shape {
+                    panel: pid.clone(),
+                    polygon: poly,
+                },
+            )
+            .unwrap()
+            .template;
             let len = authoring::edge_length(t.panels[0].polygon.as_ref().unwrap(), &top).unwrap();
             t = authoring::apply(
                 &t,
@@ -1208,7 +1293,13 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
                 DVec2::new(0.40, 0.30),
                 DVec2::new(0.0, 0.30),
             ],
-            edges: vec!["e1".into(), "e2".into(), "right".into(), "top".into(), "left".into()],
+            edges: vec![
+                "e1".into(),
+                "e2".into(),
+                "right".into(),
+                "top".into(),
+                "left".into(),
+            ],
             subdivisions: 0,
             meshing: Some(MeshingSettings::default()),
             curves: BTreeMap::from([(
@@ -1217,9 +1308,21 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             )]),
             holes: vec![],
             lines: vec![
-                sline("L_reflex", vec![DVec2::new(0.20, 0.006), DVec2::new(0.20, 0.18)], false),
-                sline("L_mid_e1", vec![DVec2::new(0.10, 0.003), DVec2::new(0.10, 0.18)], false),
-                sline("L_ctrl_far", vec![DVec2::new(0.28, 0.12), DVec2::new(0.35, 0.18)], false),
+                sline(
+                    "L_reflex",
+                    vec![DVec2::new(0.20, 0.006), DVec2::new(0.20, 0.18)],
+                    false,
+                ),
+                sline(
+                    "L_mid_e1",
+                    vec![DVec2::new(0.10, 0.003), DVec2::new(0.10, 0.18)],
+                    false,
+                ),
+                sline(
+                    "L_ctrl_far",
+                    vec![DVec2::new(0.28, 0.12), DVec2::new(0.35, 0.18)],
+                    false,
+                ),
             ],
             target_lengths: BTreeMap::new(),
             seam_allowances: BTreeMap::new(),
@@ -1266,8 +1369,14 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             subdivisions: 0,
             meshing: Some(MeshingSettings::default()),
             curves: BTreeMap::from([
-                ("top_a".into(), [DVec2::new(0.34, 0.31), DVec2::new(0.27, 0.34)]),
-                ("top_b".into(), [DVec2::new(0.13, 0.34), DVec2::new(0.06, 0.31)]),
+                (
+                    "top_a".into(),
+                    [DVec2::new(0.34, 0.31), DVec2::new(0.27, 0.34)],
+                ),
+                (
+                    "top_b".into(),
+                    [DVec2::new(0.13, 0.34), DVec2::new(0.06, 0.31)],
+                ),
             ]),
             holes: vec![],
             lines: vec![],
@@ -1296,7 +1405,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
                 closed: false,
                 group: None,
             },
-            sline("L_ctrl_str", vec![DVec2::new(0.28, 0.06), DVec2::new(0.34, 0.12)], false),
+            sline(
+                "L_ctrl_str",
+                vec![DVec2::new(0.28, 0.06), DVec2::new(0.34, 0.12)],
+                false,
+            ),
         ];
         let t20 = make_template_with_poly(poly20);
         let pid20 = t20.panels[0].id.clone();
@@ -1354,7 +1467,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             },
         )
         .expect("H21a Dimensions must succeed");
-        assert_all_touches_preserved("H21a", before21a, ed21a.template.panels[0].polygon.as_ref().unwrap());
+        assert_all_touches_preserved(
+            "H21a",
+            before21a,
+            ed21a.template.panels[0].polygon.as_ref().unwrap(),
+        );
 
         let poly21b = PolygonPattern {
             points: vec![
@@ -1431,8 +1548,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
         {
             let pa = t.panels[0].polygon.as_mut().unwrap();
             pa.edges = vec!["bottom".into(), "right".into(), "top".into(), "left".into()];
-            pa.lines
-                .push(sline("La_touch", vec![DVec2::new(0.0, 0.50), DVec2::new(0.20, 0.50)], false));
+            pa.lines.push(sline(
+                "La_touch",
+                vec![DVec2::new(0.0, 0.50), DVec2::new(0.20, 0.50)],
+                false,
+            ));
         }
 
         t = authoring::apply(
@@ -1459,8 +1579,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
         {
             let pb = t.panels[1].polygon.as_mut().unwrap();
             pb.edges = vec!["bottom".into(), "right".into(), "top".into(), "left".into()];
-            pb.lines
-                .push(sline("Lb_corner", vec![DVec2::ZERO, DVec2::new(0.20, 0.20)], false));
+            pb.lines.push(sline(
+                "Lb_corner",
+                vec![DVec2::ZERO, DVec2::new(0.20, 0.20)],
+                false,
+            ));
         }
         t.seams.push(SeamSpec {
             id: "s_merge".into(),
@@ -1485,8 +1608,13 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             stiffness: DEFAULT_SEAM_STIFFNESS,
             allow_ease: false,
         });
-        let ed22 = authoring::apply(&t, Command::MergeAlongSeam { seam: "s_merge".into() })
-            .expect("H22 MergeAlongSeam must succeed");
+        let ed22 = authoring::apply(
+            &t,
+            Command::MergeAlongSeam {
+                seam: "s_merge".into(),
+            },
+        )
+        .expect("H22 MergeAlongSeam must succeed");
         let merged = ed22.template.panels[0].polygon.as_ref().unwrap();
         let lb = merged
             .lines
@@ -1513,7 +1641,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             },
         )
         .expect("H24 RunScript must re-attach or refuse cleanly");
-        assert_all_touches_preserved("H24", before, ed24.template.panels[0].polygon.as_ref().unwrap());
+        assert_all_touches_preserved(
+            "H24",
+            before,
+            ed24.template.panels[0].polygon.as_ref().unwrap(),
+        );
     }
 
     // --- 8. H25 (Boolean) & H26 (DartCutSew) name internal lines on refusal ---
@@ -1588,11 +1720,16 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
                 .to_bits(),
         );
         let check_c3 = |label: &str, cmd: Command| {
-            let ed = authoring::apply(&trap, cmd)
-                .unwrap_or_else(|e| panic!("{label} failed: {e}"));
+            let ed = authoring::apply(&trap, cmd).unwrap_or_else(|e| panic!("{label} failed: {e}"));
             let after = ed.template.panels[0].polygon.as_ref().unwrap();
-            let got = (after.lines[0].points[0].x.to_bits(), after.lines[0].points[0].y.to_bits());
-            assert_eq!(got, c3_bits, "{label}: unmoved corner L_unmoved_c3[0] mutated");
+            let got = (
+                after.lines[0].points[0].x.to_bits(),
+                after.lines[0].points[0].y.to_bits(),
+            );
+            assert_eq!(
+                got, c3_bits,
+                "{label}: unmoved corner L_unmoved_c3[0] mutated"
+            );
             assert!(min_outer_gap(after, after.lines[1].points[0]) <= 1e-9);
         };
         check_c3(
@@ -1687,7 +1824,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             },
         ) {
             Ok(ed) => {
-                assert_all_touches_preserved("H33c", before, ed.template.panels[0].polygon.as_ref().unwrap());
+                assert_all_touches_preserved(
+                    "H33c",
+                    before,
+                    ed.template.panels[0].polygon.as_ref().unwrap(),
+                );
             }
             Err(msg) => {
                 assert!(
@@ -1759,7 +1900,8 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             vec![DVec2::new(0.252, 0.10), DVec2::new(0.252, 0.29)],
             false,
         ));
-        let ext_hit = fashioncraft::garment::lines2d::extended_end(&base36, "L_ext", false).unwrap();
+        let ext_hit =
+            fashioncraft::garment::lines2d::extended_end(&base36, "L_ext", false).unwrap();
         let top_pts36 = base36.edge_points(2).unwrap();
         let mut at_m36 = 0.0;
         let mut best_d36 = f64::INFINITY;
@@ -1805,7 +1947,13 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
                 DVec2::new(0.40, 0.30),
                 DVec2::new(0.0, 0.30),
             ],
-            edges: vec!["e1".into(), "e2".into(), "right".into(), "top".into(), "left".into()],
+            edges: vec![
+                "e1".into(),
+                "e2".into(),
+                "right".into(),
+                "top".into(),
+                "left".into(),
+            ],
             subdivisions: 0,
             meshing: Some(MeshingSettings::default()),
             curves: BTreeMap::new(),
@@ -1824,9 +1972,15 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
         };
         let t37 = make_template_with_poly(poly37);
         let pid37 = t37.panels[0].id.clone();
-        let err37 = authoring::apply(&t37, Command::RemovePoint { panel: pid37, point: 1 })
-            .err()
-            .expect("H37 RemovePoint must refuse detaching curved L_arch_touch");
+        let err37 = authoring::apply(
+            &t37,
+            Command::RemovePoint {
+                panel: pid37,
+                point: 1,
+            },
+        )
+        .err()
+        .expect("H37 RemovePoint must refuse detaching curved L_arch_touch");
         assert!(
             err37.contains("L_arch_touch"),
             "H37 RemovePoint refusal must name L_arch_touch, got: {err37}"
@@ -1943,13 +2097,19 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             },
         )
         .unwrap();
-        assert_eq!(ed42.garment.junction_vertices.len(), 1, "H42 Command::Mirror keeps junction");
+        assert_eq!(
+            ed42.garment.junction_vertices.len(),
+            1,
+            "H42 Command::Mirror keeps junction"
+        );
 
         // H43a & H43b: Command::LinkedMirror + TransformPointGroups
         let mut poly43 = poly_slant;
-        poly43
-            .lines
-            .push(sline("L_right", vec![DVec2::new(0.37, 0.18), DVec2::new(0.22, 0.18)], false));
+        poly43.lines.push(sline(
+            "L_right",
+            vec![DVec2::new(0.37, 0.18), DVec2::new(0.22, 0.18)],
+            false,
+        ));
         let t43 = make_template_with_poly(poly43);
         let pid43 = t43.panels[0].id.clone();
         let ed43a = authoring::apply(
@@ -2001,7 +2161,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             },
         )
         .unwrap();
-        assert_all_touches_preserved("H38_false", before, ed_str.template.panels[0].polygon.as_ref().unwrap());
+        assert_all_touches_preserved(
+            "H38_false",
+            before,
+            ed_str.template.panels[0].polygon.as_ref().unwrap(),
+        );
         let ed_crv = authoring::apply(
             &rich,
             Command::CurvePoint {
@@ -2011,7 +2175,11 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             },
         )
         .unwrap();
-        assert_all_touches_preserved("H38_true", before, ed_crv.template.panels[0].polygon.as_ref().unwrap());
+        assert_all_touches_preserved(
+            "H38_true",
+            before,
+            ed_crv.template.panels[0].polygon.as_ref().unwrap(),
+        );
 
         // H44: Unfold across slanted fold edge
         let mut p44 = PolygonPattern {
@@ -2040,10 +2208,17 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
             sline("L_curv", vec![r_mid, DVec2::new(0.28, 0.15)], false),
             sline(
                 "L_bot",
-                vec![DVec2::new(0.08, 0.0).lerp(DVec2::new(0.38, 0.0), 0.37), DVec2::new(0.22, 0.12)],
+                vec![
+                    DVec2::new(0.08, 0.0).lerp(DVec2::new(0.38, 0.0), 0.37),
+                    DVec2::new(0.22, 0.12),
+                ],
                 false,
             ),
-            sline("L_fold_c", vec![DVec2::new(0.20, 0.30), DVec2::new(0.26, 0.20)], false),
+            sline(
+                "L_fold_c",
+                vec![DVec2::new(0.20, 0.30), DVec2::new(0.26, 0.20)],
+                false,
+            ),
         ];
         let t44 = make_template_with_poly(p44);
         let pid44 = t44.panels[0].id.clone();
@@ -2081,9 +2256,17 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
         };
         let r_pt = curves::arclength_point(&p45.edge_points(1).unwrap(), 0.45);
         p45.lines = vec![
-            sline("L_cut", vec![DVec2::new(0.20, 0.0), DVec2::new(0.20, 0.30)], false),
+            sline(
+                "L_cut",
+                vec![DVec2::new(0.20, 0.0), DVec2::new(0.20, 0.30)],
+                false,
+            ),
             sline("L_right_curv", vec![r_pt, DVec2::new(0.28, 0.15)], false),
-            sline("L_left_str", vec![DVec2::new(0.0, 0.11), DVec2::new(0.12, 0.15)], false),
+            sline(
+                "L_left_str",
+                vec![DVec2::new(0.0, 0.11), DVec2::new(0.12, 0.15)],
+                false,
+            ),
             sline(
                 "S_box",
                 vec![
@@ -2175,7 +2358,8 @@ fn fix5_m1_and_l3_shared_reattachment_and_hostile_commands() {
         .unwrap();
         hist.record_named(cur, "SetLength");
         cur = ed1.template;
-        let top_len = authoring::edge_length(cur.panels[0].polygon.as_ref().unwrap(), "top").unwrap();
+        let top_len =
+            authoring::edge_length(cur.panels[0].polygon.as_ref().unwrap(), "top").unwrap();
         let ed2 = authoring::apply(
             &cur,
             Command::SplitBoundary {
@@ -2291,13 +2475,18 @@ fn fix5_m2_split_boundary_and_cut_and_extend_keep_line_springs() {
         .template;
         let pid = t.panels[0].id.clone();
         let edge = t.panels[0].polygon.as_ref().unwrap().edges[0].clone();
-        t.panels[0].polygon.as_mut().unwrap().lines.push(InternalLine {
-            id: "line_1".into(),
-            points: vec![DVec2::new(0.20, 0.05), DVec2::new(0.20, 0.25)],
-            tangents: vec![DVec2::ZERO; 2],
-            closed: false,
-            group: None,
-        });
+        t.panels[0]
+            .polygon
+            .as_mut()
+            .unwrap()
+            .lines
+            .push(InternalLine {
+                id: "line_1".into(),
+                points: vec![DVec2::new(0.20, 0.05), DVec2::new(0.20, 0.25)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
         let spring = LineSpring {
             panel: pid.clone(),
             line: edge.clone(),

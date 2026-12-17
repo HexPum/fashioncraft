@@ -354,7 +354,7 @@ pub fn offset_lines_with_inset(
                 .zip(&normals)
                 .map(|(p, n)| *p + *n * d)
                 .collect();
-            let middle = cumulative(&moved).last().unwrap() * 0.5;
+            let middle = cumulative(&moved).last().copied().unwrap_or(0.0) * 0.5;
             fit_to_material(polygon, &moved, middle, extend, end_inset_m)
         })
         .collect()

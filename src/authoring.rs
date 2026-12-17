@@ -2255,7 +2255,9 @@ fn normalize_with_shift(panel: &mut Panel) -> DVec2 {
 fn resize_rectangle(panel: &mut Panel, width: f64, height: f64) -> Result<(), String> {
     const TOL: f64 = 1e-9;
     let touches = match panel.polygon.as_ref() {
-        Some(poly) if !poly.lines.is_empty() => shapes::capture_outline_touches(poly, |_| true, true)?,
+        Some(poly) if !poly.lines.is_empty() => {
+            shapes::capture_outline_touches(poly, |_| true, true)?
+        }
         _ => Vec::new(),
     };
     let polygon = panel
@@ -2421,7 +2423,10 @@ fn validate_panel_lines_named(
             &samples[..]
         };
         if let Err(e) = crate::garment::domain::simple(check_pts, line.closed) {
-            return Err(format!("Boundary edit breaks internal line '{}': {e}", line.id));
+            return Err(format!(
+                "Boundary edit breaks internal line '{}': {e}",
+                line.id
+            ));
         }
     }
     if !touched_lines.is_empty()
@@ -2459,7 +2464,12 @@ fn reattach_edited_edges(
     attachments: &[shapes::EdgeTouchAttachment],
     skip_point: impl Fn(&str, usize) -> bool,
 ) -> Result<(), String> {
-    reattach_edited_edges_with_map(after, attachments, |e, f| Some((e.to_string(), f)), skip_point)
+    reattach_edited_edges_with_map(
+        after,
+        attachments,
+        |e, f| Some((e.to_string(), f)),
+        skip_point,
+    )
 }
 
 /// Shared outline-level re-attachment gateway for commands that delete/merge outer edges or
@@ -2528,7 +2538,10 @@ fn remap_anchors_raw(
         return Err("Point index out of range".into());
     }
     let before: Vec<DVec2> = {
-        let polygon = panel.polygon.as_ref().ok_or("This panel has no editable contour")?;
+        let polygon = panel
+            .polygon
+            .as_ref()
+            .ok_or("This panel has no editable contour")?;
         unique.iter().map(|index| polygon.points[*index]).collect()
     };
     let after: Vec<DVec2> = before.iter().map(|point| map(*point)).collect();
@@ -2571,7 +2584,10 @@ fn remap_anchors(
         return Err("Point index out of range".into());
     }
     let attachments = {
-        let polygon = panel.polygon.as_ref().ok_or("This panel has no editable contour")?;
+        let polygon = panel
+            .polygon
+            .as_ref()
+            .ok_or("This panel has no editable contour")?;
         let mut changed_edges = std::collections::BTreeSet::new();
         for &index in &unique {
             changed_edges.insert(polygon.edges[index].clone());
@@ -3389,20 +3405,23 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             for p in &mut new.panels {
                 let old_panel = source.panels.iter().find(|old| old.id == p.id);
                 let changed = old_panel.is_none_or(|old| {
-                    serde_json::to_value(&old.polygon).ok()
-                        != serde_json::to_value(&p.polygon).ok()
+                    serde_json::to_value(&old.polygon).ok() != serde_json::to_value(&p.polygon).ok()
                 });
                 if changed && p.polygon.is_some() {
                     // If the script modified an existing panel's outline without moving a line
                     // endpoint that previously touched that outline, re-attach it through the
                     // shared helper (or refuse naming the line).
-                    let script_att: Vec<shapes::EdgeTouchAttachment> = if let (Some(old_poly), Some(new_poly)) = (
+                    let script_att: Vec<shapes::EdgeTouchAttachment> = if let (
+                        Some(old_poly),
+                        Some(new_poly),
+                    ) = (
                         old_panel.and_then(|op| op.polygon.as_ref()),
                         p.polygon.as_ref(),
                     ) {
                         if old_poly.points != new_poly.points || old_poly.curves != new_poly.curves
                         {
-                            let old_atts = shapes::capture_edge_attachments(old_poly, |_| true, true)?;
+                            let old_atts =
+                                shapes::capture_edge_attachments(old_poly, |_| true, true)?;
                             let new_outer = new_poly.outer_points().ok();
                             let mut closed_new = new_outer.clone().unwrap_or_default();
                             if let Some(&first) = closed_new.first() {
@@ -3410,10 +3429,14 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                             }
                             let mut to_fix = Vec::new();
                             for att in old_atts {
-                                let Some(old_line) = old_poly.lines.iter().find(|l| l.id == att.line_id) else {
+                                let Some(old_line) =
+                                    old_poly.lines.iter().find(|l| l.id == att.line_id)
+                                else {
                                     continue;
                                 };
-                                let Some(new_line) = new_poly.lines.iter().find(|l| l.id == att.line_id) else {
+                                let Some(new_line) =
+                                    new_poly.lines.iter().find(|l| l.id == att.line_id)
+                                else {
                                     continue;
                                 };
                                 if let (Some(&old_q), Some(&new_q)) = (
@@ -5062,7 +5085,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 let k = index_of(&template, &panel)?;
                 let p = &mut template.panels[k];
                 let (i, j) = edge_of(p, &edge)?;
-                let poly = p.polygon.as_mut().expect("checked by edge_of");
+                let poly = p
+                    .polygon
+                    .as_mut()
+                    .ok_or("This panel has no editable contour")?;
                 let att = shapes::capture_edge_attachments(poly, |e| e == edge, false)?;
                 let (a, b) = (poly.points[i], poly.points[j]);
                 let controls = poly
@@ -5079,7 +5105,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 let k = index_of(&template, &panel)?;
                 let p = &mut template.panels[k];
                 let (i, j) = edge_of(p, &edge)?;
-                let poly = p.polygon.as_ref().expect("checked by edge_of");
+                let poly = p
+                    .polygon
+                    .as_ref()
+                    .ok_or("This panel has no editable contour")?;
                 let n = poly.points.len();
                 let (a, b) = (poly.points[i], poly.points[j]);
                 let middle = (a + b) * 0.5;
@@ -5341,8 +5370,11 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                             .into(),
                     );
                 }
-                let mut names: Vec<String> =
-                    polygon.lines.iter().map(|l| format!("'{}'", l.id)).collect();
+                let mut names: Vec<String> = polygon
+                    .lines
+                    .iter()
+                    .map(|l| format!("'{}'", l.id))
+                    .collect();
                 names.sort();
                 return Err(format!(
                     "Darts on existing holes/internal lines need topology-aware migration ({})",
@@ -5655,7 +5687,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 .find(|p| p.id == panel)
                 .ok_or("Panel not found")?;
             {
-                let polygon = p.polygon.as_mut().expect("cloned above");
+                let polygon = p
+                    .polygon
+                    .as_mut()
+                    .ok_or("This panel has no editable contour")?;
                 polygon.points.remove(point);
                 // The outgoing name disappears with its point; the incoming name
                 // becomes the rejoined boundary.
@@ -5870,16 +5905,29 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 p.polygon.as_mut().unwrap().target_lengths.remove(&edge);
                 selected = Some(panel);
             } else {
-                let count = p.polygon.as_ref().unwrap().points.len();
-                let end = (index + 1) % count;
-                let next_edge = p.polygon.as_ref().unwrap().edges[end].clone();
-                let target_att = shapes::capture_edge_attachments(
-                    p.polygon.as_ref().unwrap(),
-                    |e| e == edge || e == next_edge,
-                    true,
-                )?;
-                let fixed = p.polygon.as_ref().unwrap().points[index];
-                let before_end = p.polygon.as_ref().unwrap().points[end];
+                let (count, end, next_edge, target_att, fixed, before_end) = {
+                    let polygon = p
+                        .polygon
+                        .as_ref()
+                        .ok_or("This panel has no editable contour")?;
+                    let count = polygon.points.len();
+                    let end = (index + 1) % count;
+                    let next_edge = polygon.edges[end].clone();
+                    let target_att = shapes::capture_edge_attachments(
+                        polygon,
+                        |e| e == edge || e == next_edge,
+                        true,
+                    )?;
+                    (
+                        count,
+                        end,
+                        next_edge,
+                        target_att,
+                        polygon.points[index],
+                        polygon.points[end],
+                    )
+                };
+                let _ = (count, &next_edge);
                 for _ in 0..4 {
                     let current = edge_length(p.polygon.as_ref().unwrap(), &edge)?;
                     if current <= 0. {
@@ -6859,7 +6907,10 @@ fn apply_split_boundary(
         Vec::new()
     };
     let (new_index, name, current, left_len, right_len, parameter, curved, moved_notches) = {
-        let polygon = p.polygon.as_mut().expect("cloned above");
+        let polygon = p
+            .polygon
+            .as_mut()
+            .ok_or("This panel has no editable contour")?;
         let index = polygon
             .edges
             .iter()
@@ -6978,7 +7029,10 @@ fn apply_split_boundary(
     normalize(p);
     let mut extended_skip: Option<(&str, usize)> = None;
     if let Some((line, at_start, _)) = extend_line {
-        let polygon = p.polygon.as_mut().expect("cloned above");
+        let polygon = p
+            .polygon
+            .as_mut()
+            .ok_or("This panel has no editable contour")?;
         let p_split = polygon.points[new_index];
         let l = polygon
             .lines

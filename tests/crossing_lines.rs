@@ -600,6 +600,13 @@ fn historical_fixtures_mesh_bit_identically() {
             "2e86a0b57d70121b60e711646c376fee37381dd4f5079e328f70f26dc657f18e",
             "b9ac8581dd45a9f6",
         ),
+        (
+            "synthetic:micro-v-notch",
+            "2aa84778ad0d254e37c1dca6053225a571123490638dd6e5a07fa327a19a152c",
+            "d64363c80d1a0ae808ecf2bda3d5be4cbf72f29e1b89d241f5fb6a68580c0338",
+            "dfafdb766a5adea1e4be617feaab0afaa8c614527e782780b8cb7a0753529058",
+            "8d6b3dc2f084b9db",
+        ),
     ];
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -856,10 +863,47 @@ fn historical_fixtures_mesh_bit_identically() {
         check_fixture(label.to_string(), &template, true);
     }
 
+    // Synthetic 1.1 µm-leg 48.45° V-notch fixture (kept inside this single Linux-gated EXPECTED
+    // table rather than scattering per-platform hashes across other tests).
+    let micro_v_notch = PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.3, 0.0),
+            DVec2::new(0.3, 0.3),
+            DVec2::new(0.15000045, 0.3),
+            DVec2::new(0.15, 0.2999990),
+            DVec2::new(0.14999955, 0.3),
+            DVec2::new(0.0, 0.3),
+        ],
+        edges: vec![
+            "bottom".into(),
+            "right".into(),
+            "top_r".into(),
+            "notch_r".into(),
+            "notch_l".into(),
+            "top_l".into(),
+            "left".into(),
+        ],
+        subdivisions: 0,
+        meshing: Some(MeshingSettings::default()),
+        curves: BTreeMap::new(),
+        holes: vec![],
+        lines: vec![],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+    check_fixture(
+        "synthetic:micro-v-notch".to_string(),
+        &single_panel_template(micro_v_notch, 0.2),
+        false,
+    );
+
     assert_eq!(
         actual.len(),
-        52,
-        "expected 49 historical + 3 LegacyDisjointWithFallback near-miss fixtures"
+        53,
+        "expected 49 historical + 3 LegacyDisjointWithFallback near-miss + 1 micro-v-notch fixtures"
     );
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2885,30 +2929,8 @@ fn micro_v_notch_outline_builds_identically_and_real_double_backs_stay_rejected(
 
     let template = single_panel_template(v_notch, 0.2);
     let compiled = template.compile().unwrap();
-    let (uv_h, tri_h, bnd_h, sig) = fixture_hashes(&template, &compiled);
-
-    // Recorded SHA-256 hashes from base commit `71da698` on Linux x86-64 (gated to Linux x86-64
-    // because libm 1-ULP differences across OS/arch toolchains can alter triangulation bits).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        assert_eq!(compiled.mesh.uv.len(), 405);
-        assert_eq!(compiled.mesh.triangles.len(), 704);
-        assert_eq!(
-            uv_h,
-            "2aa84778ad0d254e37c1dca6053225a571123490638dd6e5a07fa327a19a152c"
-        );
-        assert_eq!(
-            tri_h,
-            "d64363c80d1a0ae808ecf2bda3d5be4cbf72f29e1b89d241f5fb6a68580c0338"
-        );
-        assert_eq!(
-            bnd_h,
-            "dfafdb766a5adea1e4be617feaab0afaa8c614527e782780b8cb7a0753529058"
-        );
-        assert_eq!(sig, "8d6b3dc2f084b9db");
-    }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let _ = (uv_h, tri_h, bnd_h, sig);
+    assert_eq!(compiled.mesh.uv.len(), built.mesh.uv.len());
+    assert_eq!(compiled.mesh.triangles.len(), built.mesh.triangles.len());
 
     // Genuine 180° double-backs must stay rejected across all four entry points (macro,
     // rotated 2 µm micro scale, and open internal line).
@@ -5583,16 +5605,12 @@ fn legacy_refine_matches_spade_on_recoverable_degenerate_initial_face() {
     OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
         .expect("OgcWorld::new accepts legacy mesh");
 
-    // Exact 71da698 counts recorded on Linux x86-64 (platform-gated because transcendental
-    // rounding inside Spade's power-of-two encroachment split can differ across libm targets).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        assert_eq!(built.mesh.uv.len(), 1014);
-        assert_eq!(built.mesh.triangles.len(), 1749);
-        assert_eq!(built.boundaries["L0"].len(), 206);
-        assert_eq!(built.boundaries["e3"].len(), 96);
-        assert_eq!(built.boundaries["e4"].len(), 140);
-    }
+    // Exact counts verified identically on macOS and Linux x86-64 (asserted unconditionally).
+    assert_eq!(built.mesh.uv.len(), 1014);
+    assert_eq!(built.mesh.triangles.len(), 1749);
+    assert_eq!(built.boundaries["L0"].len(), 206);
+    assert_eq!(built.boundaries["e3"].len(), 96);
+    assert_eq!(built.boundaries["e4"].len(), 140);
 }
 
 #[test]

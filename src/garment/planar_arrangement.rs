@@ -599,7 +599,11 @@ impl PlanarArrangement {
                 samples.len() - 1
             };
             let total_len: f64 = (0..seg_count)
-                .map(|k| samples[k].pos.distance(samples[(k + 1) % samples.len()].pos))
+                .map(|k| {
+                    samples[k]
+                        .pos
+                        .distance(samples[(k + 1) % samples.len()].pos)
+                })
                 .sum();
             canon_lines.push(CanonicalLineInput {
                 orig_idx,
@@ -3145,23 +3149,22 @@ fn finalize_pslg(
         EdgeDirection::Forward => EdgeDirection::Reverse,
         EdgeDirection::Reverse => EdgeDirection::Forward,
     };
-    let restore_prov = |source: SourceId, segment_idx: usize, direction: EdgeDirection| {
-        match source {
-            SourceId::Line(canon_l) => {
-                let lr = line_restore[canon_l];
-                let (orig_seg, flip) = lr.map_segment(segment_idx);
-                EdgeProvenance {
-                    source: SourceId::Line(lr.orig_idx),
-                    segment_idx: orig_seg,
-                    direction: if flip { flip_dir(direction) } else { direction },
-                }
+    let restore_prov = |source: SourceId, segment_idx: usize, direction: EdgeDirection| match source
+    {
+        SourceId::Line(canon_l) => {
+            let lr = line_restore[canon_l];
+            let (orig_seg, flip) = lr.map_segment(segment_idx);
+            EdgeProvenance {
+                source: SourceId::Line(lr.orig_idx),
+                segment_idx: orig_seg,
+                direction: if flip { flip_dir(direction) } else { direction },
             }
-            other => EdgeProvenance {
-                source: other,
-                segment_idx,
-                direction,
-            },
         }
+        other => EdgeProvenance {
+            source: other,
+            segment_idx,
+            direction,
+        },
     };
 
     // 1. Compact active vertices in ascending original index order (deterministic).

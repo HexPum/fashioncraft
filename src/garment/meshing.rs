@@ -1094,26 +1094,25 @@ fn format_encroached_split_error(
     arrangement: &PlanarArrangement,
     handle_to_arr: &BTreeMap<usize, usize>,
     settings: &MeshingSettings,
-    v0: FixedVertexHandle,
-    v1: FixedVertexHandle,
-    v0_orig: Option<[usize; 2]>,
-    v1_orig: Option<[usize; 2]>,
-    p0: Point2<f64>,
-    p1: Point2<f64>,
+    endpoints: [FixedVertexHandle; 2],
+    orig: [Option<[usize; 2]>; 2],
+    positions: [Point2<f64>; 2],
     reason: &str,
 ) -> String {
     let mut arr_verts: BTreeSet<usize> = BTreeSet::new();
-    for h_idx in [Some(v0.index()), Some(v1.index())]
+    for h_idx in [endpoints[0].index(), endpoints[1].index()]
         .into_iter()
-        .flatten()
-        .chain(v0_orig.into_iter().flatten())
-        .chain(v1_orig.into_iter().flatten())
+        .chain(orig[0].into_iter().flatten())
+        .chain(orig[1].into_iter().flatten())
     {
         if let Some(&av) = handle_to_arr.get(&h_idx) {
             arr_verts.insert(av);
         }
     }
-    let mid_mat = settings.material_point(DVec2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5));
+    let mid_mat = settings.material_point(DVec2::new(
+        (positions[0].x + positions[1].x) * 0.5,
+        (positions[0].y + positions[1].y) * 0.5,
+    ));
     let mut line_names: BTreeSet<&str> = BTreeSet::new();
     let mut all_names: BTreeSet<&str> = BTreeSet::new();
     for e in &arrangement.edges {
@@ -1127,8 +1126,10 @@ fn format_encroached_split_error(
             for &prov in &e.provenance {
                 let name = arrangement.semantic_name(prov);
                 if !name.is_empty() {
-                    if matches!(prov.source, crate::garment::planar_arrangement::SourceId::Line(_))
-                    {
+                    if matches!(
+                        prov.source,
+                        crate::garment::planar_arrangement::SourceId::Line(_)
+                    ) {
                         line_names.insert(name);
                     }
                     all_names.insert(name);
@@ -1187,12 +1188,9 @@ fn split_arrangement_constraint(
             arrangement,
             handle_to_arr,
             settings,
-            v0,
-            v1,
-            v0_orig,
-            v1_orig,
-            p0,
-            p1,
+            [v0, v1],
+            [v0_orig, v1_orig],
+            [p0, p1],
             reason,
         )
     };

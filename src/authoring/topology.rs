@@ -189,7 +189,9 @@ fn ring_edges(ring: &[DVec2]) -> Vec<[DVec2; 2]> {
     if ring.len() < 2 {
         return vec![];
     }
-    if ring.first().unwrap().distance(*ring.last().unwrap()) < 1e-12 {
+    if let (Some(first), Some(last)) = (ring.first(), ring.last())
+        && first.distance(*last) < 1e-12
+    {
         ring.windows(2).map(|w| [w[0], w[1]]).collect()
     } else {
         (0..ring.len())

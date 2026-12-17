@@ -1,5 +1,28 @@
 # Repository handoff
 
+## v0.2.9 crossing lines, B4 correction 5 (`fix5`): track B review findings B1, B2, M1–M3, L1–L3 (`t3/v029-crossing-lines`) — 17 December 2026
+
+Implemented six ordered commits on `t3/v029-crossing-lines` on top of `5651fb5` (base `v029-base` `71da698`), resolving all track B review findings (`review-v029-trackB-carbon.md`) without adding `catch_unwind`, changing `curves::flatten`, or introducing new non-test `.unwrap()`/`.expect(` calls:
+
+- **B1 (`129226f`) — Non-panicking outer-contour constraint insertion & arrangement fallback (`src/garment/meshing.rs`, `src/garment/polygon.rs`, `tests/support/crossing_lines_fix5.rs`):**
+  - Audited every `add_constraint` / `try_add_constraint` call in non-test code and guarded the outer-contour `cdt.add_constraint(u, v)` in `triangulate_domain_legacy_inner` with `u == v || !cdt.can_add_constraint(u, v)`, naming the conflicting semantic edges via `outer_semantic_names` (and naming `path_name` on hole/line insertion errors).
+  - On `ValidatedDomain::LegacyDisjoint` failure, `triangulate_domain` now falls back to `PlanarArrangement::build` + `triangulate_arrangement` only if it yields a valid mesh, otherwise returning the edge-named error. Panels that already mesh stay bit-identical.
+- **B2 (`1e6d1bd`) — Canonical line order and direction invariance (`src/garment/planar_arrangement.rs`, `src/garment/domain.rs`, `tests/support/crossing_lines_fix5.rs`):**
+  - Canonicalized internal-line ingestion once at entry to `PlanarArrangement::build` (orienting open/closed lines canonically and sorting by `(closed, total_len, sample_seq, id)`, restoring original `line_idx` and authored direction in `finalize_pslg`) and added `is_free_end` (`false < true`) to `ArrangementVertex::rep_key` so multi-segment interior corners take precedence over free ends without a third exception layer or arrangement redesign.
+  - Oriented `(a, b)` and `(c, d)` canonically in `domain::intersects` and `domain::point_segment_distance` to eliminate 1-ULP reversal asymmetry. `curves::flatten` remains untouched so existing curved garments stay bit-identical.
+- **M1 + L3 (`fff0460`) — Shared outer-edge re-attachment across outline commands & `shapes::mirror` outward tie-break (`src/garment/shapes.rs`, `src/authoring.rs`, `src/authoring/geometry.rs`, `src/authoring/topology.rs`, `tests/support/crossing_lines_fix5.rs`):**
+  - Centralized touching-end capture/re-attachment and line-named validation (`reattach_edited_edges`, `reattach_edited_edges_with_map`, `reattach_edited_outline_touches`, `validate_panel_lines_named` backed by `capture_edge_attachments`, `capture_outline_touches`, `reattach_edge_attachments`, `reattach_outline_touches`, `outer_arclength_point`, skipping points already on the boundary so unmoved corners stay bit-identical) and wired `SetLength`, `TransformPointGroups`, `CleanUpPoints`, `OptimizeCurvePoints` (with post-simplification anchor index remapping), `Dimensions`, `RunScript`, `MergeAlongSeam`, `StyleLine::scales`, `RemovePoint` curved interior touches, `apply_split_boundary`, `scale_panel_and_normalize`, and named line refusals in `Boolean` and `DartCutSew`.
+  - Updated `shapes::mirror` (**L3**) to capture all outer edges and use `outer_arclength_point` when the reflected point is not on/outside the reflected chord.
+- **M2 (`d9af730`) — Carry `LineSpring` and `LineFold` across `SplitBoundary` and `CutAndExtend` (`src/authoring.rs`, `tests/support/crossing_lines_fix5.rs`):**
+  - Duplicated matching `line_springs` (`Elastic`, `Tape`, `Puckering`) and `line_folds` onto the second half of any boundary split by `apply_split_boundary` (shared by `SplitBoundary` and `CutAndExtend`).
+- **M3 (`2f48f1a`) — Scoped Catmull-Rom handle clamping & named encroached-split refinement errors (`src/garment/lines2d.rs`, `src/garment/meshing.rs`, `tests/support/crossing_lines_fix5.rs`):**
+  - Restored `lines2d::line_from_polyline` to exact pre-`486c6b8` unclamped Catmull-Rom `(b - a) / 6.0` for ordinary `OffsetAsLines(extend: false)` curves; scoped handle clamping in `lines2d::line_from_polyline_inside` strictly to spans whose unclamped cubic bows outside the fabric (falling back to straight chords only if still outside).
+  - Threaded arrangement source names through `refine_arrangement_material` -> `split_arrangement_constraint` via `format_encroached_split_error` so `"Delaunay refinement failed to split encroached constraint edge"` names the offending line(s).
+- **L1 + L2 + docs (Commit 6) (`src/authoring.rs`, `src/authoring/topology.rs`, `src/garment/lines2d.rs`, `tests/crossing_lines.rs`, `docs/handoff.md`, `docs/meshing.md`, `docs/authoring.md`):**
+  - Removed all six newly added non-test `.unwrap()`/`.expect(` calls across `cba3e23..HEAD` (`0` remaining across `71da698..HEAD`).
+  - Moved the `micro_v_notch` Linux x86-64 recorded SHA-256 hashes into the single Linux-gated `EXPECTED` table (`53` entries) and asserted the Mac `fix1` panel counts unconditionally in `tests/crossing_lines.rs`.
+  - Verified Seed 26795 (`CutAndExtend` on `s1`, `edge_1`) geometrically: `s2[1]` already sits `1.565 µm` outside pre-split flattened `edge_1` and `4.674 µm` outside post-split `edge_1_2` at `3.16° > 2.0°`, so refusing it with `"The internal line must stay inside the fabric ('s2')"` is geometrically right for the flattened material domain.
+
 ## v0.2.9 crossing lines, B4 lows 2: stall-recovery `dist == 0.0` contour split & snapped-target free-end re-attachment (`t3/v029-crossing-lines`) — 16 December 2026
 
 Implemented one commit on `t3/v029-crossing-lines` on top of `68d7bb0` (base `v029-base` `71da698`), addressing both Mac 40,000-sequence lows (`brief-v029-b4-lows2.md`) while keeping every currently meshing panel bit-identical:
