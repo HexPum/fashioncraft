@@ -14,6 +14,19 @@ pub(super) fn seam_matches_piece(
     piece.is_none_or(|p| seam.references().any(|r| r.panel == p))
 }
 
+/// Boundary reference selected when clicking a row for `seam` while `chosen_piece` is selected:
+/// picks the first reference in `seam.references()` (`a`, `a_tail`, `b`, `b_tail`) matching
+/// `chosen_piece`, falling back to `seam.a` when no piece is chosen or none matches.
+pub(super) fn seam_row_reference(
+    seam: &fashioncraft::garment::seam::SeamSpec,
+    chosen_piece: Option<&str>,
+) -> BoundaryRef {
+    chosen_piece
+        .and_then(|piece| seam.references().find(|r| r.panel == piece))
+        .unwrap_or(&seam.a)
+        .clone()
+}
+
 /// Applies the `todo.select` selection transition from the Piece seam table.
 pub(super) fn select_seam_row_in(authoring: &mut AuthoringUi, edge: BoundaryRef, id: String) {
     authoring.tool = Tool::Edit;
@@ -401,7 +414,10 @@ impl Atelier {
                 1 + seam.b_tail.len()
             ));
             if row.clicked() && !acted {
-                todo.select = Some((seam.a.clone(), seam.id.clone()));
+                todo.select = Some((
+                    seam_row_reference(seam, chosen_piece.as_deref()),
+                    seam.id.clone(),
+                ));
             }
         }
     }
@@ -1061,5 +1077,157 @@ mod tests {
             matches!(&del, DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == "s_facing_stack")),
             "expected RemoveSeam(s_facing_stack), got {del:?}"
         );
+    }
+
+    #[test]
+    fn hostile_afix_h14_clicking_seam_row_selects_chosen_piece_reference() {
+        use super::super::selection::{DeleteResolution, resolve_delete_for};
+        use super::{seam_row_reference, select_seam_row_in};
+        use fashioncraft::authoring::{self, Command};
+        use fashioncraft::garment::{
+            GarmentTemplate,
+            meshing::MeshingSettings,
+            seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
+        };
+        use glam::DVec2;
+
+        let mut template = GarmentTemplate::two_panel_demo();
+        template.version = 2;
+        template.panels.clear();
+        template.seams.clear();
+        let fabric = template.fabrics[0].id.clone();
+        for name in [
+            "collar",
+            "front_yoke",
+            "left_back",
+            "right_back",
+            "facing",
+            "pocket",
+        ] {
+            let edit = authoring::apply(
+                &template,
+                Command::Polygon {
+                    points: vec![
+                        DVec2::new(0.0, 0.0),
+                        DVec2::new(0.20, 0.0),
+                        DVec2::new(0.20, 0.20),
+                        DVec2::new(0.0, 0.20),
+                    ],
+                    tangents: vec![],
+                    meshing: MeshingSettings::default(),
+                    fabric: fabric.clone(),
+                    replace: false,
+                },
+            )
+            .unwrap();
+            template = edit.template;
+            let p = template.panels.last_mut().unwrap();
+            p.id = name.into();
+            p.name = name.into();
+        }
+        let r = |panel: &str, edge: &str| BoundaryRef {
+            panel: panel.into(),
+            side: Side::Top,
+            edge: Some(edge.into()),
+            range: [0.0, 1.0],
+            reversed: false,
+        };
+        template.seams = vec![
+            SeamSpec {
+                id: "s_neck_chain".into(),
+                a: r("collar", "edge_3"),
+                a_tail: vec![r("front_yoke", "edge_1")],
+                b: r("left_back", "edge_1"),
+                b_tail: vec![r("right_back", "edge_1")],
+                reverse_b: false,
+                allow_ease: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_facing_stack".into(),
+                a: r("facing", "edge_3"),
+                a_tail: vec![],
+                b: r("left_back", "edge_1"),
+                b_tail: vec![r("right_back", "edge_1")],
+                reverse_b: false,
+                allow_ease: true,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+            },
+            SeamSpec {
+                id: "s_pocket_wrap".into(),
+                a: r("pocket", "edge_2"),
+                a_tail: vec![r("pocket", "edge_3")],
+                b: r("left_back", "edge_2"),
+                b_tail: vec![],
+                reverse_b: false,
+                allow_ease: true,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+            },
+        ];
+        template.compile().unwrap();
+
+        let click_row = |chosen_piece: Option<&str>, seam_id: &str| {
+            let seam = template.seams.iter().find(|s| s.id == seam_id).unwrap();
+            let mut authoring = super::super::authoring_ui::AuthoringUi {
+                tool: super::super::authoring_ui::Tool::Sew,
+                selected: chosen_piece.map(str::to_string),
+                ends: vec![r("collar", "edge_1")],
+                ..Default::default()
+            };
+            let edge = seam_row_reference(seam, authoring.selected.as_deref());
+            select_seam_row_in(&mut authoring, edge, seam.id.clone());
+            authoring
+        };
+
+        fn edge_id(a: &super::super::authoring_ui::AuthoringUi) -> Option<(&str, Option<&str>)> {
+            a.edge
+                .as_ref()
+                .map(|e| (e.panel.as_str(), e.edge.as_deref()))
+        }
+
+        // 1. front_yoke in a_tail[0] of s_neck_chain
+        let a1 = click_row(Some("front_yoke"), "s_neck_chain");
+        assert_eq!(a1.selected.as_deref(), Some("front_yoke"));
+        assert_eq!(edge_id(&a1), Some(("front_yoke", Some("edge_1"))));
+        assert_eq!(a1.selection.seam.as_deref(), Some("s_neck_chain"));
+        assert!(a1.tool == super::super::authoring_ui::Tool::Edit);
+
+        // 2. left_back in b of s_facing_stack
+        let a2 = click_row(Some("left_back"), "s_facing_stack");
+        assert_eq!(a2.selected.as_deref(), Some("left_back"));
+        assert_eq!(edge_id(&a2), Some(("left_back", Some("edge_1"))));
+        assert_eq!(a2.selection.seam.as_deref(), Some("s_facing_stack"));
+
+        // 3. right_back in b_tail[0] of s_facing_stack on 2-seam stacked edge + Delete resolution
+        let a3 = click_row(Some("right_back"), "s_facing_stack");
+        assert_eq!(a3.selected.as_deref(), Some("right_back"));
+        assert_eq!(edge_id(&a3), Some(("right_back", Some("edge_1"))));
+        assert_eq!(a3.selection.seam.as_deref(), Some("s_facing_stack"));
+        let del = resolve_delete_for(
+            &template,
+            &a3,
+            true,
+            true,
+            super::super::i18n::Language::English,
+        );
+        assert!(
+            matches!(&del, DeleteResolution::Command(cmd) if matches!(cmd.as_ref(), Command::RemoveSeam { seam } if seam == "s_facing_stack")),
+            "expected RemoveSeam(s_facing_stack), got {del:?}"
+        );
+
+        // 4. pocket appears in both a and a_tail[0] of s_pocket_wrap -> first match (edge_2)
+        let a4 = click_row(Some("pocket"), "s_pocket_wrap");
+        assert_eq!(a4.selected.as_deref(), Some("pocket"));
+        assert_eq!(edge_id(&a4), Some(("pocket", Some("edge_2"))));
+        assert_eq!(a4.selection.seam.as_deref(), Some("s_pocket_wrap"));
+
+        // 5. None (global "Seams" list) -> falls back to seam.a
+        let a5 = click_row(None, "s_facing_stack");
+        assert_eq!(a5.selected.as_deref(), Some("facing"));
+        assert_eq!(edge_id(&a5), Some(("facing", Some("edge_3"))));
+        assert_eq!(a5.selection.seam.as_deref(), Some("s_facing_stack"));
     }
 }

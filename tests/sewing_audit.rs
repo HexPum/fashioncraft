@@ -400,3 +400,145 @@ fn seam_settings_kept_by_id_do_not_break_the_report() {
     assert!(a.valid);
     close(a.seams[0].lengths_m.unwrap()[0], 0.6);
 }
+
+#[test]
+fn hostile_afix_h15_audit_inherited_exceptions_preserved_and_documented() {
+    use fashioncraft::garment::{
+        seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
+        template::{SeamFold, SeamZipper},
+    };
+    use std::path::Path;
+
+    let make_stack = |b_height: f64| -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let mut h = t.panels[0].clone();
+        h.id = "H".into();
+        h.name = "H".into();
+        h.pattern.width = 0.10;
+        h.pattern.height = 0.10;
+        h.pattern.nx = 1;
+        h.pattern.ny = 1;
+        let mut a = h.clone();
+        a.id = "A".into();
+        a.name = "A".into();
+        a.placement.translation.z += 0.005;
+        let mut b = h.clone();
+        b.id = "B".into();
+        b.name = "B".into();
+        b.pattern.height = b_height;
+        b.placement.translation.z += 0.010;
+        t.panels = vec![h, a, b];
+        let r = |panel: &str| BoundaryRef {
+            panel: panel.into(),
+            side: Side::Right,
+            edge: None,
+            range: [0.0, 1.0],
+            reversed: false,
+        };
+        t.seams = vec![
+            SeamSpec {
+                id: "s_ha".into(),
+                a: r("H"),
+                b: r("A"),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            },
+            SeamSpec {
+                id: "s_hb".into(),
+                a: r("H"),
+                b: r("B"),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            },
+        ];
+        t
+    };
+
+    // 1(a) Suppressed via inactive_seams with unequal lengths (allow_ease: false)
+    let mut t1a = make_stack(0.08);
+    t1a.inactive_seams.insert("s_hb".into());
+    assert!(t1a.compile().is_ok());
+    let r1a = report(&t1a).unwrap();
+    assert!(!r1a.valid);
+    assert!(
+        r1a.seams
+            .iter()
+            .find(|s| s.seam_id == "s_hb")
+            .unwrap()
+            .errors
+            .iter()
+            .any(|e| e.code == "invalid_correspondence")
+    );
+
+    // 1(b) Suppressed via open zipper (closed: 0.0) with unequal lengths
+    let mut t1b = make_stack(0.08);
+    t1b.seam_zippers.insert(
+        "s_hb".into(),
+        SeamZipper {
+            closed: 0.0,
+            width_m: 0.012,
+        },
+    );
+    assert!(t1b.compile().is_ok());
+    let r1b = report(&t1b).unwrap();
+    assert!(!r1b.valid);
+    assert!(
+        r1b.seams
+            .iter()
+            .find(|s| s.seam_id == "s_hb")
+            .unwrap()
+            .errors
+            .iter()
+            .any(|e| e.code == "invalid_correspondence")
+    );
+
+    // 2(c) Unknown seam ID in seam_zippers -> compile Err, audit valid
+    let mut t2c = make_stack(0.10);
+    t2c.seam_zippers.insert(
+        "unknown_seam".into(),
+        SeamZipper {
+            closed: 0.5,
+            width_m: 0.012,
+        },
+    );
+    assert!(t2c.compile().is_err());
+    assert!(report(&t2c).unwrap().valid);
+
+    // 2(d) Out-of-range zipper / non-finite fold -> compile Err, audit valid
+    let mut t2d = make_stack(0.10);
+    t2d.seam_zippers.insert(
+        "s_hb".into(),
+        SeamZipper {
+            closed: 1.5,
+            width_m: 0.012,
+        },
+    );
+    t2d.seam_folds.insert(
+        "s_ha".into(),
+        SeamFold {
+            angle: f64::NAN,
+            strength: 1.0,
+        },
+    );
+    assert!(t2d.compile().is_err());
+    assert!(report(&t2d).unwrap().valid);
+
+    // 3. Documentation contract check in docs/sewing-audit.md
+    let doc =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/sewing-audit.md"))
+            .unwrap();
+    assert!(
+        !doc.contains("(keeping `valid == compile().is_ok()`)"),
+        "docs/sewing-audit.md must not state unqualified valid == compile().is_ok()"
+    );
+    assert!(doc.contains("invalid_correspondence"));
+    assert!(doc.contains("seam_zippers") && doc.contains("seam_folds"));
+}

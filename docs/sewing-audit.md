@@ -83,8 +83,19 @@ seam that would conflict if it became active, including seams that are both
 inactive and on a deactivated piece or span two deactivated pieces), plus one
 non-fatal `inactive_overlapping_ownership` warning per deactivated piece
 (`sewing: true`), naming the piece, when reactivating that piece alone (active
-seams plus the seams that piece's reactivation would activate) would fail
-(keeping `valid == compile().is_ok()`). Declared limit: reactivating several
+seams plus the seams that piece's reactivation would activate) would fail,
+without turning `valid` false. Top-level `valid` reflects compiled material
+geometry, active Rules 1–4 ownership, and per-seam correspondence across all
+authored seams, with two inherited exceptions where `valid` and
+`template.compile().is_ok()` can differ: (1) a suppressed seam
+(`inactive_seams` or a `SeamZipper` with `closed == 0.0`) whose sides have
+unequal lengths (`allow_ease: false`) or invalid correspondence is skipped by
+`template.compile()` (`Ok`) while `audit::report` still checks every authored
+seam and sets `valid = false` (`invalid_correspondence`); and (2) unknown seam
+IDs or out-of-range/non-finite values in seam simulation maps (`seam_zippers`,
+`seam_folds`, `seam_tears`, `seam_strengths`, `inactive_seams`) fail
+`template.compile()` (`Err`) while `audit::report` strips those maps when
+building geometry and still reports `valid = true`. Declared limit: reactivating several
 deactivated pieces simultaneously is not checked by single-piece audit trials,
 although multi-piece reactivation still fails transactionally in authoring.
 Multiple active seams may share an overlapping boundary interval when joining
@@ -131,7 +142,7 @@ distinct partner boundaries, subject to four structural rules:
    outcome is still deterministic and independent of panel order, seam order,
    and A/B orientation. Cut-budget overflow is classified as an
    `overlapping_ownership` conflict (`valid = false`), never a fatal audit
-   error, preserving compiler/audit validity parity.
+   error, preserving compiler/audit ownership-validity parity.
 
 Diagnostics are deduplicated to at most one `overlapping_ownership` entry per
 `(seam_index, boundary)` rather than enumerating conflicting pairs. Redundant
@@ -144,8 +155,10 @@ exclusions are exposed through `CompiledGarment::contact_exclusions()` (chaining
 direct seam exclusions with `CompiledGarment::extra_seam_exclusions` from Part (b)
 1D co-refinement and the unified 0D+1D `PointKey` union-find, with
 `junction_vertices` empty until Front 2 lands), alongside per-seam sub-interval
-`CompiledSeam.weld_pairs` (skipping closed `>= 3`-layer stretches and isolated
-torn endpoints on multi-layer seams while keeping 2-layer seams at `None`) and
+`CompiledSeam.weld_pairs` (skipping closed `>= 3`-layer stretches symmetrically
+from both seam sides—including `<= 10 µm` cycle-stop slivers inside a
+`>= 3`-layer stretch—and isolated torn endpoints on multi-layer seams while
+keeping 2-layer seams at `None`) and
 active closed-cycle warnings on `CompiledGarment.warnings`. `src/weld.rs`
 consumes `CompiledSeam::weld_pairs()` so 2-layer stretches weld cleanly while
 `>= 3`-layer stretches stay unwelded and add no non-manifold edges (non-manifold
