@@ -100,8 +100,23 @@ pub fn inside(p: DVec2, points: &[DVec2]) -> bool {
     }
     yes
 }
+fn cmp_point(a: DVec2, b: DVec2) -> std::cmp::Ordering {
+    let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+    norm(a.x)
+        .total_cmp(&norm(b.x))
+        .then_with(|| norm(a.y).total_cmp(&norm(b.y)))
+}
+fn orient_seg(a: DVec2, b: DVec2) -> (DVec2, DVec2) {
+    if cmp_point(a, b).is_le() {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
 fn intersects(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
     let eps = 1e-12;
+    let (a, b) = orient_seg(a, b);
+    let (c, d) = orient_seg(c, d);
     if a.min(b).x > c.max(d).x + eps
         || c.min(d).x > a.max(b).x + eps
         || a.min(b).y > c.max(d).y + eps
@@ -201,6 +216,7 @@ fn aabb_overlaps(a_lo: DVec2, a_hi: DVec2, b_lo: DVec2, b_hi: DVec2, eps: f64) -
 }
 
 fn point_segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let (a, b) = orient_seg(a, b);
     let d = b - a;
     let len_sq = d.length_squared();
     let t = if len_sq > 0.0 {

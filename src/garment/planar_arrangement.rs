@@ -124,7 +124,7 @@ pub struct ArrangementVertex {
     pub snapped: bool,
 }
 
-type RepKey = (Reverse<u8>, Reverse<bool>, usize, usize);
+type RepKey = (Reverse<u8>, Reverse<bool>, bool, usize, usize);
 
 impl ArrangementVertex {
     /// True iff this vertex is an un-snapped authored non-contour `Line` anchor eligible to move.
@@ -137,12 +137,14 @@ impl ArrangementVertex {
             && !self.snapped
     }
 
-    /// Canonical representative key: higher priority, authored anchor, then `(source_order, vertex_index)`.
+    /// Canonical representative key: higher priority, authored anchor, interior vertex before
+    /// free end (`is_free_end == false` < `true`), then canonical `(source_order, vertex_index)`.
     #[inline]
     fn rep_key(&self) -> RepKey {
         (
             Reverse(self.kind.priority()),
             Reverse(self.is_authored_anchor),
+            self.is_free_end,
             self.source_order,
             self.vertex_index,
         )
@@ -556,9 +558,25 @@ impl PlanarArrangement {
             }
         }
 
-        // 3. Ingest InternalLines (priority 1, source_order = 1 + holes.len() + l),
-        // preserving authored-anchor vs flattened interior-curve-sample roles.
-        for (l_idx, line) in lines.iter().enumerate() {
+        // 3. Ingest InternalLines in a strict canonical geometric order and direction
+        //    (independent of `lines` slice order, open-line endpoint order, and closed-shape
+        //    start-vertex rotation/winding), preserving authored-anchor vs flattened curve-sample
+        //    roles. `finalize_pslg` maps every canonical line back to its original index and
+        //    authored direction.
+        struct CanonicalLineInput {
+            orig_idx: usize,
+            closed: bool,
+            reversed: bool,
+            /// For closed lines, the starting index in the original flattened ring.
+            rot: usize,
+            /// Original segment count (`m` for closed, `m - 1` for open).
+            seg_count: usize,
+            total_len: f64,
+            samples: Vec<FlattenedSample>,
+            id: String,
+        }
+        let mut canon_lines: Vec<CanonicalLineInput> = Vec::with_capacity(lines.len());
+        for (orig_idx, line) in lines.iter().enumerate() {
             let flattened = flatten_internal_line_with_roles(line)?;
             let sample_count = if line.closed {
                 flattened.len() + 1
@@ -574,9 +592,40 @@ impl PlanarArrangement {
 
             line_ids.push(line.id.clone());
 
-            let source_order = 1 + holes.len() + l_idx;
+            let (samples, reversed, rot) = canonicalize_line_samples(flattened, line.closed);
+            let seg_count = if line.closed {
+                samples.len()
+            } else {
+                samples.len() - 1
+            };
+            let total_len: f64 = (0..seg_count)
+                .map(|k| samples[k].pos.distance(samples[(k + 1) % samples.len()].pos))
+                .sum();
+            canon_lines.push(CanonicalLineInput {
+                orig_idx,
+                closed: line.closed,
+                reversed,
+                rot,
+                seg_count,
+                total_len,
+                samples,
+                id: line.id.clone(),
+            });
+        }
+        canon_lines.sort_by(|a, b| {
+            a.closed
+                .cmp(&b.closed)
+                .then_with(|| a.total_len.total_cmp(&b.total_len))
+                .then_with(|| cmp_sample_seq(&a.samples, &b.samples))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut line_restore: Vec<LineRestore> = Vec::with_capacity(canon_lines.len());
+        for (canon_idx, cline) in canon_lines.into_iter().enumerate() {
+            let source_order = 1 + holes.len() + canon_idx;
             let v_start = vertices.len();
-            for (k, sample) in flattened.iter().enumerate() {
+            let sample_len = cline.samples.len();
+            for (k, sample) in cline.samples.into_iter().enumerate() {
                 vertices.push(ArrangementVertex {
                     pos: sample.pos,
                     kind: FeatureKind::Line,
@@ -589,22 +638,24 @@ impl PlanarArrangement {
                     snapped: false,
                 });
             }
-            let seg_count = if line.closed {
-                flattened.len()
-            } else {
-                flattened.len() - 1
-            };
-            for k in 0..seg_count {
+            for k in 0..cline.seg_count {
                 let v0 = v_start + k;
-                let v1 = v_start + (k + 1) % flattened.len();
+                let v1 = v_start + (k + 1) % sample_len;
                 source_paths.push(SourceSegmentChain {
-                    source: SourceId::Line(l_idx),
+                    source: SourceId::Line(canon_idx),
                     segment_idx: k,
                     source_order,
                     kind: FeatureKind::Line,
                     verts: vec![v0, v1],
                 });
             }
+            line_restore.push(LineRestore {
+                orig_idx: cline.orig_idx,
+                closed: cline.closed,
+                reversed: cline.reversed,
+                rot: cline.rot,
+                seg_count: cline.seg_count,
+            });
         }
 
         check_vertex_budget(count_active_vertices(&source_paths), settings.max_vertices)?;
@@ -674,10 +725,12 @@ impl PlanarArrangement {
             return Err("Arrangement failed to converge to a planar graph".into());
         }
 
-        // 5. Compact vertices & build canonical atomic edge list and chains.
+        // 5. Compact vertices & build canonical atomic edge list and chains, mapping canonical
+        //    line order/direction back to the caller's original line indices and directions.
         let arrangement = finalize_pslg(
             &vertices,
             &source_paths,
+            &line_restore,
             outer_segment_names.to_vec(),
             hole_edge_names,
             line_ids,
@@ -1116,6 +1169,128 @@ struct FlattenedSample {
     is_authored_anchor: bool,
     is_free_end: bool,
     is_interior_curve_sample: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LineRestore {
+    orig_idx: usize,
+    closed: bool,
+    reversed: bool,
+    rot: usize,
+    seg_count: usize,
+}
+
+impl LineRestore {
+    fn map_segment(&self, canon_seg: usize) -> (usize, bool) {
+        if self.closed {
+            let m = self.seg_count;
+            if self.reversed {
+                ((self.rot + m - 1 - canon_seg) % m, true)
+            } else {
+                ((self.rot + canon_seg) % m, false)
+            }
+        } else if self.reversed {
+            (self.seg_count - 1 - canon_seg, true)
+        } else {
+            (canon_seg, false)
+        }
+    }
+}
+
+#[inline]
+fn cmp_dvec2(a: DVec2, b: DVec2) -> std::cmp::Ordering {
+    let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+    norm(a.x)
+        .total_cmp(&norm(b.x))
+        .then_with(|| norm(a.y).total_cmp(&norm(b.y)))
+}
+
+fn cmp_sample_seq(a: &[FlattenedSample], b: &[FlattenedSample]) -> std::cmp::Ordering {
+    for (sa, sb) in a.iter().zip(b.iter()) {
+        let o = cmp_dvec2(sa.pos, sb.pos);
+        if o != std::cmp::Ordering::Equal {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn canonicalize_line_samples(
+    mut samples: Vec<FlattenedSample>,
+    closed: bool,
+) -> (Vec<FlattenedSample>, bool, usize) {
+    let m = samples.len();
+    if m < 2 {
+        return (samples, false, 0);
+    }
+    if !closed {
+        let mut rev_is_smaller = false;
+        for k in 0..m {
+            match cmp_dvec2(samples[m - 1 - k].pos, samples[k].pos) {
+                std::cmp::Ordering::Less => {
+                    rev_is_smaller = true;
+                    break;
+                }
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        if rev_is_smaller {
+            samples.reverse();
+            (samples, true, 0)
+        } else {
+            (samples, false, 0)
+        }
+    } else {
+        let mut best_rev = false;
+        let mut best_rot = 0usize;
+        let get = |rev: bool, rot: usize, k: usize| -> DVec2 {
+            let idx = if rev {
+                (rot + m - k) % m
+            } else {
+                (rot + k) % m
+            };
+            samples[idx].pos
+        };
+        for rev in [false, true] {
+            for rot in 0..m {
+                if !rev && rot == 0 {
+                    continue;
+                }
+                let mut smaller = false;
+                for k in 0..m {
+                    match cmp_dvec2(get(rev, rot, k), get(best_rev, best_rot, k)) {
+                        std::cmp::Ordering::Less => {
+                            smaller = true;
+                            break;
+                        }
+                        std::cmp::Ordering::Greater => break,
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+                if smaller {
+                    best_rev = rev;
+                    best_rot = rot;
+                }
+            }
+        }
+        let out = (0..m)
+            .map(|k| {
+                let idx = if best_rev {
+                    (best_rot + m - k) % m
+                } else {
+                    (best_rot + k) % m
+                };
+                FlattenedSample {
+                    pos: samples[idx].pos,
+                    is_authored_anchor: samples[idx].is_authored_anchor,
+                    is_free_end: samples[idx].is_free_end,
+                    is_interior_curve_sample: samples[idx].is_interior_curve_sample,
+                }
+            })
+            .collect();
+        (out, best_rev, best_rot)
+    }
 }
 
 fn flatten_internal_line_with_roles(line: &InternalLine) -> Result<Vec<FlattenedSample>, String> {
@@ -2957,6 +3132,7 @@ fn verify_zero_crossings(vertices: &[ArrangementVertex], edges: &[WorkingEdge]) 
 fn finalize_pslg(
     vertices: &[ArrangementVertex],
     source_paths: &[SourceSegmentChain],
+    line_restore: &[LineRestore],
     outer_segment_names: Vec<String>,
     hole_edge_names: Vec<Vec<String>>,
     line_ids: Vec<String>,
@@ -2965,6 +3141,29 @@ fn finalize_pslg(
     line_count: usize,
     passes: usize,
 ) -> Result<PlanarArrangement, String> {
+    let flip_dir = |d: EdgeDirection| match d {
+        EdgeDirection::Forward => EdgeDirection::Reverse,
+        EdgeDirection::Reverse => EdgeDirection::Forward,
+    };
+    let restore_prov = |source: SourceId, segment_idx: usize, direction: EdgeDirection| {
+        match source {
+            SourceId::Line(canon_l) => {
+                let lr = line_restore[canon_l];
+                let (orig_seg, flip) = lr.map_segment(segment_idx);
+                EdgeProvenance {
+                    source: SourceId::Line(lr.orig_idx),
+                    segment_idx: orig_seg,
+                    direction: if flip { flip_dir(direction) } else { direction },
+                }
+            }
+            other => EdgeProvenance {
+                source: other,
+                segment_idx,
+                direction,
+            },
+        }
+    };
+
     // 1. Compact active vertices in ascending original index order (deterministic).
     let mut used = BTreeSet::new();
     for sp in source_paths {
@@ -2994,11 +3193,11 @@ fn finalize_pslg(
             } else {
                 (b, a, EdgeDirection::Reverse)
             };
-            edge_prov.entry((u, v)).or_default().push(EdgeProvenance {
-                source: sp.source,
-                segment_idx: sp.segment_idx,
+            edge_prov.entry((u, v)).or_default().push(restore_prov(
+                sp.source,
+                sp.segment_idx,
                 direction,
-            });
+            ));
         }
     }
 
@@ -3043,8 +3242,16 @@ fn finalize_pslg(
         match sp.source {
             SourceId::Outer => outer_chains[sp.segment_idx] = dir_edges,
             SourceId::Hole(h) => hole_chains[h][sp.segment_idx] = dir_edges,
-            SourceId::Line(l) => {
-                line_seg_chains[l].insert(sp.segment_idx, dir_edges);
+            SourceId::Line(canon_l) => {
+                let lr = line_restore[canon_l];
+                let (orig_seg, flip) = lr.map_segment(sp.segment_idx);
+                if flip {
+                    dir_edges.reverse();
+                    for de in &mut dir_edges {
+                        de.direction = flip_dir(de.direction);
+                    }
+                }
+                line_seg_chains[lr.orig_idx].insert(orig_seg, dir_edges);
             }
         }
     }
