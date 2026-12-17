@@ -2310,6 +2310,33 @@ pub(super) fn unused_panel_id(template: &GarmentTemplate) -> String {
     unused_id("panel", template.reserved_panel_ids().into_iter())
 }
 
+/// Prune archived crossing seams (and their five per-seam setting maps) matching `drop_seam`,
+/// so in-place boundary edits on surviving board pieces never leave stale references in
+/// `template.archive` that would misattach or fail on `RestoreArchived`.
+pub(super) fn prune_archived_seams(
+    template: &mut GarmentTemplate,
+    drop_seam: impl Fn(&SeamSpec) -> bool,
+) {
+    for entry in &mut template.archive {
+        let mut removed = Vec::new();
+        entry.seams.retain(|s| {
+            if drop_seam(s) {
+                removed.push(s.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for id in removed {
+            entry.seam_folds.remove(&id);
+            entry.seam_zippers.remove(&id);
+            entry.seam_tears.remove(&id);
+            entry.seam_strengths.remove(&id);
+            entry.inactive_seams.remove(&id);
+        }
+    }
+}
+
 /// Millimetres to metres. Division by 1000 is correctly rounded, so 400 mm is
 /// the exact f64 0.4; `mm * 0.001` is not.
 pub fn mm_to_m(mm: f64) -> f64 {
@@ -2997,6 +3024,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 return Err("Internal line not found".into());
             }
             poly.lines.retain(|l| l.id != line);
+            prune_archived_seams(&mut template, |s| {
+                s.references()
+                    .any(|r| r.panel == panel && r.edge.as_deref() == Some(line.as_str()))
+            });
             selected = Some(panel);
         }
         Command::Ruffle {
@@ -3062,6 +3093,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let hole = crate::garment::shapes2d::shape_to_hole(&poly.lines[at])?;
             poly.lines.remove(at);
             poly.holes.push(hole);
+            prune_archived_seams(&mut template, |s| {
+                s.references()
+                    .any(|r| r.panel == panel && r.edge.as_deref() == Some(line.as_str()))
+            });
             selected = Some(panel);
         }
         Command::ConvertToInternalShape { panel, hole } => {
@@ -4881,6 +4916,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 )?;
                 sewn_edit::carry_seam_data(&mut template, &done)?;
             }
+            prune_archived_seams(&mut template, |s| {
+                s.references()
+                    .any(|r| r.panel == panel && r.edge.as_deref() == Some(edge.as_str()))
+            });
             if let Some(grading) = template.grading.as_mut() {
                 apply_grading::rules_after_split(
                     grading, &panel, &before, &edge, &name, parameter, curved,
@@ -5066,6 +5105,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 )?;
                 sewn_edit::carry_seam_data(&mut template, &done)?;
             }
+            prune_archived_seams(&mut template, |s| {
+                s.references()
+                    .any(|r| r.panel == panel && r.edge.as_deref() == Some(edge.as_str()))
+            });
             if let Some(grading) = template.grading.as_mut() {
                 apply_grading::rules_for_points_on_edge(
                     grading,
@@ -5280,6 +5323,13 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     sewn_edit::carry_seam_data(&mut template, &done)?;
                 }
             }
+            prune_archived_seams(&mut template, |s| {
+                s.references().any(|r| {
+                    r.panel == panel
+                        && (r.edge.as_deref() == Some(incoming.as_str())
+                            || r.edge.as_deref() == Some(outgoing.as_str()))
+                })
+            });
             if let Some(grading) = template.grading.as_mut() {
                 apply_grading::rules_after_join(
                     grading,

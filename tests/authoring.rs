@@ -2876,3 +2876,809 @@ mod track_a_fix2_archive_ids {
         restored.compile().unwrap();
     }
 }
+
+mod track_a_fix2_partner_mirror {
+    use fashioncraft::{
+        authoring::{self, Command, History, SpreadSide},
+        fcraft,
+        fitting::FittingProject,
+        garment::{
+            CompiledGarment,
+            meshing::MeshingSettings,
+            presets::GarmentKind,
+            seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
+            shapes::MirrorAxis,
+            shapes2d::InternalShapeKind,
+            template::{GarmentTemplate, SeamFold, SeamZipper},
+        },
+        gltf_export::front_triangles,
+        weld::{Welded, weld},
+    };
+    use glam::DVec2;
+    use std::{collections::HashMap, path::PathBuf};
+
+    fn run(t: &GarmentTemplate, cmd: Command) -> GarmentTemplate {
+        authoring::apply(t, cmd)
+            .unwrap_or_else(|e| panic!("command failed: {e}"))
+            .template
+    }
+
+    fn edge_ref(panel: &str, edge: &str, range: [f64; 2], reversed: bool) -> BoundaryRef {
+        BoundaryRef {
+            panel: panel.into(),
+            side: Side::Top,
+            edge: Some(edge.into()),
+            range,
+            reversed,
+        }
+    }
+
+    fn seam_uvs_on_panel(g: &CompiledGarment, seam_id: &str, panel_id: &str) -> Vec<DVec2> {
+        let pr = g.panels.iter().find(|p| p.id == panel_id).unwrap();
+        let cs = g.seams.iter().find(|s| s.id == seam_id).unwrap();
+        cs.samples
+            .iter()
+            .map(|samp| {
+                let mut uv = DVec2::ZERO;
+                let mut wsum = 0.0;
+                for &(v, w) in &samp.point.terms {
+                    if pr.vertices.contains(&v) {
+                        uv += g.mesh.uv[v] * w.abs();
+                        wsum += w.abs();
+                    }
+                }
+                uv / wsum
+            })
+            .collect()
+    }
+
+    fn open_boundary_max_degree(w: &Welded) -> usize {
+        let mut uses: HashMap<(usize, usize), usize> = HashMap::new();
+        for list in &w.triangles {
+            for t in list {
+                for i in 0..3 {
+                    let (a, b) = (w.group[t[i]], w.group[t[(i + 1) % 3]]);
+                    *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+                }
+            }
+        }
+        let mut deg: HashMap<usize, usize> = HashMap::new();
+        for ((a, b), u) in uses {
+            if u == 1 {
+                *deg.entry(a).or_default() += 1;
+                *deg.entry(b).or_default() += 1;
+            }
+        }
+        deg.values().copied().max().unwrap_or(0)
+    }
+
+    fn max_uv_diff(a: &[DVec2], b: &[DVec2]) -> f64 {
+        assert_eq!(a.len(), b.len(), "sample counts must match");
+        a.iter()
+            .zip(b)
+            .map(|(u, v)| u.distance(*v))
+            .fold(0.0f64, f64::max)
+    }
+
+    fn two_v2_panels(p0_w: f64, b_w: f64) -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let fabric = t.fabrics[0].id.clone();
+        t.panels.clear();
+        t.seams.clear();
+        t.version = 2;
+        for (i, (id, w)) in [("P0", p0_w), ("B", b_w)].into_iter().enumerate() {
+            t = run(
+                &t,
+                Command::Polygon {
+                    points: vec![
+                        DVec2::new(0.0, 0.0),
+                        DVec2::new(w, 0.0),
+                        DVec2::new(w, 0.20),
+                        DVec2::new(0.0, 0.20),
+                    ],
+                    tangents: vec![DVec2::ZERO; 4],
+                    meshing: MeshingSettings::default(),
+                    fabric: fabric.clone(),
+                    replace: false,
+                },
+            );
+            let p = t.panels.last_mut().unwrap();
+            p.id = id.into();
+            p.name = id.into();
+            p.layout_2d = Some(DVec2::new(i as f64 * 0.40, 0.0));
+            p.placement.translation.x = i as f64 * 0.40;
+        }
+        t
+    }
+
+    #[test]
+    fn fix2_h17_mirror_x_and_y_on_surviving_partner_outer_edge_straight_and_curved() {
+        for curved in [false, true] {
+            for axis in [MirrorAxis::X, MirrorAxis::Y] {
+                let mut t = two_v2_panels(0.20, 0.20);
+                if curved {
+                    let b_poly = t.panels[1].polygon.as_mut().unwrap();
+                    b_poly.curves.insert(
+                        "edge_1".into(),
+                        [DVec2::new(0.02, -0.08), DVec2::new(0.19, -0.005)],
+                    );
+                    let len = authoring::edge_length(b_poly, "edge_1").unwrap();
+                    let w = 0.3 * len;
+                    let p0_poly = t.panels[0].polygon.as_mut().unwrap();
+                    p0_poly.points[1].x = w;
+                    p0_poly.points[2].x = w;
+                    t.panels[0].pattern.width = w;
+                }
+                t.seams.push(SeamSpec {
+                    id: "s_ab".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                    b: edge_ref("B", "edge_1", [0.1, 0.4], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: if curved {
+                        vec![[0.25, 0.25]]
+                    } else {
+                        vec![[0.25, 0.6]]
+                    },
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: !curved,
+                });
+                t.seam_zippers.insert(
+                    "s_ab".into(),
+                    SeamZipper {
+                        closed: 0.75,
+                        width_m: 0.01,
+                    },
+                );
+                t.seam_tears.insert("s_ab".into(), vec![[0.20, 0.45]]);
+                t.seam_folds.insert(
+                    "s_ab".into(),
+                    SeamFold {
+                        angle: 110.0,
+                        strength: 2.0,
+                    },
+                );
+                t.seam_strengths.insert("s_ab".into(), 310.0);
+                t.compile().expect("initial H17 template must compile");
+
+                // Active-mirror control
+                let ed_ctrl = authoring::apply(
+                    &t,
+                    Command::Mirror {
+                        panel: "B".into(),
+                        axis,
+                        copy_side: None,
+                    },
+                )
+                .unwrap();
+
+                // Archive P0 -> Mirror B -> Restore P0
+                let archived = run(
+                    &t,
+                    Command::ArchivePanels {
+                        panels: vec!["P0".into()],
+                    },
+                );
+                let mirrored = run(
+                    &archived,
+                    Command::Mirror {
+                        panel: "B".into(),
+                        axis,
+                        copy_side: None,
+                    },
+                );
+                let aid = mirrored.archive[0].id.clone();
+                let ed_rest =
+                    authoring::apply(&mirrored, Command::RestoreArchived { id: aid }).unwrap();
+
+                let s = ed_rest
+                    .template
+                    .seams
+                    .iter()
+                    .find(|s| s.id == "s_ab")
+                    .expect("s_ab must be restored");
+                assert!(
+                    (s.b.range[0] - 0.6).abs() < 1e-12
+                        && (s.b.range[1] - 0.9).abs() < 1e-12
+                        && s.b.reversed,
+                    "H17(curved={curved},axis={axis:?}): expected b.range=[0.6,0.9] reversed=true, got {:?}",
+                    s.b
+                );
+                assert_eq!(ed_rest.template.seam_zippers, ed_ctrl.template.seam_zippers);
+                assert_eq!(ed_rest.template.seam_tears, ed_ctrl.template.seam_tears);
+                assert_eq!(ed_rest.template.seam_folds, ed_ctrl.template.seam_folds);
+                assert_eq!(
+                    ed_rest.template.seam_strengths,
+                    ed_ctrl.template.seam_strengths
+                );
+                assert_eq!(
+                    s.notches,
+                    if curved {
+                        vec![[0.25, 0.25]]
+                    } else {
+                        vec![[0.25, 0.6]]
+                    }
+                );
+
+                let uvs_ctrl = seam_uvs_on_panel(&ed_ctrl.garment, "s_ab", "B");
+                let uvs_rest = seam_uvs_on_panel(&ed_rest.garment, "s_ab", "B");
+                let err = max_uv_diff(&uvs_ctrl, &uvs_rest);
+                assert!(
+                    err < 1e-12,
+                    "H17(curved={curved},axis={axis:?}): UV error vs active control = {err:.3e}"
+                );
+                let tris = front_triangles(&ed_rest.template, &ed_rest.garment);
+                let pieces = vec![true; ed_rest.garment.panels.len()];
+                let welded = weld(&ed_rest.garment, &tris, &pieces);
+                assert!(open_boundary_max_degree(&welded) <= 2);
+            }
+        }
+    }
+
+    #[test]
+    fn fix2_h18_mirror_partner_internal_line_unflipped_vs_hole_edge_flipped() {
+        let mut t = two_v2_panels(0.20, 0.20);
+        t = run(
+            &t,
+            Command::InternalLine {
+                panel: "B".into(),
+                points: vec![DVec2::new(0.03, 0.04), DVec2::new(0.16, 0.07)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        );
+        t = run(
+            &t,
+            Command::InternalShape {
+                panel: "B".into(),
+                kind: InternalShapeKind::Rectangle,
+                center: DVec2::new(0.08, 0.14),
+                size: DVec2::new(0.08, 0.06),
+                count: 1,
+                interval_m: 0.0,
+                angle_degrees: 0.0,
+            },
+        );
+        t = run(
+            &t,
+            Command::ConvertToHole {
+                panel: "B".into(),
+                line: "shape_1".into(),
+            },
+        );
+        let hole_edge = t.panels[1].polygon.as_ref().unwrap().holes[0].edges[0].clone();
+
+        t.seams.push(SeamSpec {
+            id: "s_line".into(),
+            a: edge_ref("P0", "edge_1", [0.0, 0.5], false),
+            b: edge_ref("B", "line_1", [0.1, 0.4], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        t.seams.push(SeamSpec {
+            id: "s_hole".into(),
+            a: edge_ref("P0", "edge_2", [0.0, 0.5], false),
+            b: edge_ref("B", &hole_edge, [0.1, 0.4], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        t.compile().unwrap();
+
+        let ed_ctrl = authoring::apply(
+            &t,
+            Command::Mirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+                copy_side: None,
+            },
+        )
+        .unwrap();
+        let archived = run(
+            &t,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        let mirrored = run(
+            &archived,
+            Command::Mirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+                copy_side: None,
+            },
+        );
+        let aid = mirrored.archive[0].id.clone();
+        let ed_rest = authoring::apply(&mirrored, Command::RestoreArchived { id: aid }).unwrap();
+
+        let err_line = max_uv_diff(
+            &seam_uvs_on_panel(&ed_ctrl.garment, "s_line", "B"),
+            &seam_uvs_on_panel(&ed_rest.garment, "s_line", "B"),
+        );
+        let err_hole = max_uv_diff(
+            &seam_uvs_on_panel(&ed_ctrl.garment, "s_hole", "B"),
+            &seam_uvs_on_panel(&ed_rest.garment, "s_hole", "B"),
+        );
+        assert!(
+            err_line < 1e-12,
+            "H18 internal line UV error = {err_line:.3e}"
+        );
+        assert!(err_hole < 1e-12, "H18 hole edge UV error = {err_hole:.3e}");
+    }
+
+    #[test]
+    fn fix2_h19_v1_rectangular_mirror_fails_atomically_preserving_archive() {
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 1;
+        t.panels[0].id = "P0".into();
+        t.panels[0].polygon = None;
+        t.panels[1].id = "B".into();
+        t.panels[1].polygon = None;
+        t.seams = vec![SeamSpec {
+            id: "s_top".into(),
+            a: BoundaryRef {
+                panel: "P0".into(),
+                side: Side::Top,
+                edge: None,
+                range: [0.1, 0.4],
+                reversed: false,
+            },
+            b: BoundaryRef {
+                panel: "B".into(),
+                side: Side::Top,
+                edge: None,
+                range: [0.1, 0.4],
+                reversed: false,
+            },
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        }];
+        let archived = run(
+            &t,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        for axis in [MirrorAxis::X, MirrorAxis::Y] {
+            let err = authoring::apply(
+                &archived,
+                Command::Mirror {
+                    panel: "B".into(),
+                    axis,
+                    copy_side: None,
+                },
+            )
+            .err()
+            .expect("H19: v1 rectangular Mirror remains explicitly unsupported");
+            assert!(err.contains("v2 polygonal"), "got: {err}");
+        }
+        // Restoring after refused Mirror succeeds identically.
+        let aid = archived.archive[0].id.clone();
+        let restored = run(&archived, Command::RestoreArchived { id: aid });
+        assert_eq!(restored.seams[0].b.range, [0.1, 0.4]);
+    }
+
+    #[test]
+    fn fix2_h20_mn_tail_outer_line_hole_double_mirror_save_reload_and_undo_redo() {
+        let mut t = two_v2_panels(0.20, 0.20);
+        t = run(
+            &t,
+            Command::InternalLine {
+                panel: "B".into(),
+                points: vec![DVec2::new(0.03, 0.04), DVec2::new(0.16, 0.07)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        );
+        t = run(
+            &t,
+            Command::InternalShape {
+                panel: "B".into(),
+                kind: InternalShapeKind::Rectangle,
+                center: DVec2::new(0.08, 0.14),
+                size: DVec2::new(0.08, 0.06),
+                count: 1,
+                interval_m: 0.0,
+                angle_degrees: 0.0,
+            },
+        );
+        t = run(
+            &t,
+            Command::ConvertToHole {
+                panel: "B".into(),
+                line: "shape_1".into(),
+            },
+        );
+        let hole_edge = t.panels[1].polygon.as_ref().unwrap().holes[0].edges[0].clone();
+        t.seams.push(SeamSpec {
+            id: "s_chain".into(),
+            a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+            a_tail: vec![edge_ref("P0", "edge_2", [0.0, 1.0], false)],
+            b: edge_ref("B", "edge_1", [0.1, 0.4], false),
+            b_tail: vec![
+                edge_ref("B", "line_1", [0.1, 0.6], false),
+                edge_ref("B", &hole_edge, [0.2, 0.7], false),
+            ],
+            reverse_b: false,
+            notches: vec![[0.2, 0.25], [0.7, 0.75]],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        let g0 = t.compile().unwrap();
+        let uvs0 = seam_uvs_on_panel(&g0, "s_chain", "B");
+
+        // Active single-mirror control
+        let ed_ctrl = authoring::apply(
+            &t,
+            Command::Mirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+                copy_side: None,
+            },
+        )
+        .unwrap();
+        let uvs_ctrl = seam_uvs_on_panel(&ed_ctrl.garment, "s_chain", "B");
+
+        // History: Archive -> Mirror(X) -> JSON/.fcraft reload -> Restore
+        let mut history = History::default();
+        let mut snaps = vec![t.clone()];
+        let mut curr = t.clone();
+        let apply_step = |curr: &mut GarmentTemplate,
+                          history: &mut History,
+                          snaps: &mut Vec<GarmentTemplate>,
+                          cmd: Command| {
+            let ed = authoring::apply(curr, cmd).unwrap();
+            history.record_named(curr.clone(), "step");
+            *curr = ed.template;
+            snaps.push(curr.clone());
+        };
+        apply_step(
+            &mut curr,
+            &mut history,
+            &mut snaps,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        apply_step(
+            &mut curr,
+            &mut history,
+            &mut snaps,
+            Command::Mirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+                copy_side: None,
+            },
+        );
+
+        // Save/reload JSON and .fcraft while archived
+        let json_rt: GarmentTemplate =
+            serde_json::from_str(&serde_json::to_string(&curr).unwrap()).unwrap();
+        let aid = json_rt.archive[0].id.clone();
+        let ed_json = authoring::apply(&json_rt, Command::RestoreArchived { id: aid }).unwrap();
+        assert!(
+            max_uv_diff(
+                &uvs_ctrl,
+                &seam_uvs_on_panel(&ed_json.garment, "s_chain", "B")
+            ) < 1e-12,
+            "H20 single mirror + JSON reload must match active control"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fc_path = tmp.path().join("h20.fcraft");
+        let mannequin =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/makehuman/mannequin.obj");
+        let mut proj = FittingProject::basic(GarmentKind::Tshirt, 0, mannequin);
+        proj.template = curr.clone();
+        fcraft::save(&proj, &fc_path).unwrap();
+        let fc_loaded = fcraft::open(&fc_path).unwrap().project.template;
+        let aid_fc = fc_loaded.archive[0].id.clone();
+        let ed_fc = authoring::apply(&fc_loaded, Command::RestoreArchived { id: aid_fc }).unwrap();
+        assert!(
+            max_uv_diff(
+                &uvs_ctrl,
+                &seam_uvs_on_panel(&ed_fc.garment, "s_chain", "B")
+            ) < 1e-12,
+            "H20 single mirror + .fcraft reload must match active control"
+        );
+
+        // Double-mirror involution while archived -> restores exact initial uvs0
+        let twice = run(
+            &curr,
+            Command::Mirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+                copy_side: None,
+            },
+        );
+        let aid2 = twice.archive[0].id.clone();
+        let ed_twice = authoring::apply(&twice, Command::RestoreArchived { id: aid2 }).unwrap();
+        assert!(
+            max_uv_diff(&uvs0, &seam_uvs_on_panel(&ed_twice.garment, "s_chain", "B")) < 1e-12,
+            "H20 double mirror must restore exact initial UVs"
+        );
+
+        // Restore + full Undo/Redo traversal
+        let aid_live = curr.archive[0].id.clone();
+        apply_step(
+            &mut curr,
+            &mut history,
+            &mut snaps,
+            Command::RestoreArchived { id: aid_live },
+        );
+        for expected in snaps.iter().rev().skip(1) {
+            curr = history.restore(&curr, false).unwrap().template;
+            curr.compile().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&curr).unwrap(),
+                serde_json::to_vec(expected).unwrap()
+            );
+        }
+        for expected in snaps.iter().skip(1) {
+            curr = history.restore(&curr, true).unwrap().template;
+            curr.compile().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&curr).unwrap(),
+                serde_json::to_vec(expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h21_linked_mirror_sync_unlink_and_mirror_while_archived() {
+        let mut t = two_v2_panels(0.20, 0.20);
+        t.seams.push(SeamSpec {
+            id: "s_ab".into(),
+            a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+            b: edge_ref("B", "edge_1", [0.1, 0.4], false),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        let linked = run(
+            &t,
+            Command::LinkedMirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+            },
+        );
+        let b_mirror = linked
+            .panels
+            .iter()
+            .find(|p| p.id != "P0" && p.id != "B")
+            .unwrap()
+            .id
+            .clone();
+
+        // Active control sequence
+        let ctrl1 = run(
+            &linked,
+            Command::MovePoints {
+                panel: b_mirror.clone(),
+                points: vec![1],
+                delta: DVec2::new(0.01, -0.015),
+            },
+        );
+        let ctrl2 = run(&ctrl1, Command::UnlinkMirror { panel: "B".into() });
+        let ed_ctrl = authoring::apply(
+            &ctrl2,
+            Command::Mirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+                copy_side: None,
+            },
+        )
+        .unwrap();
+
+        // Archived sequence
+        let arch = run(
+            &linked,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        assert!(
+            authoring::apply(
+                &arch,
+                Command::Mirror {
+                    panel: "B".into(),
+                    axis: MirrorAxis::X,
+                    copy_side: None,
+                },
+            )
+            .is_err(),
+            "H21: direct Mirror while linked must fail atomically"
+        );
+        let a1 = run(
+            &arch,
+            Command::MovePoints {
+                panel: b_mirror,
+                points: vec![1],
+                delta: DVec2::new(0.01, -0.015),
+            },
+        );
+        let a2 = run(&a1, Command::UnlinkMirror { panel: "B".into() });
+        let a3 = run(
+            &a2,
+            Command::Mirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+                copy_side: None,
+            },
+        );
+        let aid = a3.archive[0].id.clone();
+        let ed_rest = authoring::apply(&a3, Command::RestoreArchived { id: aid }).unwrap();
+        let err = max_uv_diff(
+            &seam_uvs_on_panel(&ed_ctrl.garment, "s_ab", "B"),
+            &seam_uvs_on_panel(&ed_rest.garment, "s_ab", "B"),
+        );
+        assert!(err < 1e-12, "H21 UV error vs active control = {err:.3e}");
+    }
+
+    #[test]
+    fn fix2_h22_inplace_topology_edits_on_surviving_partner_never_strand_archive() {
+        let make_fixture = |target_edge: &str, allow_ease: bool| {
+            let mut t = two_v2_panels(0.20, 0.20);
+            t = run(
+                &t,
+                Command::InternalLine {
+                    panel: "B".into(),
+                    points: vec![DVec2::new(0.10, 0.02), DVec2::new(0.10, 0.18)],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            );
+            t.seams.push(SeamSpec {
+                id: "s_cross".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                b: edge_ref("B", target_edge, [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease,
+            });
+            t.seam_folds.insert(
+                "s_cross".into(),
+                SeamFold {
+                    angle: 110.0,
+                    strength: 1.5,
+                },
+            );
+            t.compile().unwrap();
+            run(
+                &t,
+                Command::ArchivePanels {
+                    panels: vec!["P0".into()],
+                },
+            )
+        };
+
+        // H22a: SplitBoundary (both allow_ease=false and allow_ease=true) -> RestoreArchived succeeds cleanly
+        for allow_ease in [false, true] {
+            let arch = make_fixture("edge_1", allow_ease);
+            let split = run(
+                &arch,
+                Command::SplitBoundary {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                    at_m: 0.10,
+                },
+            );
+            let aid = split.archive[0].id.clone();
+            let rest = run(&split, Command::RestoreArchived { id: aid });
+            assert!(rest.archive.is_empty());
+            assert!(rest.panels.iter().any(|p| p.id == "P0"));
+            assert!(
+                rest.seams.is_empty() && rest.seam_folds.is_empty(),
+                "H22a(allow_ease={allow_ease}): invalidated archived seam must be pruned cleanly"
+            );
+            rest.compile().unwrap();
+        }
+
+        // H22b: RemoveLine on B.line_1
+        {
+            let arch = make_fixture("line_1", true);
+            let removed = run(
+                &arch,
+                Command::RemoveLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                },
+            );
+            let aid = removed.archive[0].id.clone();
+            let rest = run(&removed, Command::RestoreArchived { id: aid });
+            assert!(rest.archive.is_empty() && rest.seams.is_empty() && rest.seam_folds.is_empty());
+            rest.compile().unwrap();
+        }
+
+        // H22c: DartCutSew on B.edge_1 (without internal line on B)
+        {
+            let mut arch = make_fixture("edge_1", false);
+            arch.panels
+                .iter_mut()
+                .find(|p| p.id == "B")
+                .unwrap()
+                .polygon
+                .as_mut()
+                .unwrap()
+                .lines
+                .clear();
+            let dart = run(
+                &arch,
+                Command::DartCutSew {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                    left_t: 0.35,
+                    right_t: 0.65,
+                    apex: DVec2::new(0.10, 0.07),
+                },
+            );
+            let aid = dart.archive[0].id.clone();
+            let rest = run(&dart, Command::RestoreArchived { id: aid });
+            assert!(rest.archive.is_empty() && rest.panels.iter().any(|p| p.id == "P0"));
+            assert!(!rest.seams.iter().any(|s| s.id == "s_cross"));
+            assert!(!rest.seam_folds.contains_key("s_cross"));
+            rest.compile().unwrap();
+        }
+
+        // H22d: CutAndSew & SlashSpread on B.line_1
+        for use_slash in [false, true] {
+            let arch = make_fixture("edge_1", false);
+            let edited = if use_slash {
+                run(
+                    &arch,
+                    Command::SlashSpread {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        degrees: 15.0,
+                        side: SpreadSide::Right,
+                    },
+                )
+            } else {
+                run(
+                    &arch,
+                    Command::CutAndSew {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                    },
+                )
+            };
+            let aid = edited.archive[0].id.clone();
+            let rest = run(&edited, Command::RestoreArchived { id: aid });
+            assert!(rest.archive.is_empty() && rest.panels.iter().any(|p| p.id == "P0"));
+            assert!(!rest.seams.iter().any(|s| s.id == "s_cross"));
+            assert!(!rest.seam_folds.contains_key("s_cross"));
+            rest.compile().unwrap();
+        }
+
+        // H22e: Unfold on B.edge_1
+        {
+            let arch = make_fixture("edge_1", true);
+            let unfolded = run(
+                &arch,
+                Command::Unfold {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                },
+            );
+            let aid = unfolded.archive[0].id.clone();
+            let rest = run(&unfolded, Command::RestoreArchived { id: aid });
+            assert!(rest.archive.is_empty() && rest.seams.is_empty() && rest.seam_folds.is_empty());
+            rest.compile().unwrap();
+        }
+    }
+}

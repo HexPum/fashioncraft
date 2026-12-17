@@ -158,7 +158,11 @@ pub(super) fn mirror(
         }
         Ok(new_id)
     } else {
-        for s in &mut t.seams {
+        for s in t
+            .seams
+            .iter_mut()
+            .chain(t.archive.iter_mut().flat_map(|a| a.seams.iter_mut()))
+        {
             for r in s.references_mut() {
                 if r.panel == id && r.edge.as_ref().is_some_and(|n| reversed.contains(n)) {
                     r.range = [1. - r.range[1], 1. - r.range[0]];

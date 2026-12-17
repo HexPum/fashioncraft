@@ -458,6 +458,7 @@ fn split_along(
     // or zippers via `sewn_edit::carry_seam_data`), then move every reference to its piece/part.
     let done = split_crossing_seams(&mut template.seams, panel, &[(&ei, ti), (&ej, tj)])?;
     super::sewn_edit::carry_seam_data(template, &done)?;
+    super::prune_archived_seams(template, |s| s.references().any(|r| r.panel == panel));
     let move_ref = |r: &mut BoundaryRef| {
         if r.panel != panel {
             return;
@@ -1069,7 +1070,16 @@ pub(super) fn merge_along_seam(
     template.panels[index] = kept;
     template.panels.retain(|p| p.id != b_id);
     template.seams.retain(|s| s.id != seam.id);
-    for s in &mut template.seams {
+    super::prune_archived_seams(template, |s| {
+        s.references().any(|r| {
+            (r.panel == a_id && r.edge == seam.a.edge) || (r.panel == b_id && r.edge == seam.b.edge)
+        })
+    });
+    for s in template
+        .seams
+        .iter_mut()
+        .chain(template.archive.iter_mut().flat_map(|a| a.seams.iter_mut()))
+    {
         for r in s.references_mut() {
             if r.panel == b_id {
                 r.panel = a_id.clone();
@@ -1160,6 +1170,10 @@ pub(super) fn unfold(
     {
         return Err("Clear the elastic or tape on the fold boundary first".into());
     }
+    super::prune_archived_seams(template, |s| {
+        s.references()
+            .any(|r| r.panel == panel && r.edge.as_deref() == Some(edge))
+    });
     let (p0, p1) = (polygon.points[i], polygon.points[(i + 1) % n]);
     let d = (p1 - p0).normalize_or_zero();
     if d == DVec2::ZERO {
@@ -1679,6 +1693,9 @@ pub(super) fn replace_outline(
             "Clear the elastic, tape or folds on the outline and on the shape first".into(),
         );
     }
+    let gone_edges: BTreeSet<String> = std::iter::once(line.to_string())
+        .chain(polygon.edges.iter().cloned())
+        .collect();
     let mut outline =
         crate::garment::shapes2d::shape_outline_polygon(shape, polygon.meshing_settings())?;
     let ring = shape.samples()?;
@@ -1693,6 +1710,10 @@ pub(super) fn replace_outline(
         }
         lines.push(l.clone());
     }
+    super::prune_archived_seams(template, |s| {
+        s.references()
+            .any(|r| r.panel == panel && r.edge.as_deref().is_some_and(|e| gone_edges.contains(e)))
+    });
     for hole in &polygon.holes {
         if !hole.points.iter().all(|p| inside(&ring, *p)) {
             return Err("A hole lies outside the new outline; delete it first".into());
