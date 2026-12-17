@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, HashMap};
 
 /// A point this close to an end of its edge (as a share of the edge) is that end.
 const SNAP: f64 = 1e-6;
+/// Exact deduplication tolerance used inside ambiguous `<= SNAP` split clusters (multi-hop
+/// chains wider than `SNAP` or distinct points of one seam within `SNAP`) so split vertex
+/// creation never depends on seam insertion order or collapses distinct seam endpoints.
+const EXACT_SNAP: f64 = 1e-12;
 
 /// A vertex added on an edge of a piece: `edge[0]` moved `t` of the way to `edge[1]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,7 +107,8 @@ impl Welded {
         self.at
             .get(&(a.min(b), a.max(b)))?
             .iter()
-            .find(|(s, _)| (s - t).abs() <= SNAP)
+            .filter(|(s, _)| (s - t).abs() <= SNAP)
+            .min_by(|x, y| (x.0 - t).abs().total_cmp(&(y.0 - t).abs()))
             .map(|(_, v)| *v)
     }
 }
@@ -157,6 +162,54 @@ pub fn weld(garment: &CompiledGarment, triangles: &[[usize; 3]], pieces: &[bool]
                 || edge.contains_key(&(a, b))
                 || edge.contains_key(&(b, a)))
     };
+    // Pre-scan interior split parameters per edge to detect order-dependent `<= SNAP`
+    // clusters (diameter > SNAP, or two distinct points from the same seam within SNAP).
+    // Only those ambiguous clusters switch from `SNAP` to `EXACT_SNAP`; every ordinary edge
+    // follows the exact `SNAP` path bit-identically.
+    let mut raw_edge_splits: BTreeMap<(usize, usize), Vec<(f64, usize)>> = BTreeMap::new();
+    for (seam_idx, seam) in garment.seams.iter().enumerate() {
+        for [a, b] in seam.weld_pairs() {
+            if weldable(*a) && weldable(*b) {
+                for p in [*a, *b] {
+                    let [(u, wu), (v, wv)] = p;
+                    if wv > SNAP && wu > SNAP {
+                        let key = (u.min(v), u.max(v));
+                        let t = if u < v { wv } else { wu };
+                        raw_edge_splits.entry(key).or_default().push((t, seam_idx));
+                    }
+                }
+            }
+        }
+    }
+    let mut ambiguous_clusters: HashMap<(usize, usize), Vec<[f64; 2]>> = HashMap::new();
+    for (key, mut pts) in raw_edge_splits {
+        if pts.len() < 2 {
+            continue;
+        }
+        pts.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+        let mut start = 0usize;
+        while start < pts.len() {
+            let mut end = start;
+            while end + 1 < pts.len() && pts[end + 1].0 - pts[end].0 <= SNAP {
+                end += 1;
+            }
+            if end > start {
+                let lo = pts[start].0;
+                let hi = pts[end].0;
+                let diameter_exceeds_snap = hi - lo > SNAP;
+                let same_seam_distinct = !diameter_exceeds_snap
+                    && (start..=end).any(|i| {
+                        ((i + 1)..=end).any(|j| {
+                            pts[i].1 == pts[j].1 && (pts[j].0 - pts[i].0).abs() > EXACT_SNAP
+                        })
+                    });
+                if diameter_exceeds_snap || same_seam_distinct {
+                    ambiguous_clusters.entry(key).or_default().push([lo, hi]);
+                }
+            }
+            start = end + 1;
+        }
+    }
     let mut locate = |p: [(usize, f64); 2]| -> usize {
         let [(a, wa), (b, wb)] = p;
         if wb <= SNAP {
@@ -167,8 +220,17 @@ pub fn weld(garment: &CompiledGarment, triangles: &[[usize; 3]], pieces: &[bool]
         }
         let key = (a.min(b), a.max(b));
         let t = if a < b { wb } else { wa };
+        let tol = if ambiguous_clusters.get(&key).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|&[lo, hi]| t >= lo - EXACT_SNAP && t <= hi + EXACT_SNAP)
+        }) {
+            EXACT_SNAP
+        } else {
+            SNAP
+        };
         let list = splits.entry(key).or_default();
-        if let Some((_, v)) = list.iter().find(|(s, _)| (s - t).abs() <= SNAP) {
+        if let Some((_, v)) = list.iter().find(|(s, _)| (s - t).abs() <= tol) {
             return *v;
         }
         let v = n + added.len();

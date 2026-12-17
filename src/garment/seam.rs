@@ -420,6 +420,7 @@ impl CompiledSeam {
         until: f64,
         torn: &[[f64; 2]],
     ) -> Result<Self, String> {
+        let has_tears = !torn.is_empty();
         let open = |s: f64| torn.iter().any(|[lo, hi]| s > lo + 1e-12 && s < hi - 1e-12);
         if !until.is_finite() || until <= 0. || until > 1. {
             return Err("A seam is sewn over a share of 0 to 1 of its length".into());
@@ -512,17 +513,54 @@ impl CompiledSeam {
                 .iter()
                 .map(|s| StitchPoint::limit(a, b, *s, interpolate(&knots, *s, 0), true)),
         );
-        let pairs = partition
-            .iter()
-            .filter(|s| !open(**s))
-            .map(|s| [a.point(*s), b.point(interpolate(&knots, *s, 0))])
-            .chain(joints.iter().map(|s| {
-                [
-                    a.point_limit(*s, true),
-                    b.point_limit(interpolate(&knots, *s, 0), true),
-                ]
-            }))
-            .collect();
+        let pairs = if !has_tears {
+            partition
+                .iter()
+                .map(|s| [a.point(*s), b.point(interpolate(&knots, *s, 0))])
+                .chain(joints.iter().map(|s| {
+                    [
+                        a.point_limit(*s, true),
+                        b.point_limit(interpolate(&knots, *s, 0), true),
+                    ]
+                }))
+                .collect()
+        } else {
+            let mut sorted_joints = joints.clone();
+            sorted_joints.sort_by(f64::total_cmp);
+            sorted_joints.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+            let mut out = Vec::new();
+            for (idx, &s) in partition.iter().enumerate() {
+                if open(s) {
+                    continue;
+                }
+                let left_closed = idx > 0 && !open(0.5 * (partition[idx - 1] + s));
+                let right_closed =
+                    idx + 1 < partition.len() && !open(0.5 * (s + partition[idx + 1]));
+                let jpos = sorted_joints.partition_point(|&js| js < s - 1e-12);
+                let is_joint = sorted_joints
+                    .get(jpos)
+                    .is_some_and(|&js| (s - js).abs() <= 1e-12);
+                let keep = if is_joint {
+                    right_closed
+                } else {
+                    left_closed || right_closed
+                };
+                if keep {
+                    out.push([a.point(s), b.point(interpolate(&knots, s, 0))]);
+                }
+            }
+            for &s in &sorted_joints {
+                let prev_idx = partition.partition_point(|&p| p < s - 1e-12);
+                let left_closed = prev_idx > 0 && !open(0.5 * (partition[prev_idx - 1] + s));
+                if left_closed {
+                    out.push([
+                        a.point_limit(s, true),
+                        b.point_limit(interpolate(&knots, s, 0), true),
+                    ]);
+                }
+            }
+            out
+        };
         let guides = (0..=8)
             .map(|i| {
                 let t = until * i as f64 / 8.;

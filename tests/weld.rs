@@ -5001,3 +5001,488 @@ mod step3_multilayer_weld {
         }
     }
 }
+
+mod track_a_fix2_weld_equiv {
+    use fashioncraft::{
+        garment::{
+            CompiledGarment,
+            seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
+            template::{GarmentTemplate, SeamZipper},
+        },
+        gltf_export::front_triangles,
+        weld::{Welded, weld},
+    };
+    use std::collections::{BTreeSet, HashMap};
+
+    fn base(n: usize, nx: usize) -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let p0 = t.panels[0].clone();
+        t.seams.clear();
+        t.panels = (0..n)
+            .map(|i| {
+                let mut p = p0.clone();
+                p.id = format!("P{i}");
+                p.name = p.id.clone();
+                p.polygon = None;
+                p.pattern.width = 0.2;
+                p.pattern.height = 0.1;
+                p.pattern.nx = nx;
+                p.pattern.ny = 1;
+                p.placement.translation.z = 0.01 * i as f64;
+                p.pins.clear();
+                p
+            })
+            .collect();
+        t
+    }
+
+    fn r(p: usize, range: [f64; 2]) -> BoundaryRef {
+        BoundaryRef {
+            panel: format!("P{p}"),
+            side: Side::Top,
+            edge: None,
+            range,
+            reversed: false,
+        }
+    }
+
+    fn seam(id: &str, a: BoundaryRef, b: BoundaryRef, notches: Vec<[f64; 2]>) -> SeamSpec {
+        SeamSpec {
+            id: id.into(),
+            a,
+            b,
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches,
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: false,
+        }
+    }
+
+    fn flip_seam_sides(spec: &SeamSpec) -> SeamSpec {
+        let mut s = spec.clone();
+        std::mem::swap(&mut s.a, &mut s.b);
+        std::mem::swap(&mut s.a_tail, &mut s.b_tail);
+        if !s.reverse_b {
+            for n in &mut s.notches {
+                n.swap(0, 1);
+            }
+        } else {
+            s.notches = s
+                .notches
+                .iter()
+                .rev()
+                .map(|&[na, nb]| [1.0 - nb, 1.0 - na])
+                .collect();
+        }
+        s
+    }
+
+    fn open_boundary_max_degree(w: &Welded) -> usize {
+        let mut uses: HashMap<(usize, usize), usize> = HashMap::new();
+        for list in &w.triangles {
+            for t in list {
+                for i in 0..3 {
+                    let (a, b) = (w.group[t[i]], w.group[t[(i + 1) % 3]]);
+                    *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+                }
+            }
+        }
+        let mut deg: HashMap<usize, usize> = HashMap::new();
+        for ((a, b), u) in uses {
+            if u == 1 {
+                *deg.entry(a).or_default() += 1;
+                *deg.entry(b).or_default() += 1;
+            }
+        }
+        deg.values().copied().max().unwrap_or(0)
+    }
+
+    fn weld_all(t: &GarmentTemplate) -> (CompiledGarment, Welded) {
+        let g = t.compile().expect("template must compile");
+        let tris = front_triangles(t, &g);
+        let pieces = vec![true; g.panels.len()];
+        let w = weld(&g, &tris, &pieces);
+        (g, w)
+    }
+
+    fn top_vertex(g: &CompiledGarment, panel_id: &str, u_target: f64) -> usize {
+        let pr = g.panels.iter().find(|p| p.id == panel_id).unwrap();
+        pr.vertices
+            .clone()
+            .find(|&v| (g.mesh.uv[v].y).abs() < 1e-9 && (g.mesh.uv[v].x - u_target).abs() < 1e-9)
+            .expect("top vertex not found")
+    }
+
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        fn rec(cur: &mut Vec<usize>, used: &mut Vec<bool>, out: &mut Vec<Vec<usize>>) {
+            if cur.len() == used.len() {
+                out.push(cur.clone());
+                return;
+            }
+            for i in 0..used.len() {
+                if !used[i] {
+                    used[i] = true;
+                    cur.push(i);
+                    rec(cur, used, out);
+                    cur.pop();
+                    used[i] = false;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        rec(&mut Vec::new(), &mut vec![false; n], &mut out);
+        out
+    }
+
+    #[test]
+    fn fix2_h23_split_seam_with_tear_and_two_layer_tear_controls() {
+        // H23a: 3-layer whole vs split at 0.5 with tear [0.75, 1.0] / local [0.5, 1.0]
+        {
+            let mut t_whole = base(3, 4);
+            t_whole.seams = vec![
+                seam("s_ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![]),
+                seam("s_hb", r(0, [0.0, 0.25]), r(2, [0.0, 0.25]), vec![]),
+            ];
+            t_whole.seam_tears.insert("s_ha".into(), vec![[0.75, 1.0]]);
+
+            let mut t_split = base(3, 4);
+            t_split.seams = vec![
+                seam("s_ha1", r(0, [0.0, 0.5]), r(1, [0.0, 0.5]), vec![]),
+                seam("s_ha2", r(0, [0.5, 1.0]), r(1, [0.5, 1.0]), vec![]),
+                seam("s_hb", r(0, [0.0, 0.25]), r(2, [0.0, 0.25]), vec![]),
+            ];
+            t_split.seam_tears.insert("s_ha2".into(), vec![[0.5, 1.0]]);
+
+            let (_, w_whole) = weld_all(&t_whole);
+            let (g_split, w_split) = weld_all(&t_split);
+            assert_eq!(w_whole.groups, 27, "H23a whole groups");
+            assert_eq!(
+                w_split.groups, w_whole.groups,
+                "H23a split must match whole groups (must not weld across tear at 1.0)"
+            );
+            let h1 = top_vertex(&g_split, "P0", 0.20);
+            let a1 = top_vertex(&g_split, "P1", 0.20);
+            assert_ne!(
+                w_split.group[h1], w_split.group[a1],
+                "H23a torn endpoint at 1.0 must stay open"
+            );
+            assert!(open_boundary_max_degree(&w_whole) <= 2);
+            assert!(open_boundary_max_degree(&w_split) <= 2);
+        }
+
+        // H23b: 2-layer 1-edge tear [0.75, 1.0] and mirror [0.0, 0.25]
+        for (label, tear, open_u) in [
+            ("H23b_right", [0.75, 1.0], 0.20),
+            ("H23b_left", [0.0, 0.25], 0.0),
+        ] {
+            let mut t = base(2, 4);
+            t.seams = vec![seam("s_ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![])];
+            t.seam_tears.insert("s_ha".into(), vec![tear]);
+            let (g, w) = weld_all(&t);
+            assert_eq!(
+                w.groups, 16,
+                "{label}: groups must leave torn endpoint open"
+            );
+            let hv = top_vertex(&g, "P0", open_u);
+            let av = top_vertex(&g, "P1", open_u);
+            assert_ne!(
+                w.group[hv], w.group[av],
+                "{label}: torn corner must stay open"
+            );
+            assert!(open_boundary_max_degree(&w) <= 2, "{label}: manifold check");
+        }
+
+        // H23c: 2-layer 2-edge tear [0.5, 1.0] (must not create degree-4 bow-tie pinch)
+        {
+            let mut t = base(2, 4);
+            t.seams = vec![seam("s_ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![])];
+            t.seam_tears.insert("s_ha".into(), vec![[0.5, 1.0]]);
+            let (g, w) = weld_all(&t);
+            assert_eq!(w.groups, 17, "H23c groups");
+            let hv = top_vertex(&g, "P0", 0.20);
+            let av = top_vertex(&g, "P1", 0.20);
+            assert_ne!(w.group[hv], w.group[av]);
+            assert_eq!(
+                open_boundary_max_degree(&w),
+                2,
+                "H23c must not create degree-4 bow-tie pinch"
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h24_split_seam_zipper_tear_reverse_b_and_mn_torn_leaf() {
+        // H24a: Partial zipper + abutting tear
+        {
+            let mut t_whole = base(3, 4);
+            t_whole.seams = vec![
+                seam("s_ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![]),
+                seam("s_hb", r(0, [0.0, 0.25]), r(2, [0.0, 0.25]), vec![]),
+            ];
+            t_whole.seam_zippers.insert(
+                "s_ha".into(),
+                SeamZipper {
+                    closed: 0.75,
+                    width_m: 0.01,
+                },
+            );
+            t_whole.seam_tears.insert("s_ha".into(), vec![[0.5, 0.75]]);
+
+            let mut t_split = base(3, 4);
+            t_split.seams = vec![
+                seam("s_ha1", r(0, [0.0, 0.5]), r(1, [0.0, 0.5]), vec![]),
+                seam("s_ha2", r(0, [0.5, 1.0]), r(1, [0.5, 1.0]), vec![]),
+                seam("s_hb", r(0, [0.0, 0.25]), r(2, [0.0, 0.25]), vec![]),
+            ];
+            t_split.seam_zippers.insert(
+                "s_ha2".into(),
+                SeamZipper {
+                    closed: 0.5,
+                    width_m: 0.01,
+                },
+            );
+            t_split.seam_tears.insert("s_ha2".into(), vec![[0.0, 0.5]]);
+
+            let (_, w_whole) = weld_all(&t_whole);
+            let (_, w_split) = weld_all(&t_split);
+            assert_eq!(w_whole.groups, 28, "H24a whole groups");
+            assert_eq!(w_split.groups, 28, "H24a split groups must match whole");
+            assert!(open_boundary_max_degree(&w_split) <= 2);
+        }
+
+        // H24b: reverse_b = true
+        {
+            let mut t_whole = base(3, 4);
+            let mut s_ha = seam("s_ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![]);
+            s_ha.reverse_b = true;
+            t_whole.seams = vec![
+                s_ha,
+                seam("s_hb", r(0, [0.0, 0.25]), r(2, [0.0, 0.25]), vec![]),
+            ];
+            t_whole.seam_tears.insert("s_ha".into(), vec![[0.75, 1.0]]);
+
+            let mut t_split = base(3, 4);
+            let mut s_ha1 = seam("s_ha1", r(0, [0.0, 0.5]), r(1, [0.5, 1.0]), vec![]);
+            s_ha1.reverse_b = true;
+            let mut s_ha2 = seam("s_ha2", r(0, [0.5, 1.0]), r(1, [0.0, 0.5]), vec![]);
+            s_ha2.reverse_b = true;
+            t_split.seams = vec![
+                s_ha1,
+                s_ha2,
+                seam("s_hb", r(0, [0.0, 0.25]), r(2, [0.0, 0.25]), vec![]),
+            ];
+            t_split.seam_tears.insert("s_ha2".into(), vec![[0.5, 1.0]]);
+
+            let (_, w_whole) = weld_all(&t_whole);
+            let (_, w_split) = weld_all(&t_split);
+            assert_eq!(w_whole.groups, 27, "H24b whole groups");
+            assert_eq!(w_split.groups, 27, "H24b split groups must match whole");
+            assert!(open_boundary_max_degree(&w_split) <= 2);
+        }
+
+        // H24c: 3-layer stack on 2nd half [0.5, 0.75] control
+        {
+            let mut t_whole = base(3, 4);
+            t_whole.seams = vec![
+                seam("s_ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![]),
+                seam("s_hb", r(0, [0.5, 0.75]), r(2, [0.5, 0.75]), vec![]),
+            ];
+            t_whole.seam_tears.insert("s_ha".into(), vec![[0.75, 1.0]]);
+
+            let mut t_split = base(3, 4);
+            t_split.seams = vec![
+                seam("s_ha1", r(0, [0.0, 0.5]), r(1, [0.0, 0.5]), vec![]),
+                seam("s_ha2", r(0, [0.5, 1.0]), r(1, [0.5, 1.0]), vec![]),
+                seam("s_hb", r(0, [0.5, 0.75]), r(2, [0.5, 0.75]), vec![]),
+            ];
+            t_split.seam_tears.insert("s_ha2".into(), vec![[0.5, 1.0]]);
+
+            let (_, w_whole) = weld_all(&t_whole);
+            let (_, w_split) = weld_all(&t_split);
+            assert_eq!(w_whole.groups, 27);
+            assert_eq!(w_split.groups, 27);
+            assert!(open_boundary_max_degree(&w_split) <= 2);
+        }
+
+        // H24d: M:N b_tail chain [P1, P2] torn on [0.5, 1.0] so P2 is 100% torn
+        {
+            let mut t = base(3, 2);
+            t.panels[0].pattern.width = 0.20;
+            t.panels[1].pattern.width = 0.10;
+            t.panels[2].pattern.width = 0.10;
+            let mut s_mn = seam("s_mn", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![]);
+            s_mn.b_tail = vec![r(2, [0.0, 1.0])];
+            t.seams = vec![s_mn];
+            t.seam_tears.insert("s_mn".into(), vec![[0.5, 1.0]]);
+
+            let (g, w) = weld_all(&t);
+            let p0_groups: BTreeSet<usize> =
+                g.panels[0].vertices.clone().map(|v| w.group[v]).collect();
+            let p2_pinched = g.panels[2]
+                .vertices
+                .clone()
+                .any(|v| p0_groups.contains(&w.group[v]));
+            assert!(
+                !p2_pinched,
+                "H24d: 100%-torn P2 must share zero weld groups with P0"
+            );
+            assert_eq!(open_boundary_max_degree(&w), 2);
+        }
+    }
+
+    #[test]
+    fn fix2_h25_seam_order_panel_order_and_flip_invariance_within_snap() {
+        for with_z in [false, true] {
+            let n = if with_z { 4 } else { 3 };
+            let mut t0 = base(n, 1);
+            t0.panels[0].id = "H".into();
+            t0.panels[0].pattern.width = 0.20;
+            t0.panels[0].pattern.nx = 1;
+            t0.panels[1].id = "X".into();
+            t0.panels[1].pattern.width = 0.10;
+            t0.panels[1].pattern.nx = 1;
+            t0.panels[2].id = "Y".into();
+            t0.panels[2].pattern.width = 0.20;
+            t0.panels[2].pattern.nx = 4;
+            if with_z {
+                t0.panels[3].id = "Z".into();
+                t0.panels[3].pattern.width = 0.05;
+                t0.panels[3].pattern.nx = 1;
+            }
+            let pref = |id: &str, range: [f64; 2]| BoundaryRef {
+                panel: id.into(),
+                side: Side::Top,
+                edge: None,
+                range,
+                reversed: false,
+            };
+            let mut s_hy = seam(
+                "s_hy",
+                pref("H", [0.50000075, 1.0]),
+                pref("Y", [0.0, 1.0]),
+                vec![[0.0000015, 0.25]],
+            );
+            s_hy.allow_ease = true;
+            let mut base_seams = vec![
+                seam("s_hx", pref("H", [0.0, 0.5]), pref("X", [0.0, 1.0]), vec![]),
+                s_hy,
+            ];
+            if with_z {
+                base_seams.push(seam(
+                    "s_hz",
+                    pref("H", [0.0, 0.25]),
+                    pref("Z", [0.0, 1.0]),
+                    vec![],
+                ));
+            }
+
+            let panel_perms = permutations(n);
+            let seam_perms = permutations(base_seams.len());
+            let mut signatures: BTreeSet<(usize, usize, usize, usize)> = BTreeSet::new();
+
+            for pp in &panel_perms {
+                for sp in &seam_perms {
+                    for mask in 0..(1usize << base_seams.len()) {
+                        let mut tv = t0.clone();
+                        tv.panels = pp.iter().map(|&i| t0.panels[i].clone()).collect();
+                        tv.seams = sp
+                            .iter()
+                            .enumerate()
+                            .map(|(bit, &si)| {
+                                let s = &base_seams[si];
+                                if (mask & (1 << bit)) != 0 {
+                                    flip_seam_sides(s)
+                                } else {
+                                    s.clone()
+                                }
+                            })
+                            .collect();
+                        let (g, w) = weld_all(&tv);
+                        let y_idx = g.panels.iter().position(|p| p.id == "Y").unwrap();
+                        let y_tris = w.triangles[y_idx].len();
+                        let total_tris: usize = w.triangles.iter().map(|l| l.len()).sum();
+                        assert_eq!(
+                            y_tris, 8,
+                            "H25(with_z={with_z}): Y must never lose a triangle across seam/panel orders"
+                        );
+                        assert!(open_boundary_max_degree(&w) <= 2);
+                        signatures.insert((w.added.len(), w.groups, total_tris, y_tris));
+                    }
+                }
+            }
+            assert_eq!(
+                signatures.len(),
+                1,
+                "H25(with_z={with_z}): expected 1 canonical topology across all permutations, got {signatures:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h26_multihop_snap_chain_invariant_across_all_seam_orders() {
+        let mut t0 = base(4, 1);
+        t0.panels[3].pattern.nx = 4;
+        let base_seams = [
+            {
+                let mut s = seam("s1", r(0, [0.0, 0.5000000]), r(1, [0.0, 1.0]), vec![]);
+                s.allow_ease = true;
+                s
+            },
+            {
+                let mut s = seam("s2", r(0, [0.5000007, 0.5000014]), r(2, [0.0, 1.0]), vec![]);
+                s.allow_ease = true;
+                s
+            },
+            {
+                let mut s = seam("s3", r(0, [0.5000021, 1.0]), r(3, [0.0, 1.0]), vec![]);
+                s.allow_ease = true;
+                s
+            },
+        ];
+        let mut signatures: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+        for sp in permutations(3) {
+            for mask in 0..8usize {
+                let mut tv = t0.clone();
+                tv.seams = sp
+                    .iter()
+                    .enumerate()
+                    .map(|(bit, &si)| {
+                        let s = &base_seams[si];
+                        if (mask & (1 << bit)) != 0 {
+                            flip_seam_sides(s)
+                        } else {
+                            s.clone()
+                        }
+                    })
+                    .collect();
+                let (_, w) = weld_all(&tv);
+                let total_tris: usize = w.triangles.iter().map(|l| l.len()).sum();
+                assert!(open_boundary_max_degree(&w) <= 2);
+                signatures.insert((w.added.len(), w.groups, total_tris));
+            }
+        }
+        assert_eq!(
+            signatures.len(),
+            1,
+            "H26: expected 1 identical topology across all 48 orders/flips, got {signatures:?}"
+        );
+    }
+
+    #[test]
+    fn fix2_h27_control_guard_two_panel_demo_and_belt_loop() {
+        let t = GarmentTemplate::two_panel_demo();
+        let (_, w) = weld_all(&t);
+        assert_eq!(w.groups, 58);
+        assert_eq!(open_boundary_max_degree(&w), 2);
+
+        let mut t_bl = base(3, 4);
+        t_bl.seams = vec![
+            seam("s_ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![]),
+            seam("s_hb", r(0, [0.25, 0.75]), r(2, [0.25, 0.75]), vec![]),
+        ];
+        let (_, w_bl) = weld_all(&t_bl);
+        assert_eq!(open_boundary_max_degree(&w_bl), 2);
+    }
+}
