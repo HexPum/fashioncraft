@@ -1952,6 +1952,8 @@ impl GarmentTemplate {
                     b_keys: &prep.b_keys,
                     curves: prep.curves.as_ref().map(|(a, b)| (a, b)),
                     notches: &spec.notches,
+                    until: prep.closed,
+                    torn: self.seam_tears.get(&spec.id).map_or(&[][..], |t| t),
                 }
             })
             .collect();
@@ -2136,6 +2138,9 @@ impl GarmentTemplate {
             &out.junction_vertices,
             &out.seams,
         );
+        if let Some(err) = computed.overflow_error {
+            return Err(err);
+        }
         out.extra_seam_exclusions = computed.extra_seam_exclusions;
         for (seam, weld_pairs) in out.seams.iter_mut().zip(computed.weld_pairs) {
             seam.weld_pairs = weld_pairs;

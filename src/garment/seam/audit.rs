@@ -266,6 +266,8 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         b_keys: Vec<BoundaryKey>,
         curves: Option<(BoundaryCurve, BoundaryCurve)>,
         notches: &'a [[f64; 2]],
+        until: f64,
+        torn: Vec<[f64; 2]>,
     }
     let mut owned_seams: Vec<OwnedAuditSeam<'_>> = Vec::with_capacity(template.seams.len());
     for (index, spec) in template.seams.iter().enumerate() {
@@ -342,6 +344,28 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         };
         let suppressed = template.inactive_seams.contains(&spec.id)
             || spec.references().any(|r| unsewn.contains(r.panel.as_str()));
+        let until = template
+            .seam_zippers
+            .get(&spec.id)
+            .map(|z| z.closed)
+            .filter(|c| c.is_finite() && (0.0..=1.0).contains(c))
+            .unwrap_or(1.0);
+        let torn: Vec<[f64; 2]> = template
+            .seam_tears
+            .get(&spec.id)
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|[lo, hi]| {
+                        lo.is_finite()
+                            && hi.is_finite()
+                            && (0.0..=1.0).contains(lo)
+                            && (0.0..=1.0).contains(hi)
+                            && hi - lo >= 1e-6
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         owned_seams.push(OwnedAuditSeam {
             seam_idx: index,
             id: &spec.id,
@@ -351,6 +375,8 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             b_keys: side_b.leaf_keys,
             curves,
             notches: &spec.notches,
+            until,
+            torn,
         });
         seams.push(item);
     }
@@ -372,19 +398,28 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             b_keys: &s.b_keys,
             curves: s.curves.as_ref().map(|(a, b)| (a, b)),
             notches: s.notches,
+            until: s.until,
+            torn: &s.torn,
         })
         .collect();
     let ownership = validate_ownership(&ownership_inputs);
     // At most one "overlapping_ownership" diagnostic per (seam_index, BoundaryKey).
-    for (i, (panel, boundary)) in ownership.boundary_conflicts {
-        seams[i].errors.push(diagnostic(
-            "overlapping_ownership",
-            format!("Overlapping sewing intervals on {panel} / {boundary}"),
-        ));
+    for (i, key) in ownership.boundary_conflicts {
+        let message = if ownership.cut_overflow_conflicts.contains(&(i, key.clone()))
+            && let Some(ref overflow_msg) = ownership.cut_overflow_error
+        {
+            overflow_msg.clone()
+        } else {
+            let (ref panel, ref boundary) = key;
+            format!("Overlapping sewing intervals on {panel} / {boundary}")
+        };
+        seams[i]
+            .errors
+            .push(diagnostic("overlapping_ownership", message));
     }
     let mut redundant_cycles = ownership.redundant_cycles;
-    let mut inactive_conflict_seams: BTreeSet<usize> = BTreeSet::new();
-    let mut deactivated_conflict_panels: BTreeSet<&str> = BTreeSet::new();
+    let mut inactive_conflict_seams: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    let mut deactivated_conflict_panels: BTreeMap<&str, Option<String>> = BTreeMap::new();
     if owned_seams.iter().any(|s| s.suppressed) {
         fn make_input<'a>(s: &'a OwnedAuditSeam<'a>) -> OwnershipSeam<'a> {
             OwnershipSeam {
@@ -395,6 +430,8 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                 b_keys: &s.b_keys,
                 curves: s.curves.as_ref().map(|(a, b)| (a, b)),
                 notches: s.notches,
+                until: s.until,
+                torn: &s.torn,
             }
         }
         let active_len = ownership_inputs.len();
@@ -414,7 +451,16 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                 .iter()
                 .any(|&(seam_idx, _)| seam_idx == s.seam_idx)
             {
-                inactive_conflict_seams.insert(s.seam_idx);
+                let cut_msg = if trial
+                    .cut_overflow_conflicts
+                    .iter()
+                    .any(|&(seam_idx, _)| seam_idx == s.seam_idx)
+                {
+                    trial.cut_overflow_error
+                } else {
+                    None
+                };
+                inactive_conflict_seams.insert(s.seam_idx, cut_msg);
             } else {
                 redundant_cycles.extend(trial.redundant_cycles);
             }
@@ -447,7 +493,16 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                     .iter()
                     .any(|&(seam_idx, _)| piece_seam_indices.contains(&seam_idx))
                 {
-                    deactivated_conflict_panels.insert(panel);
+                    let cut_msg = if trial
+                        .cut_overflow_conflicts
+                        .iter()
+                        .any(|&(seam_idx, _)| piece_seam_indices.contains(&seam_idx))
+                    {
+                        trial.cut_overflow_error
+                    } else {
+                        None
+                    };
+                    deactivated_conflict_panels.insert(panel, cut_msg);
                 } else {
                     redundant_cycles.extend(trial.redundant_cycles);
                 }
@@ -464,20 +519,28 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             )
         })
         .collect();
-    for seam_idx in inactive_conflict_seams {
+    for (seam_idx, cut_msg) in inactive_conflict_seams {
         let id = &template.seams[seam_idx].id;
-        warnings.push(diagnostic(
-            "inactive_overlapping_ownership",
+        let message = if let Some(msg) = cut_msg {
+            format!(
+                "Inactive or deactivated seam {id} would exceed the co-refinement cut budget if reactivated: {msg}"
+            )
+        } else {
             format!(
                 "Inactive or deactivated seam {id} would conflict with seam ownership if reactivated"
-            ),
-        ));
+            )
+        };
+        warnings.push(diagnostic("inactive_overlapping_ownership", message));
     }
-    for panel in deactivated_conflict_panels {
-        warnings.push(diagnostic(
-            "inactive_overlapping_ownership",
-            format!("Reactivating deactivated panel {panel} would conflict with seam ownership"),
-        ));
+    for (panel, cut_msg) in deactivated_conflict_panels {
+        let message = if let Some(msg) = cut_msg {
+            format!(
+                "Reactivating deactivated panel {panel} would exceed the co-refinement cut budget: {msg}"
+            )
+        } else {
+            format!("Reactivating deactivated panel {panel} would conflict with seam ownership")
+        };
+        warnings.push(diagnostic("inactive_overlapping_ownership", message));
     }
     let junctions = endpoints
         .into_iter()

@@ -10354,3 +10354,416 @@ mod track_a_fix2_layer_cap {
         }
     }
 }
+
+mod track_a_fix2_cut_overflow {
+    use super::*;
+    use fashioncraft::authoring::{self, Command};
+
+    fn base(n: usize, nx: usize) -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let p0 = t.panels[0].clone();
+        t.seams.clear();
+        t.panels = (0..n)
+            .map(|i| {
+                let mut p = p0.clone();
+                p.id = format!("P{i}");
+                p.name = p.id.clone();
+                p.polygon = None;
+                p.pattern.width = 0.1;
+                p.pattern.height = 0.1;
+                p.pattern.nx = nx;
+                p.pattern.ny = 1;
+                p.placement.translation.z = 0.01 * i as f64;
+                p.pins.clear();
+                p
+            })
+            .collect();
+        t
+    }
+
+    fn r(p: usize, range: [f64; 2]) -> BoundaryRef {
+        BoundaryRef {
+            panel: format!("P{p}"),
+            side: Side::Top,
+            edge: None,
+            range,
+            reversed: false,
+        }
+    }
+
+    fn seam(id: &str, a: BoundaryRef, b: BoundaryRef, notches: Vec<[f64; 2]>) -> SeamSpec {
+        SeamSpec {
+            id: id.into(),
+            a,
+            b,
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches,
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        }
+    }
+
+    fn assert_cut_overflow_refused(label: &str, t: &GarmentTemplate, expected_seams: &[&str]) {
+        let err = t
+            .compile()
+            .expect_err(&format!("{label}: compile must refuse cut overflow"));
+        assert!(
+            err.contains("4096") && err.contains("unbounded refinement"),
+            "{label}: compile error must explain 4096 cut-budget overflow, got: {err}"
+        );
+        assert!(
+            !err.contains("Transitive seam cycle"),
+            "{label}: cut overflow error must not falsely claim a seam cycle, got: {err}"
+        );
+        for id in expected_seams {
+            assert!(
+                err.contains(id),
+                "{label}: compile error must name seam {id}, got: {err}"
+            );
+        }
+        let aud = audit_report(t).expect("audit must succeed");
+        assert!(!aud.valid, "{label}: audit must be invalid");
+        for id in expected_seams {
+            let sa = aud
+                .seams
+                .iter()
+                .find(|s| s.seam_id == *id)
+                .unwrap_or_else(|| panic!("{label}: missing seam {id} in audit"));
+            let diag = sa
+                .errors
+                .iter()
+                .find(|e| e.code == "overlapping_ownership")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label}: audit seam {id} must report overlapping_ownership, got {:?}",
+                        sa.errors
+                    )
+                });
+            assert_eq!(
+                diag.message, err,
+                "{label}: audit and compile must report the same refusal for seam {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h06_notches_plus_partial_zipper_cut_overflow_refused() {
+        let notches: Vec<[f64; 2]> = (1..=4094).map(|i| [i as f64 / 4095.0; 2]).collect();
+        let cases = [
+            ("H06a(hb_0.5)", "hb", 0.5),
+            ("H06b(ha_4094.5/4095)", "ha", 4094.5 / 4095.0),
+            ("H06c(hb_1e-6)", "hb", 1e-6),
+        ];
+        for (label, zip_seam, closed) in cases {
+            let mut t = base(3, 1);
+            t.seams = vec![
+                seam("ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), notches.clone()),
+                seam("hb", r(0, [0.0, 1.0]), r(2, [0.0, 1.0]), vec![]),
+            ];
+            t.seam_zippers.insert(
+                zip_seam.into(),
+                SeamZipper {
+                    closed,
+                    width_m: 0.01,
+                },
+            );
+            assert_cut_overflow_refused(label, &t, &["ha", "hb"]);
+        }
+    }
+
+    #[test]
+    fn fix2_h07_tear_endpoints_cut_overflow_refused() {
+        // H07a: 4,093 notches + single [0.2, 0.8] tear = 4,097 cuts.
+        {
+            let mut t = base(3, 1);
+            let notches: Vec<[f64; 2]> = (1..=4093).map(|i| [i as f64 / 4094.0; 2]).collect();
+            t.seams = vec![
+                seam("ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), notches),
+                seam("hb", r(0, [0.0, 1.0]), r(2, [0.0, 1.0]), vec![]),
+            ];
+            t.seam_tears.insert("hb".into(), vec![[0.2, 0.8]]);
+            assert_cut_overflow_refused("H07a(4093_notches+1_tear)", &t, &["ha", "hb"]);
+        }
+
+        // H07b: 3,967 notches + 64 disjoint tears = 4,097 cuts (within MAX_TEARS_PER_SEAM = 64).
+        {
+            let mut t = base(3, 1);
+            let notches: Vec<[f64; 2]> = (1..=3967).map(|i| [i as f64 / 3968.0; 2]).collect();
+            t.seams = vec![
+                seam("ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), notches),
+                seam("hb", r(0, [0.0, 1.0]), r(2, [0.0, 1.0]), vec![]),
+            ];
+            let tears: Vec<[f64; 2]> = (0..64)
+                .map(|k| {
+                    [
+                        (2 * k + 1) as f64 / 10_000.0 + 0.1234567,
+                        (2 * k + 2) as f64 / 10_000.0 + 0.1234567,
+                    ]
+                })
+                .collect();
+            t.seam_tears.insert("hb".into(), tears);
+            assert_cut_overflow_refused("H07b(3967_notches+64_tears)", &t, &["ha", "hb"]);
+        }
+
+        // H07c: 65 disjoint tears (> 64 limit) fails compile; audit preserves documented map-stripping scope.
+        {
+            let mut t = base(3, 1);
+            t.seams = vec![
+                seam("ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), vec![]),
+                seam("hb", r(0, [0.0, 1.0]), r(2, [0.0, 1.0]), vec![]),
+            ];
+            let tears: Vec<[f64; 2]> = (0..65)
+                .map(|k| {
+                    [
+                        (2 * k + 1) as f64 / 10_000.0 + 0.1,
+                        (2 * k + 2) as f64 / 10_000.0 + 0.1,
+                    ]
+                })
+                .collect();
+            t.seam_tears.insert("hb".into(), tears);
+            assert!(t.compile().is_err(), "H07c: 65 tears must fail compile");
+            let aud = audit_report(&t).unwrap();
+            assert!(
+                aud.valid,
+                "H07c: audit retains documented seam-map stripping scope for <= 4096 cuts"
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h08_multiseam_transitive_chain_cut_overflow_names_all_seams() {
+        let odd: Vec<[f64; 2]> = (1..=2047)
+            .map(|i| [(2 * i - 1) as f64 / 4096.0; 2])
+            .collect();
+        let even: Vec<[f64; 2]> = (1..=2047).map(|i| [(2 * i) as f64 / 4096.0; 2]).collect();
+
+        // H08a: Runtime zipper cut on s23 -> 4,097 propagated cuts across acyclic 4-panel chain.
+        {
+            let mut t = base(4, 1);
+            t.seams = vec![
+                seam("s01", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), odd.clone()),
+                seam("s12", r(1, [0.0, 1.0]), r(2, [0.0, 1.0]), even.clone()),
+                seam("s23", r(2, [0.0, 1.0]), r(3, [0.0, 1.0]), vec![]),
+            ];
+            t.seam_zippers.insert(
+                "s23".into(),
+                SeamZipper {
+                    closed: std::f64::consts::FRAC_1_SQRT_2,
+                    width_m: 0.01,
+                },
+            );
+            assert_cut_overflow_refused("H08a(chain_zipper)", &t, &["s01", "s12", "s23"]);
+        }
+
+        // H08b: Structural notch on s23 -> 4,097 structural cuts on acyclic 4-panel chain.
+        {
+            let mut t = base(4, 1);
+            t.seams = vec![
+                seam("s01", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), odd),
+                seam("s12", r(1, [0.0, 1.0]), r(2, [0.0, 1.0]), even),
+                seam(
+                    "s23",
+                    r(2, [0.0, 1.0]),
+                    r(3, [0.0, 1.0]),
+                    vec![[std::f64::consts::FRAC_1_SQRT_2; 2]],
+                ),
+            ];
+            assert_cut_overflow_refused("H08b(chain_notch)", &t, &["s01", "s12", "s23"]);
+        }
+    }
+
+    #[test]
+    fn fix2_h09_suppressed_reactivation_cut_overflow_warns_and_blocks() {
+        let odd: Vec<[f64; 2]> = (1..=2047)
+            .map(|i| [(2 * i - 1) as f64 / 4096.0; 2])
+            .collect();
+        let even: Vec<[f64; 2]> = (1..=2046).map(|i| [(2 * i) as f64 / 4096.0; 2]).collect();
+
+        // H09a: Inactive s3 with 2 structural notches -> 4,097 cuts on reactivation.
+        {
+            let mut t = base(4, 1);
+            t.seams = vec![
+                seam("s1", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), odd.clone()),
+                seam("s2", r(0, [0.0, 1.0]), r(2, [0.0, 1.0]), even.clone()),
+                seam(
+                    "s3",
+                    r(0, [0.0, 1.0]),
+                    r(3, [0.0, 1.0]),
+                    vec![[0.314159; 2], [std::f64::consts::FRAC_1_SQRT_2; 2]],
+                ),
+            ];
+            t.inactive_seams.insert("s3".into());
+            let g = t.compile().expect("H09a active template must compile");
+            assert_eq!(g.extra_seam_exclusions.len(), 4);
+            let aud = audit_report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(
+                aud.warnings.iter().any(|w| {
+                    w.code == "inactive_overlapping_ownership"
+                        && w.message.contains("s3")
+                        && w.message.contains("4096")
+                }),
+                "H09a audit must warn on s3 cut overflow, got {:?}",
+                aud.warnings
+            );
+            let err = authoring::apply(
+                &t,
+                Command::SetSeamsActive {
+                    seams: vec!["s3".into()],
+                    active: true,
+                },
+            )
+            .err()
+            .expect("H09a reactivating s3 must be refused");
+            assert!(err.contains("4096") && err.contains("s3"), "got: {err}");
+        }
+
+        // H09b: Inactive s3 with 1 notch + zipper closed=0.707106 -> 4,097 runtime cuts on reactivation.
+        {
+            let mut t = base(4, 1);
+            t.seams = vec![
+                seam("s1", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), odd.clone()),
+                seam("s2", r(0, [0.0, 1.0]), r(2, [0.0, 1.0]), even.clone()),
+                seam(
+                    "s3",
+                    r(0, [0.0, 1.0]),
+                    r(3, [0.0, 1.0]),
+                    vec![[0.314159; 2]],
+                ),
+            ];
+            t.seam_zippers.insert(
+                "s3".into(),
+                SeamZipper {
+                    closed: std::f64::consts::FRAC_1_SQRT_2,
+                    width_m: 0.01,
+                },
+            );
+            t.inactive_seams.insert("s3".into());
+            let g = t.compile().expect("H09b active template must compile");
+            assert_eq!(g.extra_seam_exclusions.len(), 4);
+            let aud = audit_report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(
+                aud.warnings.iter().any(|w| {
+                    w.code == "inactive_overlapping_ownership"
+                        && w.message.contains("s3")
+                        && w.message.contains("4096")
+                }),
+                "H09b audit must warn on s3 runtime cut overflow, got {:?}",
+                aud.warnings
+            );
+            let err = authoring::apply(
+                &t,
+                Command::SetSeamsActive {
+                    seams: vec!["s3".into()],
+                    active: true,
+                },
+            )
+            .err()
+            .expect("H09b reactivating s3 must be refused");
+            assert!(err.contains("4096") && err.contains("s3"), "got: {err}");
+        }
+
+        // H09c: Deactivated panel P3 { sewing: true } with s3 having 1 notch + tear -> 4,098 cuts.
+        {
+            let mut t = base(4, 1);
+            t.version = 2;
+            t.seams = vec![
+                seam("s1", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), odd),
+                seam("s2", r(0, [0.0, 1.0]), r(2, [0.0, 1.0]), even),
+            ];
+            let g0 = t.compile().unwrap();
+            let p3_range = g0.panels.iter().find(|p| p.id == "P3").unwrap();
+            let targets = p3_range
+                .vertices
+                .clone()
+                .map(|v| fashioncraft::garment::pins::MaterialPinTarget {
+                    panel: "P3".into(),
+                    uv: g0.mesh.uv[v],
+                    world: g0.initial_state.x[v],
+                })
+                .collect();
+            t.deactivated_panels
+                .push(fashioncraft::garment::pins::DeactivatedPanel {
+                    panel: "P3".into(),
+                    topology: fashioncraft::garment::pins::topology_fingerprint(&g0, "P3").unwrap(),
+                    targets,
+                    sewing: true,
+                });
+            t.seams.push(seam(
+                "s3",
+                r(0, [0.0, 1.0]),
+                r(3, [0.0, 1.0]),
+                vec![[0.314159; 2]],
+            ));
+            t.seam_tears.insert(
+                "s3".into(),
+                vec![[0.271828, std::f64::consts::FRAC_1_SQRT_2]],
+            );
+            let g = t.compile().expect("H09c active template must compile");
+            assert_eq!(g.extra_seam_exclusions.len(), 4);
+            let aud = audit_report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(
+                aud.warnings.iter().any(|w| {
+                    w.code == "inactive_overlapping_ownership"
+                        && w.message.contains("s3")
+                        && w.message.contains("4096")
+                }),
+                "H09c audit must warn on s3 cut overflow, got {:?}",
+                aud.warnings
+            );
+            assert!(
+                aud.warnings.iter().any(|w| {
+                    w.code == "inactive_overlapping_ownership"
+                        && w.message.contains("P3")
+                        && w.message.contains("4096")
+                }),
+                "H09c audit must warn on P3 reactivation cut overflow, got {:?}",
+                aud.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h10_control_guards_exact_4096_budget_preserved() {
+        let cases = [
+            ("H10a(4093+zip0.5=4095)", 4093usize, Some(0.5f64), 2048usize),
+            ("H10b(4093+zip_mid=4096)", 4093, Some(4095.0 / 8188.0), 2048),
+            ("H10c(4094_no_zip=4096)", 4094, None, 0),
+        ];
+        for (label, n, zip, expected_ha_welds) in cases {
+            let mut t = base(3, 1);
+            let notches: Vec<[f64; 2]> = (1..=n).map(|i| [i as f64 / (n + 1) as f64; 2]).collect();
+            t.seams = vec![
+                seam("ha", r(0, [0.0, 1.0]), r(1, [0.0, 1.0]), notches),
+                seam("hb", r(0, [0.0, 1.0]), r(2, [0.0, 1.0]), vec![]),
+            ];
+            if let Some(closed) = zip {
+                t.seam_zippers.insert(
+                    "hb".into(),
+                    SeamZipper {
+                        closed,
+                        width_m: 0.01,
+                    },
+                );
+            }
+            let g = t
+                .compile()
+                .unwrap_or_else(|e| panic!("{label}: must compile, got: {e}"));
+            assert_eq!(g.extra_seam_exclusions.len(), 4, "{label}: 4 exclusions");
+            let ha = g.seams.iter().find(|s| s.id == "ha").unwrap();
+            let hb = g.seams.iter().find(|s| s.id == "hb").unwrap();
+            assert_eq!(hb.weld_pairs().len(), 0, "{label}: hb must not weld");
+            assert_eq!(
+                ha.weld_pairs().len(),
+                expected_ha_welds,
+                "{label}: ha weld_pairs count"
+            );
+            let aud = audit_report(&t).unwrap();
+            assert!(aud.valid && aud.warnings.is_empty(), "{label}: clean audit");
+        }
+    }
+}

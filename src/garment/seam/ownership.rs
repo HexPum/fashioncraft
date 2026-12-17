@@ -8,7 +8,7 @@ use super::{
     exclusions::{
         ActiveSeamCurve, EPS, build_1d_components, co_refine_1d, component_has_shifted_self_cycle,
         component_is_non_sliver, extract_cycle_seam_sets, extract_edge_links,
-        find_overlapping_edges, non_sliver_qualifying_subs,
+        find_overlapping_edges, format_cut_overflow_error, non_sliver_qualifying_subs,
     },
     interpolate,
 };
@@ -47,14 +47,25 @@ pub(crate) struct OwnershipSeam<'a> {
     pub curves: Option<(&'a BoundaryCurve, &'a BoundaryCurve)>,
     /// Authored interior correspondence knots (falls back to linear if malformed).
     pub notches: &'a [[f64; 2]],
+    /// Runtime zipper closure upper bound in side-A normalized parameter space `[0, 1]`
+    /// (`1.0` when no zipper is attached).
+    pub until: f64,
+    /// Runtime torn stretches in side-A normalized parameter space (empty when none).
+    pub torn: &'a [[f64; 2]],
 }
 
-/// Result of structural seam ownership validation over `[0, 1]` of all seams.
+/// Result of structural seam ownership validation over `[0, 1]` of all seams (plus runtime
+/// zipper/tear cut-budget validation).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OwnershipReport {
     /// Unique `(seam_index, BoundaryKey)` pairs violating Rules 1–4.
     /// Invariant: `compile_error.is_some() == !boundary_conflicts.is_empty()`.
     pub boundary_conflicts: BTreeSet<(usize, BoundaryKey)>,
+    /// Subset of `boundary_conflicts` caused by exceeding `MAX_CUTS_PER_EDGE`.
+    pub cut_overflow_conflicts: BTreeSet<(usize, BoundaryKey)>,
+    /// Clear refusal message when any structural or runtime co-refinement component exceeds
+    /// `MAX_CUTS_PER_EDGE`, naming the participating seams.
+    pub cut_overflow_error: Option<String>,
     /// First fatal error message for `GarmentTemplate::compile()`.
     pub compile_error: Option<String>,
     /// Deduplicated canonical sorted seam-ID lists for redundant unshifted seam cycles.
@@ -67,6 +78,14 @@ impl OwnershipReport {
         if self.compile_error.is_none() {
             self.compile_error = Some(err());
         }
+    }
+
+    fn record_cut_overflow(&mut self, seam_idx: usize, key: BoundaryKey, err: &str) {
+        self.cut_overflow_conflicts.insert((seam_idx, key.clone()));
+        if self.cut_overflow_error.is_none() {
+            self.cut_overflow_error = Some(err.to_string());
+        }
+        self.record_conflict(seam_idx, key, || err.to_string());
     }
 }
 
@@ -627,12 +646,18 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         &overlapping_edges,
         MAX_CUTS_PER_EDGE,
     );
-    for &(pos, leaf_idx, is_b) in &corefined.overflow_participants {
-        let seam = &seams[pos];
-        if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
-            report.record_conflict(seam.seam_idx, key.clone(), || {
-                "Transitive seam cycle produces unbounded refinement on a boundary edge".into()
-            });
+    if !corefined.overflow_participants.is_empty() {
+        let offending: Vec<&str> = corefined
+            .overflow_participants
+            .iter()
+            .map(|&(pos, _, _)| seams[pos].id)
+            .collect();
+        let err_msg = format_cut_overflow_error(&offending);
+        for &(pos, leaf_idx, is_b) in &corefined.overflow_participants {
+            let seam = &seams[pos];
+            if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
+                report.record_cut_overflow(seam.seam_idx, key.clone(), &err_msg);
+            }
         }
     }
 
@@ -714,6 +739,70 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         }
     }
 
+    // Runtime cut-budget parity check: when any seam has a partial zipper (`0 < until < 1`)
+    // or tears (`!torn.is_empty()`), verify that runtime breakpoints do not push 1D co-refinement
+    // past `MAX_CUTS_PER_EDGE`, preventing silent fallback in `compute_exclusions_and_welding`.
+    if report.boundary_conflicts.is_empty()
+        && seams
+            .iter()
+            .any(|s| (s.until.is_finite() && s.until < 1.0) || !s.torn.is_empty())
+    {
+        let mut runtime_curves: Vec<ActiveSeamCurve<'_>> = Vec::new();
+        for (pos, seam) in seams.iter().enumerate() {
+            if locally_capped_positions.contains(&pos) {
+                continue;
+            }
+            if !seam.until.is_finite() || seam.until <= 0.0 {
+                continue;
+            }
+            let Some((a, b)) = seam.curves else {
+                continue;
+            };
+            runtime_curves.push(ActiveSeamCurve {
+                seam_idx: pos,
+                seam_id: seam.id,
+                a,
+                b,
+                a_keys: seam.a_keys,
+                b_keys: seam.b_keys,
+                a_is_internal_line: &[],
+                b_is_internal_line: &[],
+                knots: &knots_per_seam[pos],
+                until: seam.until.clamp(0.0, 1.0),
+                torn: seam.torn,
+            });
+        }
+        if !runtime_curves.is_empty() {
+            let rt_extracted = extract_edge_links(&runtime_curves);
+            let rt_overlapping = find_overlapping_edges(&rt_extracted.links);
+            if !rt_overlapping.is_empty() {
+                let rt_corefined = co_refine_1d(
+                    &rt_extracted.links,
+                    &rt_extracted.eps_alpha,
+                    &rt_extracted.snap_alpha,
+                    &rt_extracted.edge_len_m,
+                    &rt_extracted.edge_canon_key,
+                    &rt_overlapping,
+                    MAX_CUTS_PER_EDGE,
+                );
+                if !rt_corefined.overflow_participants.is_empty() {
+                    let offending: Vec<&str> = rt_corefined
+                        .overflow_participants
+                        .iter()
+                        .map(|&(pos, _, _)| seams[pos].id)
+                        .collect();
+                    let err_msg = format_cut_overflow_error(&offending);
+                    for &(pos, leaf_idx, is_b) in &rt_corefined.overflow_participants {
+                        let seam = &seams[pos];
+                        if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
+                            report.record_cut_overflow(seam.seam_idx, key.clone(), &err_msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Never emit a non-fatal redundant-cycle advisory for any seam that already has a fatal
     // ownership conflict on another sub-interval (e.g. a contractive shifted self-cycle whose
     // bottom sub-interval has decayed below 10 µm while upper sub-intervals are rejected).
@@ -788,6 +877,8 @@ mod tests {
                 b_keys: &b0,
                 curves: Some((&p_l1, &q_edge)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -797,6 +888,8 @@ mod tests {
                 b_keys: &b1,
                 curves: Some((&p_l2, &r_edge)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(
@@ -823,6 +916,8 @@ mod tests {
                 b_keys: &b0,
                 curves: Some((&p_l1_part, &q_part)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -832,6 +927,8 @@ mod tests {
                 b_keys: &b1,
                 curves: Some((&p_l2_part, &r_part)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(partial_report.compile_error.is_none());
@@ -868,6 +965,8 @@ mod tests {
                 b_keys: &b0,
                 curves: Some((&p_l1, &q_edge)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -877,6 +976,8 @@ mod tests {
                 b_keys: &b1,
                 curves: Some((&p_l2, &q_edge)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(same_partner.compile_error.is_some());
@@ -917,6 +1018,8 @@ mod tests {
                 b_keys: &b0,
                 curves: Some((&p1_half, &q1_half)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -926,6 +1029,8 @@ mod tests {
                 b_keys: &b1,
                 curves: Some((&p2_over, &q2_half)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(either_side.compile_error.is_some());
@@ -952,6 +1057,8 @@ mod tests {
                 b_keys: &b0,
                 curves: Some((&p1_half, &q1_half)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -961,6 +1068,8 @@ mod tests {
                 b_keys: &b1,
                 curves: Some((&p2_touch, &q2_half)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(touching.compile_error.is_none());
@@ -978,6 +1087,8 @@ mod tests {
             b_keys: &self_b,
             curves: Some((&p_l1, &p_l2)),
             notches: &[],
+            until: 1.0,
+            torn: &[],
         }]);
         assert!(self_sewn.compile_error.is_some());
         assert!(self_sewn.boundary_conflicts.contains(&(0, key("P", "L1"))));
@@ -1003,6 +1114,8 @@ mod tests {
             b_keys: &chain_b_keys,
             curves: Some((&chain_a, &chain_b)),
             notches: &[],
+            until: 1.0,
+            torn: &[],
         }]);
         assert!(intra_side.compile_error.is_some());
         assert!(intra_side.boundary_conflicts.contains(&(0, key("P", "L1"))));
@@ -1046,6 +1159,8 @@ mod tests {
                 b_keys: &b0,
                 curves: Some((&p1, &q1)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -1055,6 +1170,8 @@ mod tests {
                 b_keys: &b1,
                 curves: Some((&p2_ok, &q2)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(
@@ -1079,6 +1196,8 @@ mod tests {
                 b_keys: &b0,
                 curves: Some((&p1, &q1)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -1088,6 +1207,8 @@ mod tests {
                 b_keys: &b1,
                 curves: Some((&p2_bad, &q2)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(bad_report.compile_error.is_some());
@@ -1135,6 +1256,8 @@ mod tests {
                     b_keys: &b_keys[i],
                     curves: Some((&curves[i].0, &curves[i].1)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 })
                 .collect();
             validate_ownership(&inputs)
@@ -1194,6 +1317,8 @@ mod tests {
                 b_keys: &b_fold,
                 curves: Some((&fold_a, &fold_b)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -1203,6 +1328,8 @@ mod tests {
                 b_keys: &b_ha,
                 curves: Some((&h, &a)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 2,
@@ -1212,6 +1339,8 @@ mod tests {
                 b_keys: &b_hb,
                 curves: Some((&h, &b)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(
@@ -1279,6 +1408,8 @@ mod tests {
                     b_keys: &b_p,
                     curves: Some((&h1, &p1)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
                 OwnershipSeam {
                     seam_idx: 1,
@@ -1288,6 +1419,8 @@ mod tests {
                     b_keys: &b_p,
                     curves: Some((&h2, &p2)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
                 OwnershipSeam {
                     seam_idx: 2,
@@ -1297,6 +1430,8 @@ mod tests {
                     b_keys: &b_sa,
                     curves: Some((&s_host, &s_a)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
                 OwnershipSeam {
                     seam_idx: 3,
@@ -1306,6 +1441,8 @@ mod tests {
                     b_keys: &b_sb,
                     curves: Some((&s_host, &s_b)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
             ]);
             assert!(
@@ -1330,6 +1467,8 @@ mod tests {
                     b_keys: &a_h,
                     curves: Some((&h1, &h2_rev)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
                 OwnershipSeam {
                     seam_idx: 1,
@@ -1339,6 +1478,8 @@ mod tests {
                     b_keys: &b_sa,
                     curves: Some((&s_host, &s_a)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
                 OwnershipSeam {
                     seam_idx: 2,
@@ -1348,6 +1489,8 @@ mod tests {
                     b_keys: &b_sb,
                     curves: Some((&s_host, &s_b)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
             ]);
             assert!(
@@ -1379,6 +1522,8 @@ mod tests {
                     b_keys: &b_p,
                     curves: Some((&h1, &p1)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
                 OwnershipSeam {
                     seam_idx: 1,
@@ -1388,6 +1533,8 @@ mod tests {
                     b_keys: &b_p,
                     curves: Some((&h2_bad, &p2)),
                     notches: &[],
+                    until: 1.0,
+                    torn: &[],
                 },
             ]);
             assert!(
@@ -1407,6 +1554,8 @@ mod tests {
                 b_keys: &a_l2,
                 curves: Some((&h1, &h2_bad)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             }]);
             assert!(
                 bad_c2.compile_error.is_some(),
@@ -1464,6 +1613,8 @@ mod tests {
             b_keys: &k_p,
             curves: Some((&l_short1, &p_1)),
             notches: &[],
+            until: 1.0,
+            torn: &[],
         };
         let make_s2 = || OwnershipSeam {
             seam_idx: 1,
@@ -1473,6 +1624,8 @@ mod tests {
             b_keys: &k_p,
             curves: Some((&l_short2, &p_2)),
             notches: &[],
+            until: 1.0,
+            torn: &[],
         };
         let s_bg = OwnershipSeam {
             seam_idx: 2,
@@ -1482,6 +1635,8 @@ mod tests {
             b_keys: &k_bg,
             curves: Some((&l_long, &bg)),
             notches: &[],
+            until: 1.0,
+            torn: &[],
         };
 
         let alone = validate_ownership(&[make_s1(), make_s2()]);
@@ -1667,6 +1822,8 @@ mod tests {
                 b_keys: &k_p,
                 curves: Some((&c_l1, &c_p1)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
             OwnershipSeam {
                 seam_idx: 1,
@@ -1676,6 +1833,8 @@ mod tests {
                 b_keys: &k_p,
                 curves: Some((&c_l2, &c_p2)),
                 notches: &[],
+                until: 1.0,
+                torn: &[],
             },
         ]);
         assert!(
@@ -1695,6 +1854,8 @@ mod tests {
             b_keys: &k_l2,
             curves: Some((&c_l1, &c_l2_rev)),
             notches: &[],
+            until: 1.0,
+            torn: &[],
         }]);
         assert!(
             res_fold.compile_error.is_some(),

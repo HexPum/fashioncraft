@@ -1757,6 +1757,16 @@ fn build_initial_cuts(
     cuts
 }
 
+pub(crate) fn format_cut_overflow_error(seam_ids: &[&str]) -> String {
+    let mut ids: Vec<&str> = seam_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    format!(
+        "Seam co-refinement exceeded the {MAX_CUTS_PER_EDGE}-cut limit per boundary edge (unbounded refinement on seams: {})",
+        ids.join(", ")
+    )
+}
+
 /// Output of the unified Step 2 exclusion, sub-interval welding, and active closed-cycle pass.
 pub(crate) struct ExclusionsAndWelding {
     pub extra_seam_exclusions: Vec<[usize; 2]>,
@@ -1764,6 +1774,9 @@ pub(crate) struct ExclusionsAndWelding {
     pub weld_pairs: Vec<Option<Vec<StitchGuide>>>,
     /// Deduplicated canonical sorted seam-ID lists for active closed non-sliver redundant cycles.
     pub redundant_cycles: BTreeSet<Vec<String>>,
+    /// Present iff runtime 1D co-refinement exceeded `MAX_CUTS_PER_EDGE` on any component;
+    /// callers must refuse compilation rather than silently dropping multi-layer protection.
+    pub overflow_error: Option<String>,
 }
 
 /// Propagates `closed_multilayer_subs` across one-way midpoint inclusion along closed `EdgeLink`s.
@@ -2107,6 +2120,7 @@ pub(crate) fn compute_exclusions_and_welding(
             extra_seam_exclusions: Vec::new(),
             weld_pairs: Vec::new(),
             redundant_cycles: BTreeSet::new(),
+            overflow_error: None,
         };
     }
     let extracted = extract_edge_links(seams);
@@ -2121,6 +2135,7 @@ pub(crate) fn compute_exclusions_and_welding(
             extra_seam_exclusions: Vec::new(),
             weld_pairs: vec![None; seams.len()],
             redundant_cycles: BTreeSet::new(),
+            overflow_error: None,
         };
     }
 
@@ -2141,6 +2156,21 @@ pub(crate) fn compute_exclusions_and_welding(
             MAX_CUTS_PER_EDGE,
         )
     };
+    if !corefined.overflow_edges.is_empty() {
+        let id_by_seam_idx: BTreeMap<usize, &str> =
+            seams.iter().map(|s| (s.seam_idx, s.seam_id)).collect();
+        let offending: Vec<&str> = corefined
+            .overflow_participants
+            .iter()
+            .filter_map(|&(idx, _, _)| id_by_seam_idx.get(&idx).copied())
+            .collect();
+        return ExclusionsAndWelding {
+            extra_seam_exclusions: Vec::new(),
+            weld_pairs: vec![None; seams.len()],
+            redundant_cycles: BTreeSet::new(),
+            overflow_error: Some(format_cut_overflow_error(&offending)),
+        };
+    }
 
     let mut scope_ii_points: BTreeSet<PointKey> = BTreeSet::new();
     let mut raw_1d_pairs: Vec<[usize; 2]> = Vec::new();
@@ -2258,6 +2288,7 @@ pub(crate) fn compute_exclusions_and_welding(
             extra_seam_exclusions: Vec::new(),
             weld_pairs: vec![None; seams.len()],
             redundant_cycles,
+            overflow_error: None,
         };
     }
 
@@ -2434,6 +2465,7 @@ pub(crate) fn compute_exclusions_and_welding(
         extra_seam_exclusions: extra,
         weld_pairs,
         redundant_cycles,
+        overflow_error: None,
     }
 }
 
