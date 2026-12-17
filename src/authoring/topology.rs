@@ -1287,15 +1287,15 @@ pub(super) fn merge_along_seam(
         merged.holes.push(hole);
     }
     let mut merge_att = Vec::new();
-    if !pa.curves.is_empty() {
+    if !pa.lines.is_empty() {
         merge_att.extend(shapes::capture_edge_attachments(
             pa,
-            |e| pa.curves.contains_key(e),
+            |e| e != ea && pa.curves.contains_key(e),
             false,
         )?);
     }
-    if !pb.curves.is_empty() {
-        for mut att in shapes::capture_edge_attachments(pb, |e| pb.curves.contains_key(e), false)? {
+    if !pb.lines.is_empty() {
+        for mut att in shapes::capture_edge_attachments(pb, |e| e != eb, true)? {
             att.line_id = rename[&att.line_id].clone();
             att.edge = rename[&att.edge].clone();
             merge_att.push(att);
@@ -1314,10 +1314,11 @@ pub(super) fn merge_along_seam(
     if !merge_att.is_empty()
         && let Some(poly) = kept.polygon.as_mut()
     {
+        let merged_edges: BTreeSet<String> = poly.edges.iter().cloned().collect();
         shapes::reattach_edge_attachments(
             poly,
             &merge_att,
-            |e, f| Some((e.to_string(), f)),
+            |e, f| merged_edges.contains(e).then(|| (e.to_string(), f)),
             |_, _| false,
         )?;
     }

@@ -208,7 +208,19 @@ pub(super) fn boolean(
                     || !p.notches.is_empty()
             })
         {
-            return Err("Boolean operands must have no seams, pins, internal lines, target lengths, seam allowances or notches; clear those relations first".into());
+            let mut line_names: Vec<String> = p
+                .polygon
+                .as_ref()
+                .map(|poly| poly.lines.iter().map(|l| format!("'{}'", l.id)).collect())
+                .unwrap_or_default();
+            line_names.sort();
+            if line_names.is_empty() {
+                return Err("Boolean operands must have no seams, pins, internal lines, target lengths, seam allowances or notches; clear those relations first".into());
+            }
+            return Err(format!(
+                "Boolean operands must have no seams, pins, internal lines, target lengths, seam allowances or notches; clear those relations first (internal lines: {})",
+                line_names.join(", ")
+            ));
         }
     }
     let original = t.panels[ai].clone();

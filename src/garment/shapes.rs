@@ -184,6 +184,13 @@ pub(crate) fn capture_edge_attachments(
                 }
                 let (dist, along, total) = project_onto_polyline(&pts, q);
                 if dist <= CURVE_TOUCH_TOL_M && total > 0.0 {
+                    let fraction = if q.distance(a) <= 1e-12 {
+                        0.0
+                    } else if q.distance(b) <= 1e-12 {
+                        1.0
+                    } else {
+                        (along / total).clamp(0.0, 1.0)
+                    };
                     let key = (line.id.clone(), pi);
                     let replace = best_per_point
                         .get(&key)
@@ -197,7 +204,7 @@ pub(crate) fn capture_edge_attachments(
                                     line_id: line.id.clone(),
                                     point_idx: pi,
                                     edge: edge.clone(),
-                                    fraction: (along / total).clamp(0.0, 1.0),
+                                    fraction,
                                 },
                             ),
                         );
@@ -212,9 +219,18 @@ pub(crate) fn capture_edge_attachments(
 /// Evaluate a point on CCW outer polyline `pts` at arclength `fraction` in `[0, 1]`, nudging by
 /// at most 1 ULP outward if floating-point `lerp` rounds strictly inside `(a, b)` so `domain::intersects`
 /// consistently recognizes the zero-gap boundary junction (`cross(a, b, pt) <= 0.0`, `dist <= 1 ULP`).
-fn outer_arclength_point(pts: &[DVec2], fraction: f64) -> DVec2 {
+pub(crate) fn outer_arclength_point(pts: &[DVec2], fraction: f64) -> DVec2 {
+    if pts.is_empty() {
+        return DVec2::ZERO;
+    }
+    if fraction <= 0.0 {
+        return pts[0];
+    }
+    if fraction >= 1.0 {
+        return pts[pts.len() - 1];
+    }
     let length: f64 = pts.windows(2).map(|p| p[0].distance(p[1])).sum();
-    let mut remaining = length * fraction.clamp(0.0, 1.0);
+    let mut remaining = length * fraction;
     for pair in pts.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         let d = a.distance(b);
@@ -245,7 +261,157 @@ fn outer_arclength_point(pts: &[DVec2], fraction: f64) -> DVec2 {
         }
         remaining -= d;
     }
-    pts.last().copied().unwrap_or_default()
+    pts[pts.len() - 1]
+}
+
+/// True iff `q` already lies within `1e-12 m` of CCW polyline `pts` and on or outside its
+/// closest segment (`(b - a).perp_dot(q - a) <= 0.0`), so `domain::intersects` recognizes the
+/// zero-gap boundary junction without modifying `q`'s bits.
+pub(crate) fn point_on_polyline_outward(pts: &[DVec2], q: DVec2) -> bool {
+    let mut best: Option<(f64, DVec2, DVec2)> = None;
+    for pair in pts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let ab = b - a;
+        let len2 = ab.length_squared();
+        let t = if len2 > 0.0 {
+            ((q - a).dot(ab) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d = q.distance(a + ab * t);
+        if best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, a, b));
+        }
+    }
+    best.is_some_and(|(d, a, b)| d <= 1e-12 && (b - a).perp_dot(q - a) <= 0.0)
+}
+
+/// Internal-line point touching the outer contour captured before an edit that may merge/delete
+/// outer edges or change internal-line anchor counts (`CleanUpPoints`, `OptimizeCurvePoints`,
+/// `Dimensions`).
+#[derive(Clone, Debug)]
+pub(crate) struct OutlineTouch {
+    pub line_id: String,
+    pub point_idx: usize,
+    pub old_pos: DVec2,
+    pub was_start: bool,
+    pub was_end: bool,
+    pub closed: bool,
+}
+
+/// Capture internal-line authored points touching any outer edge selected by `edge_filter`,
+/// recording endpoint roles so post-edit anchor indices can be mapped after line simplification.
+pub(crate) fn capture_outline_touches(
+    poly: &PolygonPattern,
+    edge_filter: impl Fn(&str) -> bool,
+    include_corners: bool,
+) -> Result<Vec<OutlineTouch>, String> {
+    let atts = capture_edge_attachments(poly, edge_filter, include_corners)?;
+    let mut out = Vec::with_capacity(atts.len());
+    for att in atts {
+        if let Some(line) = poly.lines.iter().find(|l| l.id == att.line_id)
+            && let Some(&old_pos) = line.points.get(att.point_idx)
+        {
+            out.push(OutlineTouch {
+                line_id: att.line_id,
+                point_idx: att.point_idx,
+                old_pos,
+                was_start: att.point_idx == 0,
+                was_end: !line.closed && att.point_idx + 1 == line.points.len(),
+                closed: line.closed,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Re-attach captured [`OutlineTouch`] points onto the post-edit outer contour, mapping anchor
+/// indices if line simplification changed `line.points.len()`. Points already cleanly on the
+/// post-edit outline (`<= 1e-12 m` and `cross <= 0.0`) keep their exact bits.
+pub(crate) fn reattach_outline_touches(
+    poly: &mut PolygonPattern,
+    touches: &[OutlineTouch],
+    shift: DVec2,
+    max_snap_dist: Option<f64>,
+) -> Result<Vec<String>, String> {
+    if touches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut edge_polylines: Vec<Vec<DVec2>> = Vec::with_capacity(poly.edges.len());
+    for i in 0..poly.edges.len() {
+        edge_polylines.push(poly.edge_points(i)?);
+    }
+    let mut touched_lines: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for touch in touches {
+        let Some(line) = poly.lines.iter_mut().find(|l| l.id == touch.line_id) else {
+            continue;
+        };
+        if line.points.is_empty() {
+            continue;
+        }
+        let expected = touch.old_pos + shift;
+        let idx = if touch.point_idx < line.points.len()
+            && line.points[touch.point_idx].distance(expected) <= 1e-9
+        {
+            Some(touch.point_idx)
+        } else if !touch.closed && touch.was_start {
+            Some(0)
+        } else if !touch.closed && touch.was_end {
+            Some(line.points.len() - 1)
+        } else {
+            line.points
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.distance(expected).total_cmp(&b.distance(expected)))
+                .and_then(|(i, p)| (p.distance(expected) <= 2e-3).then_some(i))
+        };
+        let Some(pi) = idx else {
+            continue;
+        };
+        let cur_pt = line.points[pi];
+        let mut best: Option<(usize, f64, f64, f64)> = None;
+        for (ei, pts) in edge_polylines.iter().enumerate() {
+            let (dist, along, total) = project_onto_polyline(pts, cur_pt);
+            if total > 0.0 && best.is_none_or(|(_, bd, _, _)| dist < bd) {
+                best = Some((ei, dist, along, total));
+            }
+        }
+        let Some((ei, dist, along, total)) = best else {
+            continue;
+        };
+        let pts = &edge_polylines[ei];
+        if point_on_polyline_outward(pts, cur_pt) {
+            continue;
+        }
+        if max_snap_dist.is_some_and(|limit| dist > limit) {
+            return Err(format!(
+                "Boundary edit breaks internal line '{}': detached from the outline",
+                touch.line_id
+            ));
+        }
+        let frac = if cur_pt.distance(pts[0]) <= 1e-12 {
+            0.0
+        } else if cur_pt.distance(pts[pts.len() - 1]) <= 1e-12 {
+            1.0
+        } else {
+            (along / total).clamp(0.0, 1.0)
+        };
+        let new_pt = outer_arclength_point(pts, frac);
+        if new_pt != cur_pt {
+            line.points[pi] = new_pt;
+            touched_lines.insert(touch.line_id.clone());
+        }
+    }
+    for line_id in &touched_lines {
+        if let Some(line) = poly.lines.iter().find(|l| &l.id == line_id)
+            && let Err(e) = line.samples()
+        {
+            return Err(format!(
+                "Boundary edit breaks internal line '{line_id}': {e}"
+            ));
+        }
+    }
+    Ok(touched_lines.into_iter().collect())
 }
 
 /// Re-attach recorded internal-line points onto mapped post-edit outer edges by arclength
@@ -277,6 +443,7 @@ pub(crate) fn reattach_edge_attachments(
         let new_pt = outer_arclength_point(pts, target_frac);
         if let Some(line) = poly.lines.iter_mut().find(|l| l.id == att.line_id)
             && att.point_idx < line.points.len()
+            && line.points[att.point_idx] != new_pt
         {
             line.points[att.point_idx] = new_pt;
             touched_lines.insert(att.line_id.clone());
@@ -317,14 +484,21 @@ pub(crate) fn reattach_edge_attachments_projected(
         if let Some(line) = poly.lines.iter_mut().find(|l| l.id == att.line_id)
             && att.point_idx < line.points.len()
         {
-            let (_, along, total) = project_onto_polyline(pts, line.points[att.point_idx]);
+            let cur_pt = line.points[att.point_idx];
+            if point_on_polyline_outward(pts, cur_pt) {
+                continue;
+            }
+            let (_, along, total) = project_onto_polyline(pts, cur_pt);
             let frac = if total > 0.0 {
                 (along / total).clamp(0.0, 1.0)
             } else {
                 att.fraction
             };
-            line.points[att.point_idx] = outer_arclength_point(pts, frac);
-            touched_lines.insert(att.line_id.clone());
+            let new_pt = outer_arclength_point(pts, frac);
+            if new_pt != cur_pt {
+                line.points[att.point_idx] = new_pt;
+                touched_lines.insert(att.line_id.clone());
+            }
         }
     }
     for line_id in &touched_lines {
@@ -342,8 +516,8 @@ pub(crate) fn reattach_edge_attachments_projected(
 /// Reflect material geometry, restoring contour winding without renaming edges.
 /// Internal path parameter directions remain unchanged; contour directions reverse.
 pub fn mirror(poly: &mut PolygonPattern, axis: MirrorAxis, size: DVec2) {
-    let curved_attachments = if !poly.curves.is_empty() && !poly.lines.is_empty() {
-        capture_edge_attachments(poly, |e| poly.curves.contains_key(e), false).unwrap_or_default()
+    let edge_attachments = if !poly.lines.is_empty() {
+        capture_edge_attachments(poly, |_| true, false).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -397,11 +571,12 @@ pub fn mirror(poly: &mut PolygonPattern, axis: MirrorAxis, size: DVec2) {
             }
         }
     }
-    // Re-attach internal-line points that touched a curved edge before mirroring if re-flattening
-    // the reflected Bézier shifted its chord beyond exact-coincidence tolerance.
-    if !curved_attachments.is_empty() {
+    // Re-attach internal-line points that touched an outer edge before mirroring whenever
+    // re-flattening a reflected Bézier or `size - p` 1-ULP rounding on a slanted edge moved the
+    // point off or strictly inside the reflected outer polyline.
+    if !edge_attachments.is_empty() {
         let mut cache: BTreeMap<String, Vec<DVec2>> = BTreeMap::new();
-        for att in &curved_attachments {
+        for att in &edge_attachments {
             let pts = if let Some(cached) = cache.get(&att.edge) {
                 cached
             } else if let Ok(flat) = edge_polyline_by_name(poly, &att.edge) {
@@ -411,12 +586,10 @@ pub fn mirror(poly: &mut PolygonPattern, axis: MirrorAxis, size: DVec2) {
             };
             if let Some(line) = poly.lines.iter_mut().find(|l| l.id == att.line_id)
                 && att.point_idx < line.points.len()
+                && !point_on_polyline_outward(pts, line.points[att.point_idx])
             {
-                let (dist, _, _) = project_onto_polyline(pts, line.points[att.point_idx]);
-                if dist > 1e-12 {
-                    line.points[att.point_idx] =
-                        super::curves::arclength_point(pts, (1.0 - att.fraction).clamp(0.0, 1.0));
-                }
+                line.points[att.point_idx] =
+                    outer_arclength_point(pts, (1.0 - att.fraction).clamp(0.0, 1.0));
             }
         }
     }
