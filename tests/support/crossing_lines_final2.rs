@@ -603,3 +603,62 @@ fn final2_b2_symmetric_aabb_pair_filter_disjoint_zigzags_herringbone_and_wide_or
             .expect("480-line 45° herringbone quilting (reversed) must pass validate_geometry");
     }
 }
+
+#[test]
+fn final2_m1_new_dxf_aama_convert_returns_pair_budget_error_directly_without_dropping_lines() {
+    use fashioncraft::garment::dxf_aama::{Line, Piece, Ring, template};
+
+    // 1.2 x 1.2 m square piece with 150 interleaved 30-segment 45°-rotated square spirals
+    // centered at (0.6, 0.6). Spacing between parallel legs is >= 200 µm / sqrt(2) ≈ 141 µm
+    // (> MIN_PARALLEL_CORRIDOR_M = 100 µm, so all 150 lines pass Stage-1 corridor filtering),
+    // every corner is 90°, zero crossings, and every one of the 4,500 segments' AABBs contains
+    // (0.6, 0.6) -> 4,500 * 4,499 / 2 = 10,122,750 > MAX_CANDIDATE_SEGMENT_PAIRS (4,000,000)
+    // genuinely overlapping segment pairs.
+    let center = DVec2::new(0.6, 0.6);
+    let dirs = [
+        DVec2::new(1.0, 0.0),
+        DVec2::new(0.0, 1.0),
+        DVec2::new(-1.0, 0.0),
+        DVec2::new(0.0, -1.0),
+    ];
+    let mut internal = Vec::with_capacity(150);
+    for i in 0..150 {
+        let mut pts = Vec::with_capacity(31);
+        for k in 0..=30 {
+            let r = 0.15 + (i as f64) * 0.00025 + (k as f64) * (150.0 * 0.00025 / 4.0);
+            pts.push(center + dirs[k % 4] * r);
+        }
+        internal.push(Line {
+            turns: vec![true; pts.len()],
+            points: pts,
+            closed: false,
+        });
+    }
+    let piece = Piece {
+        name: "pair_budget_piece".into(),
+        cut: Ring {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(1.2, 0.0),
+                DVec2::new(1.2, 1.2),
+                DVec2::new(0.0, 1.2),
+            ],
+            turns: vec![true; 4],
+        },
+        internal,
+        ..Piece::default()
+    };
+
+    let err = template::convert(&piece).err().expect(
+        "DXF-AAMA convert must return Err directly on candidate segment-pair budget overflow",
+    );
+    assert!(
+        err.contains("candidate segment-pair budget exceeded"),
+        "expected candidate segment-pair budget error, got: {err}"
+    );
+    assert_eq!(
+        template::last_convert_mesh_builds(),
+        1,
+        "DXF-AAMA convert must fail on the first build without entering isolate_internal_lines"
+    );
+}

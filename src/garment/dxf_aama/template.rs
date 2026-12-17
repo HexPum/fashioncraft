@@ -1421,7 +1421,7 @@ pub fn convert_with_rules(piece: &Piece, rules: Option<&RuleTable>) -> Result<Co
     let material = crate::model::Material::default();
     mesh_builds += 1;
     if let Err(mesh_err) = mesh_check.build(&material) {
-        if !polygon.lines.is_empty() {
+        if !polygon.lines.is_empty() && !is_candidate_pair_budget_error(&mesh_err) {
             if let Err(err) = isolate_internal_lines(
                 &mut polygon,
                 &material,
@@ -2678,6 +2678,10 @@ fn quoted_line_ids(err: &str) -> Vec<&str> {
     ids
 }
 
+fn is_candidate_pair_budget_error(err: &str) -> bool {
+    err.contains("candidate segment-pair budget exceeded")
+}
+
 /// Drop failing internal lines via verified arrangement error attribution (never permanently
 /// dropping an innocent line quoted in a pairwise error) and divide-and-conquer binary isolation
 /// (O(log N) builds per unattributed or multi-error bad line).
@@ -2688,6 +2692,9 @@ fn isolate_internal_lines(
     notes: &mut Vec<String>,
     mesh_builds: &mut usize,
 ) -> Result<(), String> {
+    if is_candidate_pair_budget_error(&initial_err) {
+        return Err(initial_err);
+    }
     let mut pending = std::mem::take(&mut polygon.lines);
     let mut current_err = initial_err;
     let mut base_verified = false;
@@ -2696,6 +2703,9 @@ fn isolate_internal_lines(
     base_trial.lines.clear();
 
     while !pending.is_empty() {
+        if is_candidate_pair_budget_error(&current_err) {
+            return Err(current_err);
+        }
         let quoted = quoted_line_ids(&current_err);
         let mut q_positions: Vec<usize> = quoted
             .iter()
@@ -2767,6 +2777,9 @@ fn isolate_internal_lines(
             solo.lines.push(pending[pos].clone());
             *mesh_builds += 1;
             if let Err(solo_err) = solo.build(material) {
+                if is_candidate_pair_budget_error(&solo_err) {
+                    return Err(solo_err);
+                }
                 solo_bad.push((pos, solo_err));
             }
         }
@@ -2808,6 +2821,9 @@ fn isolate_internal_lines(
         base_trial.build(material)?;
     }
 
+    if is_candidate_pair_budget_error(&current_err) {
+        return Err(current_err);
+    }
     let mut kept: Vec<InternalLine> = Vec::with_capacity(pending.len());
     isolate_batch(
         &base_trial,
@@ -2817,7 +2833,7 @@ fn isolate_internal_lines(
         notes,
         mesh_builds,
         Some(current_err),
-    );
+    )?;
     polygon.lines = kept;
     Ok(())
 }
@@ -2830,9 +2846,9 @@ fn isolate_batch(
     notes: &mut Vec<String>,
     mesh_builds: &mut usize,
     known_err: Option<String>,
-) {
+) -> Result<(), String> {
     if batch.is_empty() {
-        return;
+        return Ok(());
     }
     let batch_err = match known_err {
         Some(err) => err,
@@ -2845,18 +2861,21 @@ fn isolate_batch(
             match trial.build(material) {
                 Ok(_) => {
                     kept.extend(batch.iter().cloned());
-                    return;
+                    return Ok(());
                 }
                 Err(err) => err,
             }
         }
     };
+    if is_candidate_pair_budget_error(&batch_err) {
+        return Err(batch_err);
+    }
     if batch.len() == 1 {
         notes.push(format!(
             "{} left out: {batch_err}",
             line_note_label(&batch[0].id)
         ));
-        return;
+        return Ok(());
     }
     let quoted = quoted_line_ids(&batch_err);
     let mut quoted_in_batch: Vec<usize> = quoted
@@ -2876,8 +2895,7 @@ fn isolate_batch(
         let mut rest = Vec::with_capacity(batch.len() - 1);
         rest.extend_from_slice(&batch[..pos]);
         rest.extend_from_slice(&batch[pos + 1..]);
-        isolate_batch(base_trial, material, kept, &rest, notes, mesh_builds, None);
-        return;
+        return isolate_batch(base_trial, material, kept, &rest, notes, mesh_builds, None);
     }
     let mid = batch.len() / 2;
     isolate_batch(
@@ -2888,7 +2906,7 @@ fn isolate_batch(
         notes,
         mesh_builds,
         None,
-    );
+    )?;
     isolate_batch(
         base_trial,
         material,
@@ -2897,7 +2915,7 @@ fn isolate_batch(
         notes,
         mesh_builds,
         None,
-    );
+    )
 }
 
 /// How far, metres, a mirror line's ends and a boundary's ends may be apart and still be the
