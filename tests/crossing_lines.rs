@@ -5595,6 +5595,304 @@ fn legacy_refine_matches_spade_on_recoverable_degenerate_initial_face() {
     }
 }
 
+#[test]
+fn m1_three_feature_near_coincidence_converges_order_and_direction_independently() {
+    use fashioncraft::garment::domain::InternalLine;
+
+    // Minimal M1 reproducer (`0.24 x 0.30 m` rectangle, MirrorAxis::Y + zero-gap offset + perp + zig2).
+    let base_rect = |lines: Vec<InternalLine>| PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.24, 0.0),
+            DVec2::new(0.24, 0.30),
+            DVec2::new(0.0, 0.30),
+        ],
+        edges: vec!["e_y0".into(), "e_xw".into(), "e_yh".into(), "e_x0".into()],
+        curves: BTreeMap::new(),
+        subdivisions: 0,
+        meshing: Some(MeshingSettings::default()),
+        holes: vec![],
+        lines,
+        notches: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+        target_lengths: BTreeMap::new(),
+    };
+
+    let mk_line = |id: &str, a: DVec2, b: DVec2, rev: bool| {
+        let pts = if rev { vec![b, a] } else { vec![a, b] };
+        InternalLine {
+            id: id.into(),
+            points: pts,
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        }
+    };
+
+    let raw_lines = [
+        ("off", DVec2::new(0.0, 0.04), DVec2::new(0.24, 0.04)),
+        (
+            "perp",
+            DVec2::new(0.24_f64 - 0.10_f64, 0.0),
+            DVec2::new(0.24_f64 - 0.10_f64, 0.30),
+        ),
+        (
+            "zig2",
+            DVec2::new(0.08, 0.02),
+            DVec2::new(0.14, 0.30_f64 - 0.26_f64),
+        ),
+    ];
+
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    type UvBits = Vec<(u64, u64)>;
+    type MeshSnap = (UvBits, Vec<[usize; 3]>);
+    type FullSnap = (UvBits, Vec<[usize; 3]>, BTreeMap<String, Vec<usize>>);
+
+    let mat = Material::default();
+    let mut reference: Option<FullSnap> = None;
+
+    // All 48 permutations and endpoint reversals of the reproducer must mesh bit-identically.
+    for perm in perms {
+        for rev_mask in 0u8..8 {
+            let lines: Vec<InternalLine> = perm
+                .iter()
+                .enumerate()
+                .map(|(k, &idx)| {
+                    let (id, a, b) = raw_lines[idx];
+                    mk_line(id, a, b, ((rev_mask >> k) & 1) != 0)
+                })
+                .collect();
+            let poly = base_rect(lines);
+            let built = poly
+                .build(&mat)
+                .unwrap_or_else(|e| panic!("perm={perm:?} rev={rev_mask}: {e}"));
+            assert_manifold_and_ccw(&built.mesh);
+            let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+            let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+            OgcWorld::new(&x, tris.clone(), x.len(), std::iter::empty::<[usize; 2]>())
+                .expect("OgcWorld::new accepts M1 reproducer mesh");
+
+            let uv_bits: Vec<(u64, u64)> = built
+                .mesh
+                .uv
+                .iter()
+                .map(|p| (p.x.to_bits(), p.y.to_bits()))
+                .collect();
+            // Normalize boundary chains under reversal for direction-invariance check.
+            let mut norm_bounds: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (k, v) in &built.boundaries {
+                let mut r = v.clone();
+                r.reverse();
+                norm_bounds.insert(k.clone(), v.clone().min(r));
+            }
+            match &reference {
+                None => reference = Some((uv_bits, tris, norm_bounds)),
+                Some((r_uv, r_tris, r_bounds)) => {
+                    assert_eq!(
+                        &uv_bits, r_uv,
+                        "UV mismatch for perm={perm:?} rev={rev_mask}"
+                    );
+                    assert_eq!(
+                        &tris, r_tris,
+                        "tri mismatch for perm={perm:?} rev={rev_mask}"
+                    );
+                    assert_eq!(
+                        &norm_bounds, r_bounds,
+                        "boundary mismatch for perm={perm:?} rev={rev_mask}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Exact `|dx| == |dy|` tie (1e-16 m in both axes) must also be permutation- and reversal-invariant.
+    let tie_lines = [
+        ("off", DVec2::new(0.0, 0.04), DVec2::new(0.24, 0.04)),
+        ("perp", DVec2::new(0.14, 0.0), DVec2::new(0.14, 0.30)),
+        (
+            "zig2",
+            DVec2::new(0.08, 0.02),
+            DVec2::new(0.14 + 1e-16, 0.04 - 1e-16),
+        ),
+    ];
+    let mut tie_ref: Option<MeshSnap> = None;
+    for perm in perms {
+        for rev_mask in 0u8..8 {
+            let lines: Vec<InternalLine> = perm
+                .iter()
+                .enumerate()
+                .map(|(k, &idx)| {
+                    let (id, a, b) = tie_lines[idx];
+                    mk_line(id, a, b, ((rev_mask >> k) & 1) != 0)
+                })
+                .collect();
+            let built = base_rect(lines)
+                .build(&mat)
+                .unwrap_or_else(|e| panic!("tie perm={perm:?} rev={rev_mask}: {e}"));
+            let uv_bits: Vec<(u64, u64)> = built
+                .mesh
+                .uv
+                .iter()
+                .map(|p| (p.x.to_bits(), p.y.to_bits()))
+                .collect();
+            let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+            match &tie_ref {
+                None => tie_ref = Some((uv_bits, tris)),
+                Some((r_uv, r_tris)) => {
+                    assert_eq!(
+                        &uv_bits, r_uv,
+                        "tie UV mismatch perm={perm:?} rev={rev_mask}"
+                    );
+                    assert_eq!(
+                        &tris, r_tris,
+                        "tie tri mismatch perm={perm:?} rev={rev_mask}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Range sweep `1e-17..1e-11 m` (including `1e-15..1e-12 m`): every case must either mesh
+    // cleanly (passing OGC) OR return a clear error naming the incident lines (never non-convergence).
+    for &(dx, dy) in &[
+        (1e-17, 1e-17),
+        (5e-16, 2e-16),
+        (9e-16, 5e-16),
+        (1.5e-15, 5e-16),
+        (5e-15, 5e-15),
+        (5e-14, 2e-14),
+        (5e-13, 5e-13),
+        (9e-13, 3e-13),
+        (1.5e-12, 5e-13),
+        (5e-12, 5e-12),
+        (1e-11, 2e-12),
+    ] {
+        let poly = base_rect(vec![
+            mk_line("off", DVec2::new(0.0, 0.04), DVec2::new(0.24, 0.04), false),
+            mk_line(
+                "perp",
+                DVec2::new(0.14 - dx, 0.0),
+                DVec2::new(0.14 - dx, 0.30),
+                false,
+            ),
+            mk_line(
+                "zig2",
+                DVec2::new(0.08, 0.02),
+                DVec2::new(0.14, 0.04 - dy),
+                false,
+            ),
+        ]);
+        match poly.build(&mat) {
+            Ok(built) => {
+                assert_manifold_and_ccw(&built.mesh);
+                let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+                let tris: Vec<[usize; 3]> =
+                    built.mesh.triangles.iter().map(|t| t.vertices).collect();
+                OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+                    .unwrap_or_else(|e| panic!("OGC failed for ({dx:e}, {dy:e}): {e:?}"));
+            }
+            Err(err) => {
+                assert!(
+                    !err.contains("failed to converge"),
+                    "unexpected non-convergence for ({dx:e}, {dy:e}): {err}"
+                );
+                assert!(
+                    err.contains("Degenerate polygon triangle"),
+                    "unexpected error for ({dx:e}, {dy:e}): {err}"
+                );
+                let named = ["off", "perp", "zig2"]
+                    .into_iter()
+                    .filter(|n| err.contains(n))
+                    .count();
+                assert!(
+                    named >= 2,
+                    "error for ({dx:e}, {dy:e}) must name incident lines: {err}"
+                );
+            }
+        }
+    }
+
+    // Seeded random near-coincident triples (`1e-17..1e-12 m` in both axes and rotated frames):
+    // all 6 line permutations x 8 endpoint reversals must yield identical outcome and bit-identical mesh.
+    let mut seed: u64 = 0x5EED_0001_B402_0001;
+    let mut next_f64 = || -> f64 {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+    };
+    for case_idx in 0..16 {
+        let cx = 0.08 + 0.08 * next_f64();
+        let cy = 0.08 + 0.14 * next_f64();
+        let dx =
+            if next_f64() < 0.5 { 1.0 } else { -1.0 } * 10.0_f64.powf(-17.0 + 4.5 * next_f64());
+        let dy =
+            if next_f64() < 0.5 { 1.0 } else { -1.0 } * 10.0_f64.powf(-17.0 + 4.5 * next_f64());
+        let th1 = (next_f64() - 0.5) * 1.2;
+        let th2 = th1 + 0.4 + 1.8 * next_f64();
+        let th3 = th1 + 0.3 + 2.0 * next_f64();
+        let c = DVec2::new(cx, cy);
+        let d1 = DVec2::new(th1.cos(), th1.sin());
+        let d2 = DVec2::new(th2.cos(), th2.sin());
+        let d3 = DVec2::new(th3.cos(), th3.sin());
+        let r = 0.04;
+        let c2 = c + DVec2::new(dx, 0.0);
+        let end3 = c + DVec2::new(0.0, dy);
+        let triple = [
+            ("L0", c - d1 * r, c + d1 * r),
+            ("L1", c2 - d2 * r, c2 + d2 * r),
+            ("L2", end3 - d3 * r, end3),
+        ];
+
+        let mut case_ref: Option<Result<MeshSnap, String>> = None;
+        for perm in perms {
+            for rev_mask in 0u8..8 {
+                let lines: Vec<InternalLine> = perm
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &idx)| {
+                        let (id, a, b) = triple[idx];
+                        mk_line(id, a, b, ((rev_mask >> k) & 1) != 0)
+                    })
+                    .collect();
+                let res = base_rect(lines).build(&mat).map(|built| {
+                    let uv: Vec<(u64, u64)> = built
+                        .mesh
+                        .uv
+                        .iter()
+                        .map(|p| (p.x.to_bits(), p.y.to_bits()))
+                        .collect();
+                    let tris: Vec<[usize; 3]> =
+                        built.mesh.triangles.iter().map(|t| t.vertices).collect();
+                    (uv, tris)
+                });
+                if let Err(ref e) = res {
+                    assert!(
+                        !e.contains("failed to converge"),
+                        "case {case_idx} perm={perm:?} rev={rev_mask}: {e}"
+                    );
+                }
+                match &case_ref {
+                    None => case_ref = Some(res),
+                    Some(expected) => assert_eq!(
+                        &res, expected,
+                        "order/direction mismatch on random triple {case_idx} perm={perm:?} rev={rev_mask}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;
 

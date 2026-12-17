@@ -1824,6 +1824,7 @@ fn run_step3_intersections_and_collinear(
     let mut vertex_remap: BTreeMap<usize, usize> = BTreeMap::new();
     let mut remap_targets: BTreeSet<usize> = BTreeSet::new();
     let mut moved_in_pass: BTreeSet<usize> = BTreeSet::new();
+    let mut moved_onto_contour: BTreeSet<usize> = BTreeSet::new();
     let mut split_vertices_in_pass: BTreeSet<usize> = BTreeSet::new();
     let mut any_change = false;
 
@@ -2035,6 +2036,9 @@ fn run_step3_intersections_and_collinear(
                                             vertices[w].pos = proj;
                                             vertices[w].snapped = true;
                                             moved_in_pass.insert(w);
+                                            if hi_is_contour {
+                                                moved_onto_contour.insert(w);
+                                            }
                                             edge_splits
                                                 .entry(hi_idx)
                                                 .or_default()
@@ -2415,6 +2419,9 @@ fn run_step3_intersections_and_collinear(
             vertices[v].pos = top.q;
             vertices[v].snapped = true;
             moved_in_pass.insert(v);
+            if top.e_is_contour {
+                moved_onto_contour.insert(v);
+            }
             split_vertices_in_pass.insert(v);
             remap_targets.insert(e_top.u);
             remap_targets.insert(e_top.v);
@@ -2509,10 +2516,10 @@ fn run_step3_intersections_and_collinear(
             let j_is_contour = e_j.priority >= FeatureKind::Hole.priority();
 
             // Helper: binding to vertex `w` must NEVER bend an Outer or Hole segment off its line,
-            // must not bind to a vertex moved in Case A during this pass, and must not create a
-            // self-pinch on a Line's own polyline.
-            let can_bind_to = |w: usize, vertices: &[ArrangementVertex]| -> bool {
-                if moved_in_pass.contains(&w) {
+            // must not bind to a remapped-away vertex, and must not create a self-pinch on a Line's
+            // own polyline.
+            let can_bind_geometry = |w: usize, vertices: &[ArrangementVertex]| -> bool {
+                if vertex_remap.contains_key(&w) {
                     return false;
                 }
                 let pw = vertices[w].pos;
@@ -2552,6 +2559,10 @@ fn run_step3_intersections_and_collinear(
                     }
                 }
                 true
+            };
+
+            let can_bind_to = |w: usize, vertices: &[ArrangementVertex]| -> bool {
+                !moved_in_pass.contains(&w) && can_bind_geometry(w, vertices)
             };
 
             // 1. Check existing vertices strictly within EPS_MERGE_M (0.1 µm) by canonical order:
@@ -2600,6 +2611,47 @@ fn run_step3_intersections_and_collinear(
                     }
                 }
                 if let Some((_, w)) = best_new {
+                    chosen_v = Some(w);
+                }
+            }
+
+            // 2b. Before inserting a fresh derived crossing, reuse a vertex that was projected
+            //     in the same pass (`moved_in_pass`) if `ev.pos` lies within `EXACT_COINCIDENCE_M`
+            //     (`1e-12 m`). Inserting a fresh derived crossing that close to a same-pass moved
+            //     vertex creates a `<= 1e-12 m` micro-edge that fails `verify_zero_crossings`
+            //     (for `<= 1e-15 m` or `<= eps_t * len`) or creates an OGC-degenerate sliver;
+            //     keeping this strictly after Steps 1–2 and `<= EXACT_COINCIDENCE_M` preserves
+            //     every previously meshing panel bit-identically.
+            if chosen_v.is_none() {
+                existing_grid.query_radius(ev.pos, EXACT_COINCIDENCE_M, &mut nearby_buf);
+                let mut best_moved: Option<(f64, RepKey, usize)> = None;
+                for &w in &nearby_buf {
+                    if !moved_in_pass.contains(&w) || !can_bind_geometry(w, vertices) {
+                        continue;
+                    }
+                    let d = ev.pos.distance(vertices[w].pos);
+                    if d > EXACT_COINCIDENCE_M {
+                        continue;
+                    }
+                    let key = vertices[w].rep_key();
+                    let better = match best_moved {
+                        None => true,
+                        Some((bd, bk, _)) => d.total_cmp(&bd).then_with(|| key.cmp(&bk)).is_lt(),
+                    };
+                    if better {
+                        best_moved = Some((d, key, w));
+                    }
+                }
+                if let Some((_, _, w)) = best_moved {
+                    // Anchor onto the canonical intersection coordinates when safe (never bending
+                    // an unrelated contour edge) so exact `|dx| == |dy|` ties remain invariant to
+                    // line order and direction.
+                    if vertices[w].kind == FeatureKind::Line
+                        && (!moved_onto_contour.contains(&w) || i_is_contour || j_is_contour)
+                        && move_preserves_polyline_simplicity(source_paths, vertices, w, ev.pos)
+                    {
+                        vertices[w].pos = ev.pos;
+                    }
                     chosen_v = Some(w);
                 }
             }

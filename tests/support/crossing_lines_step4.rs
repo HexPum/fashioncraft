@@ -6196,10 +6196,7 @@ fn hostile_b4_21_linked_mirrors_sync_and_contour_split_refusal() {
         );
         assert_mirrored(&t, &e3.garment);
 
-        let (y_split, y_trim_a, y_trim_b) = match axis {
-            MirrorAxis::X => (0.23, 0.26, 0.28),
-            MirrorAxis::Y => (0.07, 0.04, 0.02),
-        };
+        let (y_split, y_trim_a, y_trim_b) = (0.23, 0.26, 0.28);
         apply_ok(
             &mut t,
             &mut h,
