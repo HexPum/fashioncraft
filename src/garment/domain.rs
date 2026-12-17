@@ -138,17 +138,36 @@ pub(crate) fn is_double_back(a: DVec2, b: DVec2, d: DVec2) -> bool {
     (b - a).perp_dot(d - b).abs() < 1e-12 && (b - a).dot(d - b) < 0.0
 }
 
+/// Format one or two offending semantic edge names in deterministic order.
+fn format_edge_names(a: &str, b: Option<&str>) -> String {
+    match b {
+        Some(b) if b != a => {
+            let (first, second) = if a <= b { (a, b) } else { (b, a) };
+            format!("'{first}', '{second}'")
+        }
+        _ => format!("'{a}'"),
+    }
+}
+
 /// Exact historical outer-contour simplicity check matching `PolygonPattern::validate_for_build`:
 /// finite points, at least 3 vertices, every edge `>= 1 µm`, and no non-adjacent self-intersection
 /// at `eps = 1e-12 m` (no adjacent double-back rejection on the outer contour).
 pub(crate) fn simple_outline(points: &[DVec2]) -> Result<(), String> {
+    simple_outline_named(points, &[])
+}
+
+pub(crate) fn simple_outline_named(points: &[DVec2], edge_names: &[String]) -> Result<(), String> {
     if points.len() < 3 || points.iter().any(|p| !p.is_finite()) {
         return Err("Polygon outline requires at least 3 finite points".into());
     }
     let n = points.len();
+    let has_names = edge_names.len() == n;
     for i in 0..n {
         let (a, b) = (points[i], points[(i + 1) % n]);
         if a.distance(b) < 1e-6 {
+            if has_names {
+                return Err(format!("Zero-length polygon edge ('{}')", edge_names[i]));
+            }
             return Err("Zero-length polygon edge".into());
         }
         for j in i + 1..n {
@@ -156,6 +175,10 @@ pub(crate) fn simple_outline(points: &[DVec2]) -> Result<(), String> {
                 continue;
             }
             if intersects(a, b, points[j], points[(j + 1) % n]) {
+                if has_names {
+                    let names = format_edge_names(&edge_names[i], Some(&edge_names[j]));
+                    return Err(format!("Self-intersecting polygon ({names})"));
+                }
                 return Err("Self-intersecting polygon".into());
             }
         }
@@ -164,17 +187,39 @@ pub(crate) fn simple_outline(points: &[DVec2]) -> Result<(), String> {
 }
 
 pub(crate) fn simple(points: &[DVec2], closed: bool) -> Result<(), String> {
+    simple_named_edges(points, closed, &[])
+}
+
+pub(crate) fn simple_named_edges(
+    points: &[DVec2],
+    closed: bool,
+    edge_names: &[String],
+) -> Result<(), String> {
     if points.iter().any(|p| !p.is_finite()) {
         return Err("Coordinate must be finite".into());
     }
     let seg = segments(points, closed);
+    let has_names = edge_names.len() == seg.len();
     for (i, [a, b]) in seg.iter().copied().enumerate() {
         if a.distance(b) < 1e-6 {
+            if has_names {
+                return Err(format!(
+                    "Segment is zero-length or shorter than 1 µm ('{}')",
+                    edge_names[i]
+                ));
+            }
             return Err("Segment is zero-length or shorter than 1 µm".into());
         }
         if closed || i + 1 < seg.len() {
-            let d = seg[(i + 1) % seg.len()][1];
+            let next = (i + 1) % seg.len();
+            let d = seg[next][1];
             if is_double_back(a, b, d) {
+                if has_names {
+                    let names = format_edge_names(&edge_names[i], Some(&edge_names[next]));
+                    return Err(format!(
+                        "A line cannot double back over its own segment ({names})"
+                    ));
+                }
                 return Err("A line cannot double back over its own segment".into());
             }
         }
@@ -183,6 +228,10 @@ pub(crate) fn simple(points: &[DVec2], closed: bool) -> Result<(), String> {
                 continue;
             }
             if intersects(a, b, c, d) {
+                if has_names {
+                    let names = format_edge_names(&edge_names[i], Some(&edge_names[j]));
+                    return Err(format!("Outline or line intersects itself ({names})"));
+                }
                 return Err("Outline or line intersects itself".into());
             }
         }
@@ -277,7 +326,7 @@ pub(crate) fn validate_and_arrange_raw(
             return Err("Invalid/duplicate polygon edge name".into());
         }
     }
-    simple_outline(outer)?;
+    simple_outline_named(outer, outer_segment_names)?;
     if area(outer) <= 1e-8 {
         return Err("Polygon must have positive signed area in (u,v)".into());
     }
@@ -300,7 +349,7 @@ pub(crate) fn validate_and_arrange_raw(
                 return Err("Duplicate or invalid boundary name".into());
             }
         }
-        simple(&hole.points, true)?;
+        simple_named_edges(&hole.points, true, &hole.edges)?;
         if !inside(hole.points[0], outer) {
             return Err("Hole lies outside the panel".into());
         }
@@ -371,12 +420,13 @@ pub(crate) fn validate_and_arrange_raw(
         if budget > MAX_PANEL_SAMPLES {
             return Err("Outline and internal-line sampling budget exceeded".into());
         }
-        if line.closed {
+        let simple_res = if line.closed {
             // The loop repeats its first point; check it as a closed outline.
-            simple(&points[..points.len() - 1], true)?;
+            simple(&points[..points.len() - 1], true)
         } else {
-            simple(&points, false)?;
-        }
+            simple(&points, false)
+        };
+        simple_res.map_err(|e| format!("{e} ('{}')", line.id))?;
         if outer.len() < 3 {
             return Err(format!(
                 "The internal line must stay inside the fabric ('{}')",
@@ -432,6 +482,11 @@ pub(crate) fn validate_and_arrange_raw(
                 all_tags.push(1 + h_idx);
             }
         }
+        // Canonically orient internal-line segments before the legacy intersection and near-miss
+        // check so reversing an internal line cannot flip the `LegacyDisjoint` / `Arranged`
+        // classification by 1 ULP in `intersects` or `point_segment_distance`. Outer-contour and
+        // hole segments stay in authored winding order, preserving `71da698` bit-identity across
+        // all 65 historical bit-identity records.
         for (l_idx, pts) in line_samples.iter().enumerate() {
             for w in pts.windows(2) {
                 all_segs.push(orient_seg(w[0], w[1]));
@@ -507,7 +562,7 @@ pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
                     return Err("Duplicate or invalid boundary name".into());
                 }
             }
-            simple(&hole.points, true)?;
+            simple_named_edges(&hole.points, true, &hole.edges)?;
             if !inside(hole.points[0], outer) {
                 return Err("Hole lies outside the panel".into());
             }
@@ -524,11 +579,12 @@ pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
             if budget > MAX_PANEL_SAMPLES {
                 return Err("Outline and internal-line sampling budget exceeded".into());
             }
-            if line.closed {
-                simple(&points[..points.len() - 1], true)?;
+            let simple_res = if line.closed {
+                simple(&points[..points.len() - 1], true)
             } else {
-                simple(&points, false)?;
-            }
+                simple(&points, false)
+            };
+            simple_res.map_err(|e| format!("{e} ('{}')", line.id))?;
             return Err(format!(
                 "The internal line must stay inside the fabric ('{}')",
                 line.id

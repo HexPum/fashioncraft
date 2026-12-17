@@ -451,3 +451,201 @@ fn final_item3_candidate_pair_cap_refuses_dense_bundle_and_keeps_grids_ok() {
     let built_curv = gcurv.build(&mat).expect("60x60 curved grid must build");
     assert_eq!(built_curv.junction_vertices.len(), 3600);
 }
+
+#[test]
+fn final_item4_l2_reattach_error_names_real_offending_line_not_clean_touched_line() {
+    let mut t = GarmentTemplate::two_panel_demo();
+    t.version = 2;
+    t.panels.clear();
+    t.seams.clear();
+    let fabric = t.fabrics[0].id.clone();
+    let mut t = authoring::apply(
+        &t,
+        Command::Polygon {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.40, 0.0),
+                DVec2::new(0.40, 0.30),
+                DVec2::new(0.0, 0.30),
+            ],
+            tangents: vec![],
+            meshing: MeshingSettings::default(),
+            fabric,
+            replace: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let poly = t.panels[0].polygon.as_mut().unwrap();
+    // T_right touches the right edge cleanly (will be re-attached when corner 1 moves).
+    poly.lines.push(InternalLine {
+        id: "T_right".into(),
+        points: vec![DVec2::new(0.25, 0.15), DVec2::new(0.40, 0.15)],
+        tangents: vec![DVec2::ZERO; 2],
+        closed: false,
+        group: None,
+    });
+    // G_2nm_bottom and G_gap_bottom sit just above the bottom edge without touching it;
+    // lifting corner 1 from y=0.00 to y=0.01 leaves them outside the fabric.
+    poly.lines.push(InternalLine {
+        id: "G_2nm_bottom".into(),
+        points: vec![DVec2::new(0.10, 2e-9), DVec2::new(0.30, 2e-9)],
+        tangents: vec![DVec2::ZERO; 2],
+        closed: false,
+        group: None,
+    });
+    poly.lines.push(InternalLine {
+        id: "G_gap_bottom".into(),
+        points: vec![DVec2::new(0.10, 1e-6), DVec2::new(0.30, 1e-6)],
+        tangents: vec![DVec2::ZERO; 2],
+        closed: false,
+        group: None,
+    });
+    let panel_id = t.panels[0].id.clone();
+
+    let err = authoring::apply(
+        &t,
+        Command::Anchor {
+            panel: panel_id,
+            anchor: 1,
+            position: DVec2::new(0.43, 0.01),
+        },
+    )
+    .err()
+    .expect("moving corner 1 upward must refuse because gapped bottom lines leave the fabric");
+    assert!(
+        err.contains("'G_2nm_bottom'") && err.contains("'G_gap_bottom'"),
+        "L-2 error must name the offending bottom lines, got: {err}"
+    );
+    assert!(
+        !err.contains("'T_right'"),
+        "L-2 error must NOT blame cleanly re-attached line 'T_right', got: {err}"
+    );
+}
+
+#[test]
+fn final_item4_l3_self_intersecting_line_and_offset_swallowtail_name_offending_line() {
+    use fashioncraft::{garment::polygon::PolygonPattern, model::Material};
+    use std::collections::BTreeMap;
+
+    // 1. Direct authored self-intersecting bowtie internal line must name its line ID.
+    let mut poly = PolygonPattern {
+        points: vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.30, 0.0),
+            DVec2::new(0.30, 0.30),
+            DVec2::new(0.0, 0.30),
+        ],
+        edges: vec!["bottom".into(), "right".into(), "top".into(), "left".into()],
+        subdivisions: 0,
+        meshing: Some(MeshingSettings::default()),
+        curves: BTreeMap::new(),
+        holes: vec![],
+        lines: vec![InternalLine {
+            id: "bad_bowtie".into(),
+            points: vec![
+                DVec2::new(0.08, 0.08),
+                DVec2::new(0.20, 0.20),
+                DVec2::new(0.08, 0.20),
+                DVec2::new(0.20, 0.08),
+            ],
+            tangents: vec![DVec2::ZERO; 4],
+            closed: false,
+            group: None,
+        }],
+        target_lengths: BTreeMap::new(),
+        seam_allowances: BTreeMap::new(),
+        notches: BTreeMap::new(),
+        corner_treatments: BTreeMap::new(),
+    };
+    let err_val = poly
+        .validate_geometry()
+        .expect_err("self-intersecting bowtie must be refused");
+    assert!(
+        err_val.contains("intersects itself") && err_val.contains("'bad_bowtie'"),
+        "L-3 validate_geometry must name 'bad_bowtie', got: {err_val}"
+    );
+    let err_build = poly
+        .build(&Material::default())
+        .err()
+        .expect("build on bowtie must be refused");
+    assert!(
+        err_build.contains("intersects itself") && err_build.contains("'bad_bowtie'"),
+        "L-3 build must name 'bad_bowtie', got: {err_build}"
+    );
+
+    // Also test a boundary-touching self-intersecting bowtie (arrangement path).
+    poly.lines[0].points[0] = DVec2::new(0.0, 0.08);
+    let err_arr = poly
+        .validate_geometry()
+        .expect_err("boundary-touching bowtie must be refused");
+    assert!(
+        err_arr.contains("intersects itself") && err_arr.contains("'bad_bowtie'"),
+        "L-3 arrangement-path error must name 'bad_bowtie', got: {err_arr}"
+    );
+
+    // 2. OffsetAsLines (extend: false) on a tightly curved source line produces a swallowtail
+    //    offset line (Seed 6183 class); refusal must name the generated 'offset_*' line.
+    let mut t = GarmentTemplate::two_panel_demo();
+    t.version = 2;
+    t.panels.clear();
+    t.seams.clear();
+    let fabric = t.fabrics[0].id.clone();
+    let mut t = authoring::apply(
+        &t,
+        Command::Polygon {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.30, 0.0),
+                DVec2::new(0.30, 0.30),
+                DVec2::new(0.0, 0.30),
+            ],
+            tangents: vec![],
+            meshing: MeshingSettings::default(),
+            fabric,
+            replace: false,
+        },
+    )
+    .unwrap()
+    .template;
+    // Tightly curved U-bend whose local radius of curvature is < 15 mm so an inward 20 mm
+    // offset produces a swallowtail self-intersection.
+    t.panels[0]
+        .polygon
+        .as_mut()
+        .unwrap()
+        .lines
+        .push(InternalLine {
+            id: "tight_curve".into(),
+            points: vec![
+                DVec2::new(0.08, 0.22),
+                DVec2::new(0.15, 0.14),
+                DVec2::new(0.22, 0.22),
+            ],
+            tangents: vec![
+                DVec2::new(0.01, -0.04),
+                DVec2::new(0.03, 0.0),
+                DVec2::new(0.01, 0.04),
+            ],
+            closed: false,
+            group: None,
+        });
+    let panel_id = t.panels[0].id.clone();
+    let err_off = authoring::apply(
+        &t,
+        Command::OffsetAsLines {
+            panel: panel_id,
+            path: Some("tight_curve".into()),
+            count: 2,
+            distance_m: 0.020,
+            reverse: false,
+            extend: false,
+        },
+    )
+    .err()
+    .expect("OffsetAsLines swallowtail must be refused");
+    assert!(
+        err_off.contains("intersects itself") && err_off.contains("'offset_"),
+        "L-3 OffsetAsLines swallowtail refusal must name the generated 'offset_*' line, got: {err_off}"
+    );
+}

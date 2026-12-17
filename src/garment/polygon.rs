@@ -233,14 +233,26 @@ impl PolygonPattern {
             let (a, b) = (points[i], points[(i + 1) % n]);
             area += a.perp_dot(b) * 0.5;
             if a.distance(b) < 1e-6 {
-                return Err("Zero-length polygon edge".into());
+                return Err(format!(
+                    "Zero-length polygon edge ('{}')",
+                    self.edges[owners[i]]
+                ));
             }
             for j in i + 1..n {
                 if j == i + 1 || (i == 0 && j == n - 1) {
                     continue;
                 }
                 if intersects(a, b, points[j], points[(j + 1) % n]) {
-                    return Err("Self-intersecting polygon".into());
+                    let ea = &self.edges[owners[i]];
+                    let eb = &self.edges[owners[j]];
+                    let names = if ea == eb {
+                        format!("'{ea}'")
+                    } else if ea <= eb {
+                        format!("'{ea}', '{eb}'")
+                    } else {
+                        format!("'{eb}', '{ea}'")
+                    };
+                    return Err(format!("Self-intersecting polygon ({names})"));
                 }
             }
         }
@@ -267,6 +279,12 @@ impl PolygonPattern {
     }
     /// Run the exact geometric validation performed by [`Self::build`] prior to triangulation,
     /// returning the flattened outer contour.
+    ///
+    /// Note: for `LegacyDisjointWithFallback` panels (`<= 10 µm` disjoint near-misses),
+    /// `validate_geometry` intentionally defers fallback planar-arrangement construction to
+    /// [`Self::build`] / `GarmentTemplate::compile` so panels accepted by the legacy triangulator
+    /// remain zero-overhead and bit-identical to v0.2.8. All authoring commands in
+    /// `authoring::apply` run full compilation (`template.compile()`) before committing.
     pub fn validate_geometry(&self) -> Result<Vec<DVec2>, String> {
         self.validate_for_build().map(|v| v.points)
     }

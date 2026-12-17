@@ -555,7 +555,7 @@ impl PlanarArrangement {
                     "Invalid hole: a clockwise outline and named edges are required".into(),
                 );
             }
-            domain::simple(&hole.points, true)?;
+            domain::simple_named_edges(&hole.points, true, &hole.edges)?;
             hole_edge_names.push(hole.edges.clone());
 
             let source_order = 1 + h_idx;
@@ -615,7 +615,7 @@ impl PlanarArrangement {
                 return Err("Outline and internal-line sampling budget exceeded".into());
             }
             let raw_pts: Vec<DVec2> = flattened.iter().map(|s| s.pos).collect();
-            domain::simple(&raw_pts, line.closed)?;
+            domain::simple(&raw_pts, line.closed).map_err(|e| format!("{e} ('{}')", line.id))?;
 
             line_ids.push(line.id.clone());
 
