@@ -4625,4 +4625,1353 @@ mod track_a_fix3 {
             assert_seam_maps_present(&rest, "s_twin_keep", "LinkedMirror+CleanUpPoints");
         }
     }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ArchivedSeamPolicy {
+        /// Never mutates, renames, or removes existing boundaries or panels; archived crossing
+        /// seams remain intact.
+        Kept,
+        /// Preserves boundary identities while changing geometry/length (or active seams);
+        /// archived crossing seams remain in `archive` and are re-validated by `RestoreArchived`
+        /// (`refs_exist` + `trial.compile()`).
+        KeptRevalidatedOnRestore,
+        /// Rewrites or renames archived crossing seam references in place (`Mirror` in-place
+        /// reverses outer/hole ranges & directions while keeping internal lines unflipped;
+        /// `MergeAlongSeam` prunes dissolved edges and remaps surviving `b_id` references to
+        /// `a_id`).
+        RewrittenOrPruned,
+        /// Prunes archived crossing seams (and all 5 per-seam maps) referencing mutated, split,
+        /// merged, renumbered, or removed boundaries on affected panels (and linked mirror
+        /// partners when `linked::synchronize` propagates the edit), keeping untouched boundaries.
+        PrunedChangedBoundaries,
+        /// Removes surviving partner panel(s) from `template.panels`; archived crossing seams
+        /// remain in `archive` so `reserved_panel_ids()` prevents ID reuse until `RestoreArchived`
+        /// cleanly drops the orphaned seam and its 5 maps.
+        DroppedOnRestorePanelRemoved,
+        /// Directly manages `template.archive` entries or replaces the full template.
+        ArchiveOrWholeTemplate,
+    }
+
+    /// Exhaustive policy table over EVERY variant of `authoring::Command` — strictly NO wildcard
+    /// `_` arm so adding any future `Command` variant fails to compile until its archived-seam
+    /// policy is explicitly decided and tested.
+    fn archived_seam_policy(cmd: &Command) -> (ArchivedSeamPolicy, &'static str) {
+        match cmd {
+            // --- Commands that prune changed boundaries (keeping untouched boundaries) ---
+            Command::Boolean { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "shapes::boolean renumbers output edges on a; prunes a and also b when !keep_tool, keeps b when keep_tool",
+            ),
+            Command::RemoveLine { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "deletes internal line on panel (and linked mirror twin); prunes that line, keeps untouched boundaries",
+            ),
+            Command::ConvertToHole { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "replaces closed internal shape with hole edges on panel (and linked mirror twin); prunes the shape",
+            ),
+            Command::ConvertToInternalShape { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "removes hole rim edges on panel (and linked mirror twin); prunes hole edges, keeps untouched boundaries",
+            ),
+            Command::SplitBoundary { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "splits outer edge into two halves; prunes the split edge, keeps untouched boundaries",
+            ),
+            Command::DartCutSew { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "cuts dart wedge out of straight outer edge; prunes that edge, keeps untouched boundaries",
+            ),
+            Command::RemovePoint { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "merges incoming and outgoing edges into incoming; prunes both, keeps untouched boundaries",
+            ),
+            Command::CutAndSew { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "cuts panel into two pieces along line; prunes archived seams referencing panel",
+            ),
+            Command::SlashSpread { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "cuts and spreads panel via split_along; prunes archived seams referencing panel",
+            ),
+            Command::ExtendLine { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "prolongs internal line on panel (and linked mirror twin); prunes that line, keeps untouched boundaries",
+            ),
+            Command::SplitLine { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "splits internal line into two parts on panel (and linked mirror twin); prunes that line",
+            ),
+            Command::TrimLine { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "trims/opens/splits internal line on panel (and linked mirror twin); prunes that line",
+            ),
+            Command::Unfold { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "dissolves fold edge inside unfolded piece; prunes fold edge, keeps other original boundaries",
+            ),
+            Command::ReplaceOutline { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "replaces outer contour with closed shape; prunes old outer edges and shape, keeps inner lines/holes",
+            ),
+            Command::CleanUpPoints { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "removes contour vertices (merging edges) and overlapping line points on panels (and linked twins); prunes changed edges/lines",
+            ),
+            Command::OptimizeCurvePoints { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "merges smooth curve spans and simplifies curved internal lines on panels (and linked twins); prunes changed edges/lines",
+            ),
+
+            // --- Commands that rewrite/rename archived seam references (or prune dissolved edges) ---
+            Command::Mirror {
+                copy_side: None, ..
+            } => (
+                ArchivedSeamPolicy::RewrittenOrPruned,
+                "in-place mirror reverses outer/hole BoundaryRefs in archive in lockstep with live seams; leaves internal lines unflipped",
+            ),
+            Command::Mirror {
+                copy_side: Some(_), ..
+            } => (
+                ArchivedSeamPolicy::Kept,
+                "mirror copy creates a new panel with a fresh reserved-safe ID without mutating existing boundaries",
+            ),
+            Command::MergeAlongSeam { .. } => (
+                ArchivedSeamPolicy::RewrittenOrPruned,
+                "prunes dissolved seam edges and remaps surviving b_id archived references (and renamed edges) onto a_id",
+            ),
+
+            // --- Commands that remove surviving board panels (ID stays reserved; dropped on restore) ---
+            Command::RemovePanel { .. } => (
+                ArchivedSeamPolicy::DroppedOnRestorePanelRemoved,
+                "removes surviving partner panel while keeping its ID reserved via archive.seams until RestoreArchived drops orphaned seam",
+            ),
+            Command::RemovePanels { .. } => (
+                ArchivedSeamPolicy::DroppedOnRestorePanelRemoved,
+                "removes surviving partner panels while keeping IDs reserved until RestoreArchived drops orphaned seams",
+            ),
+            Command::Primitive { replace: true, .. } => (
+                ArchivedSeamPolicy::DroppedOnRestorePanelRemoved,
+                "replaces board panels with a new reserved-safe panel; RestoreArchived drops orphaned seams to cleared partners",
+            ),
+            Command::Polygon { replace: true, .. } => (
+                ArchivedSeamPolicy::DroppedOnRestorePanelRemoved,
+                "replaces board panels with a new reserved-safe panel; RestoreArchived drops orphaned seams to cleared partners",
+            ),
+
+            // --- Archive management and full-template script replacement ---
+            Command::ArchivePanels { .. } => (
+                ArchivedSeamPolicy::ArchiveOrWholeTemplate,
+                "creates a new ArchivedPieces entry without mutating existing archive entries",
+            ),
+            Command::RestoreArchived { .. } => (
+                ArchivedSeamPolicy::ArchiveOrWholeTemplate,
+                "restores archived entry, checks refs_exist, and trial-compiles each crossing seam (dropping incompatible ones)",
+            ),
+            Command::DeleteArchived { .. } => (
+                ArchivedSeamPolicy::ArchiveOrWholeTemplate,
+                "drops the specified archive entry permanently without touching other archive entries",
+            ),
+            Command::RunScript { .. } => (
+                ArchivedSeamPolicy::ArchiveOrWholeTemplate,
+                "replaces template with script output; RestoreArchived validates and trial-compiles any archived seams",
+            ),
+
+            // --- Geometry/length/shape edits that keep boundary names stable (re-validated on restore) ---
+            Command::Shape { .. } => (
+                ArchivedSeamPolicy::KeptRevalidatedOnRestore,
+                "keeps outer boundary names stable (pruning any removed internal line/hole edges on panel and linked twin) and re-validates on RestoreArchived",
+            ),
+            Command::ConstructPoint { .. }
+            | Command::Dimensions { .. }
+            | Command::Anchor { .. }
+            | Command::MovePoints { .. }
+            | Command::StyleLine { .. }
+            | Command::MovePointGroups { .. }
+            | Command::Nudge { .. }
+            | Command::CurvePoint { .. }
+            | Command::TargetLength { .. }
+            | Command::TransformPointGroups { .. }
+            | Command::AlignPointGroups { .. }
+            | Command::ScalePanel { .. }
+            | Command::FitPieces { .. }
+            | Command::SetLength { .. } => (
+                ArchivedSeamPolicy::KeptRevalidatedOnRestore,
+                "keeps boundary identities stable; archived seams reattach if compatible or are dropped by RestoreArchived trial compile",
+            ),
+
+            // --- Active-seam creation (may conflict on restore; handled by RestoreArchived trial compile) ---
+            Command::Sew { .. }
+            | Command::SewMany { .. }
+            | Command::SewChain { .. }
+            | Command::Ruffle { .. } => (
+                ArchivedSeamPolicy::KeptRevalidatedOnRestore,
+                "adds active seams (and new reserved-safe strip for Ruffle) without mutating boundaries; RestoreArchived trial-compiles conflicts",
+            ),
+
+            // --- Panel-adding, layout, metadata, look, fabric, and active-seam-only commands ---
+            Command::Freehand { .. }
+            | Command::Paste { .. }
+            | Command::Primitive { replace: false, .. }
+            | Command::Polygon { replace: false, .. }
+            | Command::LinkedMirror { .. }
+            | Command::Duplicate { .. }
+            | Command::Spiral { .. }
+            | Command::CloneShapeAsPanel { .. } => (
+                ArchivedSeamPolicy::Kept,
+                "adds new panel(s) using reserved-safe IDs without mutating existing boundaries",
+            ),
+            Command::InternalLine { .. }
+            | Command::InternalPolygon { .. }
+            | Command::InternalShape { .. }
+            | Command::DiamondDart { .. }
+            | Command::ClonePanelAsShape { .. }
+            | Command::OffsetAsLines { .. }
+            | Command::PerpendicularLine { .. }
+            | Command::AddPleats { .. } => (
+                ArchivedSeamPolicy::Kept,
+                "adds new internal lines/shapes/holes with fresh unused names without mutating existing boundaries",
+            ),
+            Command::UnlinkMirror { .. }
+            | Command::LayoutGroup { .. }
+            | Command::Place { .. }
+            | Command::Arrange { .. }
+            | Command::PlaceGroup { .. }
+            | Command::SeamAllowance { .. }
+            | Command::SetCornerTreatment { .. }
+            | Command::SetNotch { .. }
+            | Command::SetNotchPair { .. }
+            | Command::RemoveNotch { .. }
+            | Command::Layout { .. }
+            | Command::BoardTransform { .. }
+            | Command::AlignPanels { .. }
+            | Command::DistributePanels { .. }
+            | Command::MatchUp { .. }
+            | Command::TackPleats { .. }
+            | Command::GroupLines { .. }
+            | Command::UngroupLines { .. }
+            | Command::SetBoardLocks { .. }
+            | Command::AttachPins { .. }
+            | Command::FlipNormals { .. }
+            | Command::RemoveSeam { .. }
+            | Command::RemoveSeams { .. }
+            | Command::SetSeamsActive { .. }
+            | Command::SetSeamTears { .. }
+            | Command::SetSeamStrength { .. }
+            | Command::BreakStitches { .. }
+            | Command::SetSeamFold { .. }
+            | Command::SetSeamZipper { .. }
+            | Command::AddTack { .. }
+            | Command::RemoveTacks { .. }
+            | Command::SetLineFold { .. }
+            | Command::SetLineSpring { .. }
+            | Command::SetPanelGrain { .. }
+            | Command::SetPanelCutting { .. }
+            | Command::SetTextureOffset { .. }
+            | Command::SetUvLayout { .. }
+            | Command::SetMeshQuads { .. }
+            | Command::SetMeshRefinement { .. }
+            | Command::AddSteam { .. }
+            | Command::RemoveSteam { .. }
+            | Command::FabricAppearance { .. }
+            | Command::PanelFabricAppearance { .. }
+            | Command::RenamePanel { .. }
+            | Command::SetShrink { .. }
+            | Command::SetPressure { .. }
+            | Command::Strengthen { .. }
+            | Command::SetLayer { .. }
+            | Command::SetGraphic { .. }
+            | Command::RemoveGraphic { .. }
+            | Command::SetTrim { .. }
+            | Command::RemoveTrim { .. }
+            | Command::RepeatTrim { .. }
+            | Command::Fabric { .. }
+            | Command::DuplicateFabric { .. }
+            | Command::AssignFabric { .. } => (
+                ArchivedSeamPolicy::Kept,
+                "layout, arrangement, metadata, fabric, or active-seam-only edit; does not change boundaries or archive",
+            ),
+        }
+    }
+
+    /// Execute `ArchivePanels -> cmd -> RestoreArchived -> Undo -> Undo -> Redo -> Redo`,
+    /// asserting compilation at every step and exact undo/redo round-trip.
+    fn exec_archive_edit_restore_undo_redo(
+        initial: &GarmentTemplate,
+        archive_panels: Vec<String>,
+        cmd: Command,
+        expected_policy: ArchivedSeamPolicy,
+    ) -> (GarmentTemplate, GarmentTemplate, GarmentTemplate) {
+        let (policy, rationale) = archived_seam_policy(&cmd);
+        assert_eq!(policy, expected_policy, "policy mismatch: {rationale}");
+        assert!(!rationale.is_empty());
+
+        let mut history = History::default();
+        let mut t = initial.clone();
+        t.compile().unwrap();
+
+        let arch_ed = authoring::apply(
+            &t,
+            Command::ArchivePanels {
+                panels: archive_panels,
+            },
+        )
+        .expect("ArchivePanels must succeed");
+        history.record_named(t.clone(), "Archive pieces");
+        t = arch_ed.template;
+        let after_archive = t.clone();
+        t.compile().unwrap();
+
+        let cmd_name = cmd.name();
+        let edit_ed =
+            authoring::apply(&t, cmd).unwrap_or_else(|e| panic!("Command {cmd_name} failed: {e}"));
+        history.record_named(t.clone(), cmd_name);
+        t = edit_ed.template;
+        let after_edit = t.clone();
+        t.compile().unwrap();
+
+        let aid = t.archive[0].id.clone();
+        let rest_ed = authoring::apply(&t, Command::RestoreArchived { id: aid })
+            .expect("RestoreArchived must succeed");
+        history.record_named(t.clone(), "Restore archived");
+        t = rest_ed.template;
+        let after_restore = t.clone();
+        t.compile().unwrap();
+
+        // Undo RestoreArchived -> matches after_edit
+        let undo_1 = history
+            .restore(&t, false)
+            .expect("undo RestoreArchived must succeed")
+            .template;
+        undo_1.compile().unwrap();
+        assert_eq!(
+            serde_json::to_value(&undo_1).unwrap(),
+            serde_json::to_value(&after_edit).unwrap(),
+            "{cmd_name}: undo RestoreArchived must match post-command state"
+        );
+
+        // Undo Command -> matches after_archive
+        let undo_2 = history
+            .restore(&undo_1, false)
+            .expect("undo Command must succeed")
+            .template;
+        undo_2.compile().unwrap();
+        assert_eq!(
+            serde_json::to_value(&undo_2).unwrap(),
+            serde_json::to_value(&after_archive).unwrap(),
+            "{cmd_name}: undo Command must match post-archive state"
+        );
+
+        // Redo Command -> matches after_edit
+        let redo_1 = history
+            .restore(&undo_2, true)
+            .expect("redo Command must succeed")
+            .template;
+        redo_1.compile().unwrap();
+        assert_eq!(
+            serde_json::to_value(&redo_1).unwrap(),
+            serde_json::to_value(&after_edit).unwrap(),
+            "{cmd_name}: redo Command must match post-command state"
+        );
+
+        // Redo RestoreArchived -> matches after_restore
+        let redo_2 = history
+            .restore(&redo_1, true)
+            .expect("redo RestoreArchived must succeed")
+            .template;
+        redo_2.compile().unwrap();
+        assert_eq!(
+            serde_json::to_value(&redo_2).unwrap(),
+            serde_json::to_value(&after_restore).unwrap(),
+            "{cmd_name}: redo RestoreArchived must match post-restore state"
+        );
+
+        (after_archive, after_edit, after_restore)
+    }
+
+    #[test]
+    fn fix3_exhaustive_command_archived_seam_matrix() {
+        use fashioncraft::authoring::SpreadSide;
+        use fashioncraft::garment::shapes::Primitive;
+
+        // 1. OptimizeCurvePoints (7th boundary-mutating command uncovered by exhaustive audit):
+        //    both smooth curved outline spans and curved internal lines, plus linked mirror twin!
+        {
+            let make_curved_fixture = |with_linked_mirror: bool| -> (GarmentTemplate, String) {
+                let mut t = base_v2_template(vec![
+                    v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                    v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                ]);
+                // Split B.edge_1 at 0.10 m and add smooth cubic handles across edge_1 and edge_1_2.
+                t = run(
+                    &t,
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                );
+                {
+                    let poly = t.panels[1].polygon.as_mut().unwrap();
+                    poly.curves.insert(
+                        "edge_1".into(),
+                        [DVec2::new(0.03, -0.01), DVec2::new(0.07, 0.0)],
+                    );
+                    poly.curves.insert(
+                        "edge_1_2".into(),
+                        [DVec2::new(0.13, 0.0), DVec2::new(0.17, -0.01)],
+                    );
+                }
+                // Add curved internal line_1 (3 curved anchors -> middle removed by ratio 0.0)
+                // and straight internal line_2 (untouched).
+                t = run(
+                    &t,
+                    Command::InternalLine {
+                        panel: "B".into(),
+                        points: vec![
+                            DVec2::new(0.03, 0.08),
+                            DVec2::new(0.10, 0.065),
+                            DVec2::new(0.17, 0.08),
+                        ],
+                        tangents: vec![
+                            DVec2::new(0.025, -0.008),
+                            DVec2::new(0.025, 0.0),
+                            DVec2::new(0.025, 0.008),
+                        ],
+                    },
+                );
+                t = run(
+                    &t,
+                    Command::InternalLine {
+                        panel: "B".into(),
+                        points: vec![DVec2::new(0.03, 0.15), DVec2::new(0.17, 0.15)],
+                        tangents: vec![DVec2::ZERO; 2],
+                    },
+                );
+                let target_panel = if with_linked_mirror {
+                    t = run(
+                        &t,
+                        Command::LinkedMirror {
+                            panel: "B".into(),
+                            axis: MirrorAxis::X,
+                        },
+                    );
+                    t.mirror_links[0].b.clone()
+                } else {
+                    "B".into()
+                };
+                t.seams.push(SeamSpec {
+                    id: "s_curve_edge".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 0.5], false),
+                    b: edge_ref(&target_panel, "edge_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t.seams.push(SeamSpec {
+                    id: "s_curve_line".into(),
+                    a: edge_ref("P0", "edge_2", [0.0, 1.0], false),
+                    b: edge_ref(&target_panel, "line_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t.seams.push(SeamSpec {
+                    id: "s_edge_keep".into(),
+                    a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                    b: edge_ref(&target_panel, "edge_3", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: false,
+                });
+                t.seams.push(SeamSpec {
+                    id: "s_line_keep".into(),
+                    a: edge_ref("P0", "edge_4", [0.0, 1.0], false),
+                    b: edge_ref(&target_panel, "line_2", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t.compile().unwrap();
+                for id in ["s_curve_edge", "s_curve_line", "s_edge_keep", "s_line_keep"] {
+                    attach_all_five_maps(&mut t, id);
+                }
+                t.compile().unwrap();
+                (t, target_panel)
+            };
+
+            for with_linked in [false, true] {
+                let (t, _) = make_curved_fixture(with_linked);
+                let (_, after_edit, after_restore) = exec_archive_edit_restore_undo_redo(
+                    &t,
+                    vec!["P0".into()],
+                    Command::OptimizeCurvePoints {
+                        panels: vec!["B".into()],
+                        ratio: 0.0,
+                    },
+                    ArchivedSeamPolicy::PrunedChangedBoundaries,
+                );
+                let ctx = format!("OptimizeCurvePoints(linked={with_linked})");
+                assert!(
+                    !after_edit.archive[0]
+                        .seams
+                        .iter()
+                        .any(|s| s.id == "s_curve_edge" || s.id == "s_curve_line"),
+                    "{ctx}: optimized edge and curved line seams must be pruned immediately"
+                );
+                assert_seam_maps_absent(&after_restore, "s_curve_edge", &ctx);
+                assert_seam_maps_absent(&after_restore, "s_curve_line", &ctx);
+                assert_seam_maps_present(&after_restore, "s_edge_keep", &ctx);
+                assert_seam_maps_present(&after_restore, "s_line_keep", &ctx);
+            }
+        }
+
+        // 2. Command::Shape:
+        //    (a) normal handle/point reshape keeps boundary names & re-validates on restore;
+        //    (b) dropping an internal line/hole inside PolygonPattern prunes that line/hole
+        //        (including on linked mirror twin) while keeping untouched boundaries!
+        {
+            let mut t = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+            ]);
+            t = run(
+                &t,
+                Command::InternalLine {
+                    panel: "B".into(),
+                    points: vec![DVec2::new(0.03, 0.10), DVec2::new(0.17, 0.10)],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            );
+            t = run(
+                &t,
+                Command::LinkedMirror {
+                    panel: "B".into(),
+                    axis: MirrorAxis::X,
+                },
+            );
+            let twin_id = t.mirror_links[0].b.clone();
+            t.seams.push(SeamSpec {
+                id: "s_line".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                b: edge_ref(&twin_id, "line_1", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: true,
+            });
+            t.seams.push(SeamSpec {
+                id: "s_keep".into(),
+                a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                b: edge_ref(&twin_id, "edge_3", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t.compile().unwrap();
+            attach_all_five_maps(&mut t, "s_line");
+            attach_all_five_maps(&mut t, "s_keep");
+            t.compile().unwrap();
+
+            // (a) Keep lines/edges intact, just curve edge_2 -> both seams kept!
+            let mut bent = t.panels[1].polygon.clone().unwrap();
+            bent.curves.insert(
+                "edge_2".into(),
+                [DVec2::new(0.21, 0.06), DVec2::new(0.21, 0.14)],
+            );
+            let (_, _, rest_a) = exec_archive_edit_restore_undo_redo(
+                &t,
+                vec!["P0".into()],
+                Command::Shape {
+                    panel: "B".into(),
+                    polygon: bent,
+                },
+                ArchivedSeamPolicy::KeptRevalidatedOnRestore,
+            );
+            assert_seam_maps_present(&rest_a, "s_line", "Shape(curve)");
+            assert_seam_maps_present(&rest_a, "s_keep", "Shape(curve)");
+
+            // (b) Drop line_1 inside PolygonPattern -> s_line pruned immediately even on twin!
+            let mut dropped_line = t.panels[1].polygon.clone().unwrap();
+            dropped_line.lines.clear();
+            let (_, after_edit_b, rest_b) = exec_archive_edit_restore_undo_redo(
+                &t,
+                vec!["P0".into()],
+                Command::Shape {
+                    panel: "B".into(),
+                    polygon: dropped_line,
+                },
+                ArchivedSeamPolicy::KeptRevalidatedOnRestore,
+            );
+            assert!(
+                !after_edit_b.archive[0]
+                    .seams
+                    .iter()
+                    .any(|s| s.id == "s_line"),
+                "Shape dropping an internal line must prune archived seam on panel and linked twin"
+            );
+            assert_seam_maps_absent(&rest_b, "s_line", "Shape(drop_line)");
+            assert_seam_maps_present(&rest_b, "s_keep", "Shape(drop_line)");
+        }
+
+        // 3. Remaining boundary-pruning commands: SplitBoundary, RemovePoint, DartCutSew,
+        //    CutAndSew, SlashSpread, Unfold, ReplaceOutline, RemoveLine, ConvertToHole,
+        //    ConvertToInternalShape, SplitLine, TrimLine, ExtendLine, CleanUpPoints, Boolean.
+        {
+            // SplitBoundary -> changed edge_1 pruned, untouched edge_3 kept
+            let mut t = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+            ]);
+            t.seams.push(SeamSpec {
+                id: "s_chg".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: true,
+            });
+            t.seams.push(SeamSpec {
+                id: "s_keep".into(),
+                a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_3", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t.compile().unwrap();
+            attach_all_five_maps(&mut t, "s_chg");
+            attach_all_five_maps(&mut t, "s_keep");
+            t.compile().unwrap();
+
+            let (_, _, rest) = exec_archive_edit_restore_undo_redo(
+                &t,
+                vec!["P0".into()],
+                Command::SplitBoundary {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                    at_m: 0.10,
+                },
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+            );
+            assert_seam_maps_absent(&rest, "s_chg", "SplitBoundary");
+            assert_seam_maps_present(&rest, "s_keep", "SplitBoundary");
+
+            // DartCutSew -> changed edge_1 pruned, untouched edge_3 kept
+            let (_, _, rest) = exec_archive_edit_restore_undo_redo(
+                &t,
+                vec!["P0".into()],
+                Command::DartCutSew {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                    left_t: 0.35,
+                    right_t: 0.65,
+                    apex: DVec2::new(0.10, 0.07),
+                },
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+            );
+            assert_seam_maps_absent(&rest, "s_chg", "DartCutSew");
+            assert_seam_maps_present(&rest, "s_keep", "DartCutSew");
+
+            // Unfold -> fold edge_1 pruned, untouched edge_3 kept
+            let (_, _, rest) = exec_archive_edit_restore_undo_redo(
+                &t,
+                vec!["P0".into()],
+                Command::Unfold {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                },
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+            );
+            assert_seam_maps_absent(&rest, "s_chg", "Unfold");
+            assert_seam_maps_present(&rest, "s_keep", "Unfold");
+
+            // RemovePoint -> split edge_1 first, then remove the midpoint: incoming/outgoing pruned, edge_3 kept
+            let mut t_rp = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+            ]);
+            let split_ed = authoring::apply(
+                &t_rp,
+                Command::SplitBoundary {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                    at_m: 0.10,
+                },
+            )
+            .unwrap();
+            let mid_pt = split_ed.new_point.unwrap();
+            t_rp = split_ed.template;
+            t_rp.seams.push(SeamSpec {
+                id: "s_chg".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 0.5], false),
+                b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: true,
+            });
+            t_rp.seams.push(SeamSpec {
+                id: "s_keep".into(),
+                a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_3", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t_rp.compile().unwrap();
+            attach_all_five_maps(&mut t_rp, "s_chg");
+            attach_all_five_maps(&mut t_rp, "s_keep");
+            t_rp.compile().unwrap();
+            let (_, _, rest) = exec_archive_edit_restore_undo_redo(
+                &t_rp,
+                vec!["P0".into()],
+                Command::RemovePoint {
+                    panel: "B".into(),
+                    point: mid_pt,
+                },
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+            );
+            assert_seam_maps_absent(&rest, "s_chg", "RemovePoint");
+            assert_seam_maps_present(&rest, "s_keep", "RemovePoint");
+
+            // CutAndSew & SlashSpread -> seams on cut panel B pruned, seam on unrelated panel C kept
+            let mut t_cut = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                v2_square("C", DVec2::new(0.80, 0.0), 0.20, 0.20),
+            ]);
+            t_cut = run(
+                &t_cut,
+                Command::InternalLine {
+                    panel: "B".into(),
+                    points: vec![DVec2::new(0.10, 0.02), DVec2::new(0.10, 0.18)],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            );
+            t_cut.seams.push(SeamSpec {
+                id: "s_b".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t_cut.seams.push(SeamSpec {
+                id: "s_c".into(),
+                a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                b: edge_ref("C", "edge_3", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t_cut.compile().unwrap();
+            attach_all_five_maps(&mut t_cut, "s_b");
+            attach_all_five_maps(&mut t_cut, "s_c");
+            t_cut.compile().unwrap();
+
+            let (_, _, rest_cut) = exec_archive_edit_restore_undo_redo(
+                &t_cut,
+                vec!["P0".into()],
+                Command::CutAndSew {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                },
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+            );
+            assert_seam_maps_absent(&rest_cut, "s_b", "CutAndSew");
+            assert_seam_maps_present(&rest_cut, "s_c", "CutAndSew");
+
+            let (_, _, rest_slash) = exec_archive_edit_restore_undo_redo(
+                &t_cut,
+                vec!["P0".into()],
+                Command::SlashSpread {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    degrees: 15.0,
+                    side: SpreadSide::Right,
+                },
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+            );
+            assert_seam_maps_absent(&rest_slash, "s_b", "SlashSpread");
+            assert_seam_maps_present(&rest_slash, "s_c", "SlashSpread");
+
+            // ReplaceOutline -> old outer edge pruned, inner surviving line kept
+            let mut t_ro = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+            ]);
+            t_ro = run(
+                &t_ro,
+                Command::InternalShape {
+                    panel: "B".into(),
+                    kind: InternalShapeKind::Rectangle,
+                    center: DVec2::new(0.10, 0.10),
+                    size: DVec2::new(0.14, 0.14),
+                    count: 1,
+                    interval_m: 0.0,
+                    angle_degrees: 0.0,
+                },
+            );
+            t_ro = run(
+                &t_ro,
+                Command::InternalLine {
+                    panel: "B".into(),
+                    points: vec![DVec2::new(0.06, 0.10), DVec2::new(0.14, 0.10)],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            );
+            t_ro.seams.push(SeamSpec {
+                id: "s_outer".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: true,
+            });
+            t_ro.seams.push(SeamSpec {
+                id: "s_inner_keep".into(),
+                a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                b: edge_ref("B", "line_1", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: true,
+            });
+            t_ro.compile().unwrap();
+            attach_all_five_maps(&mut t_ro, "s_outer");
+            attach_all_five_maps(&mut t_ro, "s_inner_keep");
+            t_ro.compile().unwrap();
+            let (_, _, rest_ro) = exec_archive_edit_restore_undo_redo(
+                &t_ro,
+                vec!["P0".into()],
+                Command::ReplaceOutline {
+                    panel: "B".into(),
+                    line: "shape_1".into(),
+                },
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+            );
+            assert_seam_maps_absent(&rest_ro, "s_outer", "ReplaceOutline");
+            assert_seam_maps_present(&rest_ro, "s_inner_keep", "ReplaceOutline");
+
+            // Boolean, RemoveLine, ConvertToHole, ConvertToInternalShape, SplitLine, TrimLine,
+            // ExtendLine, CleanUpPoints via full Archive -> Command -> Restore -> Undo -> Redo.
+            {
+                let mut t_bool = base_v2_template(vec![
+                    v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                    v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                    v2_square("cutter", DVec2::new(0.48, -0.02), 0.04, 0.24),
+                ]);
+                t_bool.seams.push(SeamSpec {
+                    id: "s_a".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                    b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: false,
+                });
+                t_bool.compile().unwrap();
+                let (_, _, rest_b) = exec_archive_edit_restore_undo_redo(
+                    &t_bool,
+                    vec!["P0".into()],
+                    Command::Boolean {
+                        a: "B".into(),
+                        b: "cutter".into(),
+                        op: BooleanOp::Difference,
+                        keep_tool: false,
+                    },
+                    ArchivedSeamPolicy::PrunedChangedBoundaries,
+                );
+                assert_seam_maps_absent(&rest_b, "s_a", "Matrix::Boolean");
+            }
+
+            {
+                let mut t_ln = base_v2_template(vec![
+                    v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                    v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                ]);
+                t_ln = run(
+                    &t_ln,
+                    Command::InternalLine {
+                        panel: "B".into(),
+                        points: vec![
+                            DVec2::new(0.03, 0.10),
+                            DVec2::new(0.10, 0.10),
+                            DVec2::new(0.17, 0.10),
+                        ],
+                        tangents: vec![DVec2::ZERO; 3],
+                    },
+                );
+                t_ln.seams.push(SeamSpec {
+                    id: "s_ln".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                    b: edge_ref("B", "line_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t_ln.seams.push(SeamSpec {
+                    id: "s_keep".into(),
+                    a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                    b: edge_ref("B", "edge_3", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: false,
+                });
+                t_ln.compile().unwrap();
+                for cmd in [
+                    Command::RemoveLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                    },
+                    Command::SplitLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        point: 1,
+                    },
+                    Command::TrimLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        segment: 1,
+                    },
+                    Command::ExtendLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        at_start: false,
+                    },
+                ] {
+                    let label = cmd.name();
+                    let (_, _, rest_ln) = exec_archive_edit_restore_undo_redo(
+                        &t_ln,
+                        vec!["P0".into()],
+                        cmd,
+                        ArchivedSeamPolicy::PrunedChangedBoundaries,
+                    );
+                    assert_seam_maps_absent(&rest_ln, "s_ln", label);
+                    assert!(rest_ln.seams.iter().any(|s| s.id == "s_keep"));
+                }
+            }
+
+            {
+                let mut t_sh = base_v2_template(vec![
+                    v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                    v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                ]);
+                t_sh = run(
+                    &t_sh,
+                    Command::InternalShape {
+                        panel: "B".into(),
+                        kind: InternalShapeKind::Rectangle,
+                        center: DVec2::new(0.10, 0.10),
+                        size: DVec2::new(0.06, 0.06),
+                        count: 1,
+                        interval_m: 0.0,
+                        angle_degrees: 0.0,
+                    },
+                );
+                t_sh.seams.push(SeamSpec {
+                    id: "s_sh".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                    b: edge_ref("B", "shape_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t_sh.compile().unwrap();
+                let (_, _, rest_ch) = exec_archive_edit_restore_undo_redo(
+                    &t_sh,
+                    vec!["P0".into()],
+                    Command::ConvertToHole {
+                        panel: "B".into(),
+                        line: "shape_1".into(),
+                    },
+                    ArchivedSeamPolicy::PrunedChangedBoundaries,
+                );
+                assert_seam_maps_absent(&rest_ch, "s_sh", "Matrix::ConvertToHole");
+
+                let mut t_h = base_v2_template(vec![
+                    v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                    v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                ]);
+                t_h = run(
+                    &t_h,
+                    Command::InternalShape {
+                        panel: "B".into(),
+                        kind: InternalShapeKind::Rectangle,
+                        center: DVec2::new(0.10, 0.10),
+                        size: DVec2::new(0.06, 0.06),
+                        count: 1,
+                        interval_m: 0.0,
+                        angle_degrees: 0.0,
+                    },
+                );
+                t_h = run(
+                    &t_h,
+                    Command::ConvertToHole {
+                        panel: "B".into(),
+                        line: "shape_1".into(),
+                    },
+                );
+                let hedge = t_h.panels[1].polygon.as_ref().unwrap().holes[0].edges[0].clone();
+                t_h.seams.push(SeamSpec {
+                    id: "s_hl".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                    b: edge_ref("B", &hedge, [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t_h.compile().unwrap();
+                let (_, _, rest_ci) = exec_archive_edit_restore_undo_redo(
+                    &t_h,
+                    vec!["P0".into()],
+                    Command::ConvertToInternalShape {
+                        panel: "B".into(),
+                        hole: 0,
+                    },
+                    ArchivedSeamPolicy::PrunedChangedBoundaries,
+                );
+                assert_seam_maps_absent(&rest_ci, "s_hl", "Matrix::ConvertToInternalShape");
+            }
+
+            {
+                let mut t_cu = base_v2_template(vec![
+                    v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                    v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                ]);
+                t_cu = run(
+                    &t_cu,
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                );
+                t_cu.seams.push(SeamSpec {
+                    id: "s_cu".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 0.5], false),
+                    b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t_cu.seams.push(SeamSpec {
+                    id: "s_keep".into(),
+                    a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                    b: edge_ref("B", "edge_3", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: false,
+                });
+                t_cu.compile().unwrap();
+                let (_, _, rest_cu) = exec_archive_edit_restore_undo_redo(
+                    &t_cu,
+                    vec!["P0".into()],
+                    Command::CleanUpPoints {
+                        panels: vec!["B".into()],
+                        overlap_m: 0.001,
+                        straight_degrees: Some(5.0),
+                    },
+                    ArchivedSeamPolicy::PrunedChangedBoundaries,
+                );
+                assert_seam_maps_absent(&rest_cu, "s_cu", "Matrix::CleanUpPoints");
+                assert!(rest_cu.seams.iter().any(|s| s.id == "s_keep"));
+            }
+        }
+
+        // 4. RewrittenOrPruned commands: Mirror (in-place) and MergeAlongSeam
+        {
+            let mut t_m = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+            ]);
+            t_m.seams.push(SeamSpec {
+                id: "s_mir".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 0.5], false),
+                b: edge_ref("B", "edge_1", [0.0, 0.5], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t_m.compile().unwrap();
+            attach_all_five_maps(&mut t_m, "s_mir");
+            t_m.compile().unwrap();
+            let (_, after_mir, rest_mir) = exec_archive_edit_restore_undo_redo(
+                &t_m,
+                vec!["P0".into()],
+                Command::Mirror {
+                    panel: "B".into(),
+                    axis: MirrorAxis::X,
+                    copy_side: None,
+                },
+                ArchivedSeamPolicy::RewrittenOrPruned,
+            );
+            let b_ref = &after_mir.archive[0].seams[0].b;
+            assert!(b_ref.reversed, "Mirror in-place must reverse outer b ref");
+            assert!((b_ref.range[0] - 0.5).abs() < 1e-12 && (b_ref.range[1] - 1.0).abs() < 1e-12);
+            assert_seam_maps_present(&rest_mir, "s_mir", "Mirror(in-place)");
+
+            // MergeAlongSeam: A and B joined along edge_2/edge_4; P0 sewn to B.edge_3 (surviving, remapped to A)
+            // and P0 sewn to B.edge_4 (dissolved -> pruned).
+            let mut t_mg = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("A", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.65, 0.0), 0.20, 0.20),
+            ]);
+            t_mg.seams.push(SeamSpec {
+                id: "s_merge".into(),
+                a: edge_ref("A", "edge_2", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_4", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: true,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t_mg.seams.push(SeamSpec {
+                id: "s_b_keep".into(),
+                a: edge_ref("P0", "edge_3", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_3", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t_mg.compile().unwrap();
+            attach_all_five_maps(&mut t_mg, "s_b_keep");
+            t_mg.compile().unwrap();
+            let (_, after_mg, rest_mg) = exec_archive_edit_restore_undo_redo(
+                &t_mg,
+                vec!["P0".into()],
+                Command::MergeAlongSeam {
+                    seam: "s_merge".into(),
+                },
+                ArchivedSeamPolicy::RewrittenOrPruned,
+            );
+            assert_eq!(
+                after_mg.archive[0].seams[0].b.panel, "A",
+                "MergeAlongSeam must remap surviving archived b_id reference to a_id"
+            );
+            assert_seam_maps_present(&rest_mg, "s_b_keep", "MergeAlongSeam");
+        }
+
+        // 5. DroppedOnRestorePanelRemoved commands: RemovePanel, RemovePanels,
+        //    Primitive(replace=true), Polygon(replace=true)
+        {
+            let make_rm_fixture = || -> GarmentTemplate {
+                let mut t = base_v2_template(vec![
+                    v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                    v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                ]);
+                t.seams.push(SeamSpec {
+                    id: "s_rm".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                    b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: false,
+                });
+                t.compile().unwrap();
+                attach_all_five_maps(&mut t, "s_rm");
+                t.compile().unwrap();
+                t
+            };
+            let fabric = make_rm_fixture().fabrics[0].id.clone();
+            for cmd in [
+                Command::RemovePanel { panel: "B".into() },
+                Command::RemovePanels {
+                    panels: vec!["B".into()],
+                },
+                Command::Primitive {
+                    kind: Primitive::Rectangle,
+                    size: DVec2::new(0.20, 0.20),
+                    sweep_degrees: 180.0,
+                    origin: DVec2::new(0.5, 0.0),
+                    meshing: MeshingSettings {
+                        target_edge_m: 0.05,
+                        ..Default::default()
+                    },
+                    fabric: fabric.clone(),
+                    replace: true,
+                },
+                Command::Polygon {
+                    points: vec![
+                        DVec2::new(0.5, 0.0),
+                        DVec2::new(0.7, 0.0),
+                        DVec2::new(0.7, 0.2),
+                        DVec2::new(0.5, 0.2),
+                    ],
+                    tangents: vec![],
+                    meshing: MeshingSettings {
+                        target_edge_m: 0.05,
+                        ..Default::default()
+                    },
+                    fabric,
+                    replace: true,
+                },
+            ] {
+                let label = cmd.name();
+                let t = make_rm_fixture();
+                let (_, after_edit, rest) = exec_archive_edit_restore_undo_redo(
+                    &t,
+                    vec!["P0".into()],
+                    cmd,
+                    ArchivedSeamPolicy::DroppedOnRestorePanelRemoved,
+                );
+                assert!(
+                    after_edit.reserved_panel_ids().contains("B"),
+                    "{label}: removed partner ID must remain reserved while archived"
+                );
+                assert_seam_maps_absent(&rest, "s_rm", label);
+            }
+        }
+
+        // 6. Representative KeptRevalidatedOnRestore & Kept commands:
+        //    SetLength (allow_ease=false drops on mismatch; allow_ease=true keeps),
+        //    MovePoints, ScalePanel, RenamePanel, Layout
+        {
+            for allow_ease in [false, true] {
+                let mut t = base_v2_template(vec![
+                    v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                    v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+                ]);
+                t.seams.push(SeamSpec {
+                    id: "s_len".into(),
+                    a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                    b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease,
+                });
+                t.compile().unwrap();
+                let (_, _, rest) = exec_archive_edit_restore_undo_redo(
+                    &t,
+                    vec!["P0".into()],
+                    Command::SetLength {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        length_m: 0.30,
+                        moving: fashioncraft::authoring::arrange2d::SegmentEnd::End,
+                    },
+                    ArchivedSeamPolicy::KeptRevalidatedOnRestore,
+                );
+                assert_eq!(
+                    rest.seams.iter().any(|s| s.id == "s_len"),
+                    allow_ease,
+                    "SetLength(allow_ease={allow_ease}) revalidation on RestoreArchived"
+                );
+            }
+
+            let mut t = base_v2_template(vec![
+                v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20),
+            ]);
+            t.seams.push(SeamSpec {
+                id: "s_kept".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0], false),
+                b: edge_ref("B", "edge_1", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            t.compile().unwrap();
+            attach_all_five_maps(&mut t, "s_kept");
+            t.compile().unwrap();
+
+            for cmd in [
+                Command::RenamePanel {
+                    panel: "B".into(),
+                    name: "Back".into(),
+                },
+                Command::Layout {
+                    panel: "B".into(),
+                    origin: DVec2::new(0.90, 0.20),
+                },
+            ] {
+                let label = cmd.name();
+                let (_, _, rest) = exec_archive_edit_restore_undo_redo(
+                    &t,
+                    vec!["P0".into()],
+                    cmd,
+                    ArchivedSeamPolicy::Kept,
+                );
+                assert_seam_maps_present(&rest, "s_kept", label);
+            }
+        }
+    }
 }

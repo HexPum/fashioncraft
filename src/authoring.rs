@@ -3883,18 +3883,46 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 };
                 let before = polygon.points.len()
                     + polygon.lines.iter().map(|l| l.points.len()).sum::<usize>();
+                let old_edges = polygon.edges.clone();
+                let old_points = polygon.points.clone();
+                let old_curves = polygon.curves.clone();
                 crate::garment::curvefit::optimize_outline(polygon, ratio, |e| {
                     kept.iter().any(|k| k == e)
                 })?;
+                let mut changed_edges = Vec::new();
+                let old_n = old_edges.len();
+                let new_n = polygon.edges.len();
+                for (i, edge) in old_edges.iter().enumerate() {
+                    let kept_unchanged =
+                        polygon
+                            .edges
+                            .iter()
+                            .position(|e| e == edge)
+                            .is_some_and(|j| {
+                                polygon.points[j] == old_points[i]
+                                    && polygon.points[(j + 1) % new_n]
+                                        == old_points[(i + 1) % old_n]
+                                    && polygon.curves.get(edge) == old_curves.get(edge)
+                            });
+                    if !kept_unchanged {
+                        changed_edges.push(edge.clone());
+                    }
+                }
                 for line in &mut polygon.lines {
                     if !sewn_lines.contains(&line.id) {
+                        let before_pts = line.points.clone();
+                        let before_tans = line.tangents.clone();
                         crate::garment::curvefit::optimize_line(line, ratio)?;
+                        if line.points != before_pts || line.tangents != before_tans {
+                            changed_edges.push(line.id.clone());
+                        }
                     }
                 }
                 let after = polygon.points.len()
                     + polygon.lines.iter().map(|l| l.points.len()).sum::<usize>();
                 changed += before - after;
                 normalize(p);
+                prune_archived_boundaries(&mut template, id, &changed_edges);
             }
             if changed == 0 {
                 return Err("No curve points to optimize".into());
@@ -4579,9 +4607,27 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             if polygon.edges != old.edges || polygon.points.len() != old.points.len() {
                 return Err("Named boundaries must stay stable".into());
             }
+            let mut removed_interior: Vec<String> = old
+                .lines
+                .iter()
+                .filter(|l| !polygon.lines.iter().any(|n| n.id == l.id))
+                .map(|l| l.id.clone())
+                .collect();
+            for hole in &old.holes {
+                for edge in &hole.edges {
+                    if !polygon
+                        .holes
+                        .iter()
+                        .any(|h| h.edges.iter().any(|e| e == edge))
+                    {
+                        removed_interior.push(edge.clone());
+                    }
+                }
+            }
             p.layout_2d = Some(origin);
             p.polygon = Some(polygon);
             normalize(p);
+            prune_archived_boundaries(&mut template, &panel, &removed_interior);
             selected = Some(panel);
         }
         Command::Dimensions {
