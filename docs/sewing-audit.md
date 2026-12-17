@@ -113,9 +113,14 @@ distinct partner boundaries, subject to four structural rules:
    other — is rejected by Rule 2, matching `tests/sewing_audit.rs:146-169`.)
 3. At most 8 distinct cloth layers (`MAX_LAYERS_PER_POINT = 8`) transitively
    sewn together at any 1D seam point (with an $O(M \log M)$ per-boundary fast
-   pre-filter).
+   pre-filter). Contiguous `> 8`-layer stretches are measured whole across
+   notches, zippers, tears, abutting sub-seams, and shared mesh vertices before
+   applying the `<= 10 µm` sliver exemption.
 4. No shifted self-cycles and bounded 1D co-refinement
-   (`MAX_CUTS_PER_EDGE = 4096`). Before propagation, links and starting cuts are
+   (`MAX_CUTS_PER_EDGE = 4096`), checked over both the structural `[0, 1]` span
+   and runtime partial-zipper / tear breakpoints (and in suppressed reactivation
+   trials) so runtime cut-budget overflow never silently drops multi-layer
+   protection. Before propagation, links and starting cuts are
    placed in a canonical order keyed by `(panel_id, boundary_key, position along
    the boundary, seam_id)` with the two sides of every link oriented canonically
    (never ordered by mesh vertex indices), and the same canonical order drives
@@ -125,24 +130,28 @@ distinct partner boundaries, subject to four structural rules:
    exact breakpoints (deduplicated only by `eps_alpha(e)`, never moving cuts per
    hop or snapping them onto mesh vertices) while tracking each trace's ancestry
    and physical scale, stopping a trace when a simple cycle closes with total
-   physical round-trip displacement within 10 µm (`CO_REFINE_SNAP_M = 1e-5`,
-   matching `EPS_SNAP_M`) across every edge on the cycle. `build_1d_components`
-   matches sub-intervals symmetrically via mutual midpoint inclusion, and Rule 4
-   checks exact composed affine displacements (both between sub-intervals on the
-   same canonical mesh edge and around fundamental cycles in each component)
-   against 10 µm without altering `eps_alpha` in Rules 1–2 or overlap detection.
-   Any single cycle with a total shift strictly above 10 µm — even when built
-   from multiple hops below 10 µm, amplified by ease, or separated by
+   physical round-trip displacement within `CO_REFINE_SNAP_LIMIT_M` (`10 µm + 1 pm`
+   rounding window; `CO_REFINE_SNAP_M = 1e-5` plus `1e-12 m` slack) across every
+   edge on the cycle. `build_1d_components` matches sub-intervals symmetrically
+   via mutual midpoint inclusion, and Rule 4 checks exact composed affine
+   displacements (both between sub-intervals on the same canonical mesh edge and
+   around fundamental cycles in each component) against the same `10 µm + 1 pm`
+   window (while non-sliver width checks, cut deduplication, and `eps_alpha` in
+   Rules 1–2 remain unchanged at `CO_REFINE_SNAP_M = 10 µm` / `eps_alpha`).
+   Any single cycle with a total shift strictly above `10 µm + 1 pm` — even when
+   built from multiple hops below 10 µm, amplified by ease, or separated by
    intermediate bystander cuts — is rejected deterministically either as a
    shifted self-cycle or as unbounded refinement when exceeding
    `MAX_CUTS_PER_EDGE`. Declared limit: when several cycles share edges and each
-   individual cycle is within 10 µm, their combined shift across composite
-   multi-cycle paths may be accepted, and ease can amplify that combined shift
-   (up to sub-millimetre scale, e.g. 0.90 mm under 100× ease); the accept/reject
-   outcome is still deterministic and independent of panel order, seam order,
-   and A/B orientation. Cut-budget overflow is classified as an
-   `overlapping_ownership` conflict (`valid = false`), never a fatal audit
-   error, preserving compiler/audit ownership-validity parity.
+   individual cycle is within `10 µm + 1 pm`, their combined shift across
+   composite multi-cycle paths (including accumulated displacements landing
+   within `1 pm` above `10 µm`) may be accepted, and ease can amplify that
+   combined shift (up to sub-millimetre scale, e.g. 0.90 mm under 100× ease);
+   the accept/reject outcome is still deterministic and independent of panel
+   order, seam order, and A/B orientation. Cut-budget overflow is classified as
+   an `overlapping_ownership` conflict (`valid = false`) with the exact same
+   seam-naming message as the compiler, never a fatal audit error, preserving
+   compiler/audit ownership-validity parity.
 
 Diagnostics are deduplicated to at most one `overlapping_ownership` entry per
 `(seam_index, boundary)` rather than enumerating conflicting pairs. Redundant
@@ -150,7 +159,11 @@ unshifted seam cycles over distinct boundaries on non-sliver stretches (applying
 the same `> 10 µm` / full-edge non-sliver filter as Rule 3 so sub-10 µm
 transition-point overlaps do not emit false cycle advisories) are allowed and
 emit one deduplicated `redundant_seam_cycle` advisory in `SewingAudit.warnings`
-(omitted from JSON when empty) without flipping `valid`. Multi-layer contact
+(omitted from JSON when empty) without flipping `valid`. Cycles that would only
+close upon reactivating an inactive seam or deactivated panel (`sewing: true`)
+are reported under the distinct hypothetical warning code
+`inactive_redundant_seam_cycle` (naming the suppressed seam or panel) so they
+never pollute active `redundant_seam_cycle` warnings. Multi-layer contact
 exclusions are exposed through `CompiledGarment::contact_exclusions()` (chaining
 direct seam exclusions with `CompiledGarment::extra_seam_exclusions` from Part (b)
 1D co-refinement and the unified 0D+1D `PointKey` union-find, with

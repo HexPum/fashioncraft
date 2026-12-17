@@ -417,7 +417,9 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             .errors
             .push(diagnostic("overlapping_ownership", message));
     }
-    let mut redundant_cycles = ownership.redundant_cycles;
+    let active_redundant_cycles = ownership.redundant_cycles;
+    let mut inactive_seam_cycles: BTreeSet<(&str, Vec<String>)> = BTreeSet::new();
+    let mut deactivated_panel_cycles: BTreeSet<(&str, Vec<String>)> = BTreeSet::new();
     let mut inactive_conflict_seams: BTreeMap<usize, Option<String>> = BTreeMap::new();
     let mut deactivated_conflict_panels: BTreeMap<&str, Option<String>> = BTreeMap::new();
     if owned_seams.iter().any(|s| s.suppressed) {
@@ -440,7 +442,9 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         // Per-seam trial: emit one `inactive_overlapping_ownership` warning for each suppressed
         // seam that would conflict if it became active (active seams + that one seam). A seam
         // that is both inactive and on a deactivated piece, or spans two deactivated pieces,
-        // is still checked and warned here if it would conflict when active.
+        // is still checked and warned here if it would conflict when active. Any new cycle
+        // closed only by reactivating this seam is recorded separately as a hypothetical
+        // `inactive_redundant_seam_cycle` warning instead of polluting active warnings.
         for s in owned_seams.iter().filter(|s| s.suppressed) {
             trial_inputs.push(make_input(s));
             let trial = validate_ownership(&trial_inputs);
@@ -462,7 +466,11 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                 };
                 inactive_conflict_seams.insert(s.seam_idx, cut_msg);
             } else {
-                redundant_cycles.extend(trial.redundant_cycles);
+                for cycle in trial.redundant_cycles {
+                    if !active_redundant_cycles.contains(&cycle) {
+                        inactive_seam_cycles.insert((s.id, cycle));
+                    }
+                }
             }
         }
 
@@ -470,6 +478,10 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
         // naming the panel, when reactivating that panel alone (active seams + all seams that
         // panel's reactivation would activate) would fail ownership validation. Reactivating
         // several deactivated panels simultaneously is a documented limit not checked here.
+        let seam_trial_cycle_sets: BTreeSet<Vec<String>> = inactive_seam_cycles
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect();
         for &panel in &unsewn {
             let mut piece_seam_indices: BTreeSet<usize> = BTreeSet::new();
             for s in owned_seams.iter().filter(|s| s.suppressed) {
@@ -504,13 +516,19 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
                     };
                     deactivated_conflict_panels.insert(panel, cut_msg);
                 } else {
-                    redundant_cycles.extend(trial.redundant_cycles);
+                    for cycle in trial.redundant_cycles {
+                        if !active_redundant_cycles.contains(&cycle)
+                            && !seam_trial_cycle_sets.contains(&cycle)
+                        {
+                            deactivated_panel_cycles.insert((panel, cycle));
+                        }
+                    }
                 }
             }
             trial_inputs.truncate(active_len);
         }
     }
-    let mut warnings: Vec<Diagnostic> = redundant_cycles
+    let mut warnings: Vec<Diagnostic> = active_redundant_cycles
         .iter()
         .map(|cycle| {
             diagnostic(
@@ -519,6 +537,24 @@ pub fn report(template: &GarmentTemplate) -> Result<SewingAudit, String> {
             )
         })
         .collect();
+    for (seam_id, cycle) in inactive_seam_cycles {
+        warnings.push(diagnostic(
+            "inactive_redundant_seam_cycle",
+            format!(
+                "Reactivating inactive or deactivated seam {seam_id} would form a redundant seam cycle ({}); star topology is recommended",
+                cycle.join(", ")
+            ),
+        ));
+    }
+    for (panel, cycle) in deactivated_panel_cycles {
+        warnings.push(diagnostic(
+            "inactive_redundant_seam_cycle",
+            format!(
+                "Reactivating deactivated panel {panel} would form a redundant seam cycle ({}); star topology is recommended",
+                cycle.join(", ")
+            ),
+        ));
+    }
     for (seam_idx, cut_msg) in inactive_conflict_seams {
         let id = &template.seams[seam_idx].id;
         let message = if let Some(msg) = cut_msg {

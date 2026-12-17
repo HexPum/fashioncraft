@@ -198,9 +198,19 @@ Manifest fields:
 - `format_version` is the version the writer wrote.
 - `min_reader_version` is the oldest reader version that can open the archive correctly. This
   build's reader version is **1**. A larger `min_reader_version` is refused. A larger
-  `format_version` with an acceptable `min_reader_version` opens; additions of that kind may
-  only be new entries or new manifest keys, never new fields inside `project.json`, which stays
-  strict (`deny_unknown_fields`).
+  `format_version` with an acceptable `min_reader_version` opens; once `.fcraft` is shipped in a
+  release, additions of that kind may only be new entries or new manifest keys, never new fields
+  inside `project.json`, which stays strict (`deny_unknown_fields`). Pre-release convention: until
+  the first release carrying `.fcraft`, optional `#[serde(default, skip_serializing_if = ...)]`
+  fields inside `project.json` (such as `FabricProvenance::Measured.measurements` and the five
+  archived crossing-seam maps on `ArchivedPieces`) may still be added while `min_reader_version`
+  remains `1`; earlier unreleased dev builds reject files containing non-empty values for those
+  fields with an `"unknown field"` error, while files where they are empty remain byte-identical
+  and pre-fix documents keep opening. Pre-`fix2` legacy files where a deleted partner's panel ID
+  was already reused while another piece was archived also open cleanly; restoring the archive
+  drops any stale crossing seam whose partner boundary is missing or fails compilation so archived
+  pieces are never trapped (though a pre-`fix2` reused ID whose boundary still compiles cleanly
+  cannot be distinguished from the original partner without a schema change).
 - `writer`, `units` and `axes` are descriptive. Each may be missing, whole or field by field;
   a missing field reads as this build's value (format version 1 has only these units and axes).
 - `entries` lists every entry except `mimetype` and `manifest.json`. Roles: `project`, `cache`,

@@ -542,3 +542,253 @@ fn hostile_afix_h15_audit_inherited_exceptions_preserved_and_documented() {
     assert!(doc.contains("invalid_correspondence"));
     assert!(doc.contains("seam_zippers") && doc.contains("seam_folds"));
 }
+
+mod track_a_fix2_inactive_cycles {
+    use fashioncraft::garment::{
+        pins::{DeactivatedPanel, MaterialPinTarget, topology_fingerprint},
+        seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side, audit::report},
+        template::GarmentTemplate,
+    };
+
+    fn base(n: usize, nx: usize) -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let p0 = t.panels[0].clone();
+        t.seams.clear();
+        t.panels = (0..n)
+            .map(|i| {
+                let mut p = p0.clone();
+                p.id = format!("P{i}");
+                p.name = p.id.clone();
+                p.polygon = None;
+                p.pattern.width = 0.1;
+                p.pattern.height = 0.1;
+                p.pattern.nx = nx;
+                p.pattern.ny = 1;
+                p.placement.translation.z = 0.01 * i as f64;
+                p.pins.clear();
+                p
+            })
+            .collect();
+        t
+    }
+
+    fn r(p: usize) -> BoundaryRef {
+        BoundaryRef {
+            panel: format!("P{p}"),
+            side: Side::Top,
+            edge: None,
+            range: [0.0, 1.0],
+            reversed: false,
+        }
+    }
+
+    fn seam(id: &str, a: usize, b: usize) -> SeamSpec {
+        SeamSpec {
+            id: id.into(),
+            a: r(a),
+            b: r(b),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: false,
+        }
+    }
+
+    fn deactivate_panel(t: &mut GarmentTemplate, panel_id: &str) {
+        let mut clean = t.clone();
+        clean.seams.clear();
+        clean.version = 2;
+        let g0 = clean.compile().unwrap();
+        let pr = g0.panels.iter().find(|p| p.id == panel_id).unwrap();
+        let targets = pr
+            .vertices
+            .clone()
+            .map(|v| MaterialPinTarget {
+                panel: panel_id.into(),
+                uv: g0.mesh.uv[v],
+                world: g0.initial_state.x[v],
+            })
+            .collect();
+        t.version = 2;
+        t.deactivated_panels.push(DeactivatedPanel {
+            panel: panel_id.into(),
+            topology: topology_fingerprint(&g0, panel_id).unwrap(),
+            targets,
+            sewing: true,
+        });
+    }
+
+    #[test]
+    fn fix2_h28_triangle_with_inactive_seam_or_deactivated_panel_not_active_cycle() {
+        // H28a: s_ca in inactive_seams
+        {
+            let mut t = base(3, 2);
+            t.seams = vec![seam("s_ab", 0, 1), seam("s_bc", 1, 2), seam("s_ca", 2, 0)];
+            t.inactive_seams.insert("s_ca".into());
+            let g = t.compile().unwrap();
+            assert!(g.warnings.is_empty());
+            let aud = report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(
+                !aud.warnings
+                    .iter()
+                    .any(|w| w.code == "redundant_seam_cycle"),
+                "H28a must not emit active redundant_seam_cycle warning, got {:?}",
+                aud.warnings
+            );
+            assert!(
+                aud.warnings.iter().any(|w| {
+                    w.code == "inactive_redundant_seam_cycle" && w.message.contains("s_ca")
+                }),
+                "H28a should label hypothetical cycle with inactive_redundant_seam_cycle naming s_ca, got {:?}",
+                aud.warnings
+            );
+        }
+
+        // H28b: P2 deactivated with sewing: true
+        {
+            let mut t = base(3, 2);
+            t.seams = vec![seam("s_ab", 0, 1), seam("s_bc", 1, 2), seam("s_ca", 2, 0)];
+            deactivate_panel(&mut t, "P2");
+            let g = t.compile().unwrap();
+            assert!(g.warnings.is_empty());
+            let aud = report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(
+                !aud.warnings
+                    .iter()
+                    .any(|w| w.code == "redundant_seam_cycle"),
+                "H28b must not emit active redundant_seam_cycle warning, got {:?}",
+                aud.warnings
+            );
+            assert!(
+                aud.warnings.iter().any(|w| {
+                    w.code == "inactive_redundant_seam_cycle" && w.message.contains("P2")
+                }),
+                "H28b should label hypothetical cycle naming P2, got {:?}",
+                aud.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h29_four_panel_cycle_one_or_two_inactive_seams_or_deactivated_panel() {
+        let make_4 = || {
+            let mut t = base(4, 2);
+            t.seams = vec![
+                seam("s_ab", 0, 1),
+                seam("s_bc", 1, 2),
+                seam("s_cd", 2, 3),
+                seam("s_da", 3, 0),
+            ];
+            t
+        };
+
+        // H29a: 1 inactive seam s_da
+        {
+            let mut t = make_4();
+            t.inactive_seams.insert("s_da".into());
+            assert!(t.compile().unwrap().warnings.is_empty());
+            let aud = report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(
+                !aud.warnings
+                    .iter()
+                    .any(|w| w.code == "redundant_seam_cycle")
+            );
+            assert!(aud.warnings.iter().any(|w| {
+                w.code == "inactive_redundant_seam_cycle" && w.message.contains("s_da")
+            }));
+        }
+
+        // H29b: 2 inactive seams s_cd, s_da -> zero cycle warnings of any kind
+        {
+            let mut t = make_4();
+            t.inactive_seams.insert("s_cd".into());
+            t.inactive_seams.insert("s_da".into());
+            assert!(t.compile().unwrap().warnings.is_empty());
+            let aud = report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(aud.warnings.is_empty(), "H29b must emit zero warnings");
+        }
+
+        // H29c: deactivated panel P3 { sewing: true }
+        {
+            let mut t = make_4();
+            deactivate_panel(&mut t, "P3");
+            assert!(t.compile().unwrap().warnings.is_empty());
+            let aud = report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(
+                !aud.warnings
+                    .iter()
+                    .any(|w| w.code == "redundant_seam_cycle")
+            );
+            assert!(aud.warnings.iter().any(|w| {
+                w.code == "inactive_redundant_seam_cycle" && w.message.contains("P3")
+            }));
+        }
+    }
+
+    #[test]
+    fn fix2_h30_mixed_active_and_inactive_cycles_plus_pure_active_control() {
+        // H30a: 1 active cycle (s_ab, s_ha, s_hb) + 2 inactive cycles (s_cd, s_ac)
+        {
+            let mut t = base(5, 2);
+            t.seams = vec![
+                seam("s_ha", 0, 1),
+                seam("s_hb", 0, 2),
+                seam("s_ab", 1, 2),
+                seam("s_hc", 0, 3),
+                seam("s_hd", 0, 4),
+                seam("s_cd", 3, 4),
+                seam("s_ac", 1, 3),
+            ];
+            t.inactive_seams.insert("s_cd".into());
+            t.inactive_seams.insert("s_ac".into());
+            let g = t.compile().unwrap();
+            assert_eq!(g.warnings.len(), 1);
+            let aud = report(&t).unwrap();
+            assert!(aud.valid);
+            let active_cycles: Vec<_> = aud
+                .warnings
+                .iter()
+                .filter(|w| w.code == "redundant_seam_cycle")
+                .collect();
+            assert_eq!(
+                active_cycles.len(),
+                1,
+                "H30a must emit exactly 1 active redundant_seam_cycle matching compile(), got {:?}",
+                active_cycles
+            );
+            assert_eq!(active_cycles[0].message, g.warnings[0]);
+            let inactive_cycles: Vec<_> = aud
+                .warnings
+                .iter()
+                .filter(|w| w.code == "inactive_redundant_seam_cycle")
+                .collect();
+            assert_eq!(inactive_cycles.len(), 2);
+            assert!(inactive_cycles.iter().any(|w| w.message.contains("s_cd")));
+            assert!(inactive_cycles.iter().any(|w| w.message.contains("s_ac")));
+        }
+
+        // H30b: pure active cycle control
+        {
+            let mut t = base(3, 2);
+            t.seams = vec![seam("s_ab", 0, 1), seam("s_bc", 1, 2), seam("s_ca", 2, 0)];
+            let g = t.compile().unwrap();
+            assert_eq!(g.warnings.len(), 1);
+            let aud = report(&t).unwrap();
+            assert!(aud.valid);
+            let active_cycles: Vec<_> = aud
+                .warnings
+                .iter()
+                .filter(|w| w.code == "redundant_seam_cycle")
+                .collect();
+            assert_eq!(active_cycles.len(), 1);
+            assert_eq!(active_cycles[0].message, g.warnings[0]);
+        }
+    }
+}
