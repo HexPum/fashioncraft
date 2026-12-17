@@ -6751,3 +6751,1096 @@ mod join_fix1_b2 {
         }
     }
 }
+
+mod join_fix2_b2_rem {
+    use fashioncraft::{
+        authoring::{self, Command, History, SpreadSide},
+        garment::{
+            domain::{Hole, InternalLine},
+            meshing::MeshingSettings,
+            pins::{DeactivatedPanel, MaterialPinTarget, topology_fingerprint},
+            seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side, audit},
+            shapes::{self, BooleanOp, Primitive},
+            template::{GarmentTemplate, Panel, Placement, SeamZipper},
+        },
+        model::Pattern,
+    };
+    use glam::{DVec2, DVec3};
+
+    #[derive(Clone, Copy)]
+    enum SeamActivation {
+        Active,
+        InactiveSeam,
+        DeactivatedPartner,
+        ZipperZero,
+    }
+
+    impl SeamActivation {
+        const INACTIVE: [Self; 3] = [
+            Self::InactiveSeam,
+            Self::DeactivatedPartner,
+            Self::ZipperZero,
+        ];
+        const ALL: [Self; 4] = [
+            Self::Active,
+            Self::InactiveSeam,
+            Self::DeactivatedPartner,
+            Self::ZipperZero,
+        ];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Active => "active",
+                Self::InactiveSeam => "inactive_seams",
+                Self::DeactivatedPartner => "deactivated_panels(sewing:true)",
+                Self::ZipperZero => "zipper(0.0)",
+            }
+        }
+
+        fn apply(self, t: &mut GarmentTemplate, seam_id: &str, partner_panel: &str) {
+            match self {
+                Self::Active => {}
+                Self::InactiveSeam => {
+                    t.inactive_seams.insert(seam_id.into());
+                }
+                Self::DeactivatedPartner => {
+                    let mut clean = t.clone();
+                    clean.seams.clear();
+                    clean.inactive_seams.clear();
+                    clean.seam_zippers.clear();
+                    clean.deactivated_panels.clear();
+                    let g0 = clean.compile().unwrap();
+                    let pr = g0.panels.iter().find(|p| p.id == partner_panel).unwrap();
+                    let targets = pr
+                        .vertices
+                        .clone()
+                        .map(|v| MaterialPinTarget {
+                            panel: partner_panel.into(),
+                            uv: g0.mesh.uv[v],
+                            world: g0.initial_state.x[v],
+                        })
+                        .collect();
+                    t.deactivated_panels.push(DeactivatedPanel {
+                        panel: partner_panel.into(),
+                        topology: topology_fingerprint(&g0, partner_panel).unwrap(),
+                        targets,
+                        sewing: true,
+                    });
+                }
+                Self::ZipperZero => {
+                    t.seam_zippers.insert(
+                        seam_id.into(),
+                        SeamZipper {
+                            closed: 0.0,
+                            width_m: 0.012,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn v2_rect(id: &str, origin: DVec2, w: f64, h: f64, fabric: &str) -> Panel {
+        let ms = MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        };
+        Panel {
+            id: id.into(),
+            name: id.into(),
+            pattern: Pattern {
+                width: w,
+                height: h,
+                nx: 1,
+                ny: 1,
+            },
+            polygon: Some(
+                shapes::primitive(Primitive::Rectangle, DVec2::new(w, h), 90.0, ms).unwrap(),
+            ),
+            fabric: fabric.into(),
+            grain_degrees: 90.0,
+            placement: Placement {
+                translation: DVec3::new(origin.x, 1.2, 0.35 + origin.y),
+                ..Default::default()
+            },
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+            layout_2d: Some(origin),
+            layout_rotation_degrees: 0.0,
+        }
+    }
+
+    fn base_two_panel() -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        let fabric = t.fabrics[0].id.clone();
+        t.panels = vec![
+            v2_rect("P0", DVec2::new(0.0, 0.0), 0.20, 0.20, &fabric),
+            v2_rect("B", DVec2::new(0.40, 0.0), 0.20, 0.20, &fabric),
+        ];
+        t.seams.clear();
+        t.inactive_seams.clear();
+        t.deactivated_panels.clear();
+        t.seam_zippers.clear();
+        t.seam_tears.clear();
+        t.seam_folds.clear();
+        t.seam_strengths.clear();
+        t
+    }
+
+    fn edge_ref(panel: &str, edge: &str, range: [f64; 2]) -> BoundaryRef {
+        BoundaryRef {
+            panel: panel.into(),
+            side: Side::Top,
+            edge: Some(edge.into()),
+            range,
+            reversed: false,
+        }
+    }
+
+    fn attach_seam(
+        t: &mut GarmentTemplate,
+        seam_id: &str,
+        target_panel: &str,
+        target_edge: &str,
+        mode: SeamActivation,
+    ) {
+        t.seams.push(SeamSpec {
+            id: seam_id.into(),
+            a: edge_ref("P0", "edge_1", [0.0, 1.0]),
+            b: edge_ref(target_panel, target_edge, [0.0, 1.0]),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        mode.apply(t, seam_id, "P0");
+        assert!(t.compile().is_ok(), "initial fixture must compile");
+        let aud = audit::report(t).unwrap();
+        assert!(
+            aud.valid && aud.warnings.is_empty(),
+            "initial fixture must audit valid with 0 warnings, got valid={} warnings={:?}",
+            aud.valid,
+            aud.warnings
+        );
+    }
+
+    fn assert_no_dangling_live_seams(t: &GarmentTemplate, label: &str) {
+        assert!(
+            t.compile().is_ok(),
+            "{label}: committed template must compile, got {:?}",
+            t.compile().err()
+        );
+        let aud = audit::report(t).unwrap();
+        assert!(
+            aud.valid,
+            "{label}: committed template must audit valid, got {:?}",
+            aud.seams
+        );
+        let bad_warnings: Vec<_> = aud
+            .warnings
+            .iter()
+            .filter(|w| w.code == "inactive_invalid_reference")
+            .collect();
+        assert!(
+            bad_warnings.is_empty(),
+            "{label}: committed template must have 0 inactive_invalid_reference warnings, got {bad_warnings:?}"
+        );
+        for s in &t.seams {
+            for r in s.references() {
+                let p = t
+                    .panels
+                    .iter()
+                    .find(|p| p.id == r.panel)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{label}: live seam {} references missing panel {}",
+                            s.id, r.panel
+                        )
+                    });
+                if let (Some(edge), Some(poly)) = (&r.edge, &p.polygon) {
+                    let exists = poly.edges.iter().any(|e| e == edge)
+                        || poly.lines.iter().any(|l| l.id == *edge)
+                        || poly.holes.iter().any(|h| h.edges.iter().any(|e| e == edge));
+                    assert!(
+                        exists,
+                        "{label}: live seam {} references missing boundary {}.{}",
+                        s.id, r.panel, edge
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_refused_atomically(t: &GarmentTemplate, cmd: Command, label: &str) {
+        let before_json = serde_json::to_string(t).unwrap();
+        let mut current = t.clone();
+        let mut hist = History::default();
+        if let Ok(ed) = authoring::apply(&current, cmd) {
+            hist.record(current);
+            current = ed.template;
+            panic!(
+                "{label}: command must be refused rather than committing a dangling live seam (seams={:?}, audit={:?})",
+                current.seams,
+                audit::report(&current)
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&current).unwrap(),
+            before_json,
+            "{label}: template must be byte-identical after refusal"
+        );
+        assert!(
+            !hist.can_undo() && !hist.can_redo(),
+            "{label}: History must remain untouched after refusal"
+        );
+        assert_no_dangling_live_seams(&current, label);
+    }
+
+    #[test]
+    fn b2_rem_cut_and_sew_and_slash_spread_refuse_sewn_cut_line() {
+        for mode in SeamActivation::ALL {
+            let mname = mode.name();
+            let mut t = base_two_panel();
+            t.panels[1]
+                .polygon
+                .as_mut()
+                .unwrap()
+                .lines
+                .push(InternalLine {
+                    id: "line_1".into(),
+                    points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                });
+            attach_seam(&mut t, "s_cut_line", "B", "line_1", mode);
+
+            assert_refused_atomically(
+                &t,
+                Command::CutAndSew {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                },
+                &format!("CutAndSew along sewn B.line_1 ({mname})"),
+            );
+            assert_refused_atomically(
+                &t,
+                Command::SlashSpread {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    degrees: 15.0,
+                    side: SpreadSide::Right,
+                },
+                &format!("SlashSpread along sewn B.line_1 ({mname})"),
+            );
+        }
+    }
+
+    #[test]
+    fn b2_rem_cut_and_sew_remaps_seams_on_b_half_internal_lines() {
+        for mode in SeamActivation::ALL {
+            let mname = mode.name();
+            let mut t = base_two_panel();
+            let b_poly = t.panels[1].polygon.as_mut().unwrap();
+            b_poly.lines.push(InternalLine {
+                id: "line_cut".into(),
+                points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            b_poly.lines.push(InternalLine {
+                id: "line_sewn".into(),
+                points: vec![DVec2::new(0.04, 0.16), DVec2::new(0.16, 0.16)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            attach_seam(&mut t, "s_other_line", "B", "line_sewn", mode);
+
+            let mut hist = History::default();
+            let ed = authoring::apply(
+                &t,
+                Command::CutAndSew {
+                    panel: "B".into(),
+                    line: "line_cut".into(),
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!("CutAndSew with uncrossed B.line_sewn ({mname}) must succeed, got: {e}")
+            });
+            hist.record(t.clone());
+            let after = ed.template;
+
+            // Find the newly created second half b_id.
+            let b_id = after
+                .panels
+                .iter()
+                .find(|p| p.id != "P0" && p.id != "B")
+                .expect("CutAndSew must create second half panel")
+                .id
+                .clone();
+            assert!(
+                !after
+                    .panels
+                    .iter()
+                    .find(|p| p.id == "B")
+                    .unwrap()
+                    .polygon
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .any(|l| l.id == "line_sewn"),
+                "line_sewn must move off B ({mname})"
+            );
+            assert!(
+                after
+                    .panels
+                    .iter()
+                    .find(|p| p.id == b_id)
+                    .unwrap()
+                    .polygon
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .any(|l| l.id == "line_sewn"),
+                "line_sewn must land on {b_id} ({mname})"
+            );
+            let seam = after
+                .seams
+                .iter()
+                .find(|s| s.id == "s_other_line")
+                .expect("s_other_line must remain present");
+            assert_eq!(
+                seam.b.panel, b_id,
+                "s_other_line must be remapped onto {b_id} ({mname}), got {:?}",
+                seam.b
+            );
+            assert_eq!(seam.b.edge.as_deref(), Some("line_sewn"));
+            assert_no_dangling_live_seams(&after, &format!("CutAndSew remap b_lines ({mname})"));
+
+            // Reactivating / closing the zipper after CutAndSew must also compile cleanly.
+            let mut reactivated = after.clone();
+            reactivated.inactive_seams.clear();
+            reactivated.deactivated_panels.clear();
+            reactivated.seam_zippers.clear();
+            assert_no_dangling_live_seams(
+                &reactivated,
+                &format!("CutAndSew remap b_lines reactivated ({mname})"),
+            );
+
+            // Undo / Redo round-trip.
+            let undone = hist.restore(&after, false).unwrap().template;
+            assert_eq!(
+                serde_json::to_string(&undone).unwrap(),
+                serde_json::to_string(&t).unwrap()
+            );
+            let redone = hist.restore(&undone, true).unwrap().template;
+            assert_eq!(
+                serde_json::to_string(&redone).unwrap(),
+                serde_json::to_string(&after).unwrap()
+            );
+        }
+
+        // Also verify M:N tail references (`b_tail`) pointing to an internal line in the b_id half.
+        {
+            let mut t = base_two_panel();
+            let b_poly = t.panels[1].polygon.as_mut().unwrap();
+            b_poly.lines.push(InternalLine {
+                id: "line_cut".into(),
+                points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            b_poly.lines.push(InternalLine {
+                id: "line_sewn".into(),
+                points: vec![DVec2::new(0.04, 0.16), DVec2::new(0.16, 0.16)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            t.seams.push(SeamSpec {
+                id: "s_tail_line".into(),
+                a: edge_ref("P0", "edge_1", [0.0, 1.0]),
+                b: edge_ref("B", "edge_3", [0.0, 0.5]),
+                a_tail: vec![],
+                b_tail: vec![edge_ref("B", "line_sewn", [0.0, 1.0])],
+                reverse_b: false,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: true,
+            });
+            t.inactive_seams.insert("s_tail_line".into());
+            assert_no_dangling_live_seams(&t, "tail fixture");
+            let ed = authoring::apply(
+                &t,
+                Command::CutAndSew {
+                    panel: "B".into(),
+                    line: "line_cut".into(),
+                },
+            )
+            .unwrap();
+            let b_id = ed
+                .template
+                .panels
+                .iter()
+                .find(|p| p.id != "P0" && p.id != "B")
+                .unwrap()
+                .id
+                .clone();
+            let seam = ed
+                .template
+                .seams
+                .iter()
+                .find(|s| s.id == "s_tail_line")
+                .unwrap();
+            assert_eq!(seam.b_tail[0].panel, b_id);
+            assert_eq!(seam.b_tail[0].edge.as_deref(), Some("line_sewn"));
+            assert_no_dangling_live_seams(&ed.template, "CutAndSew b_tail remap");
+        }
+    }
+
+    #[test]
+    fn b2_rem_cut_and_sew_and_slash_spread_refuse_crossed_sewn_internal_line() {
+        for mode in SeamActivation::ALL {
+            let mname = mode.name();
+            let mut t = base_two_panel();
+            let b_poly = t.panels[1].polygon.as_mut().unwrap();
+            b_poly.lines.push(InternalLine {
+                id: "line_cut".into(),
+                points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            b_poly.lines.push(InternalLine {
+                id: "line_cross".into(),
+                points: vec![DVec2::new(0.10, 0.04), DVec2::new(0.10, 0.16)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+            attach_seam(&mut t, "s_cross_line", "B", "line_cross", mode);
+
+            assert_refused_atomically(
+                &t,
+                Command::CutAndSew {
+                    panel: "B".into(),
+                    line: "line_cut".into(),
+                },
+                &format!("CutAndSew with crossed sewn B.line_cross ({mname})"),
+            );
+            assert_refused_atomically(
+                &t,
+                Command::SlashSpread {
+                    panel: "B".into(),
+                    line: "line_cut".into(),
+                    degrees: 15.0,
+                    side: SpreadSide::Right,
+                },
+                &format!("SlashSpread with crossed sewn B.line_cross ({mname})"),
+            );
+        }
+    }
+
+    #[test]
+    fn b2_rem_exhaustive_19_command_inactive_no_dangling_live_seam_sweep() {
+        let check_outcome =
+            |t: &GarmentTemplate, cmd: Command, label: &str, expect_ok: Option<bool>| {
+                let before_json = serde_json::to_string(t).unwrap();
+                match authoring::apply(t, cmd) {
+                    Ok(ed) => {
+                        if expect_ok == Some(false) {
+                            panic!(
+                                "{label}: expected Err but succeeded (seams={:?}, audit={:?})",
+                                ed.template.seams,
+                                audit::report(&ed.template)
+                            );
+                        }
+                        assert_no_dangling_live_seams(&ed.template, label);
+                    }
+                    Err(err) => {
+                        if expect_ok == Some(true) {
+                            panic!("{label}: expected Ok but got Err({err})");
+                        }
+                        assert_eq!(serde_json::to_string(t).unwrap(), before_json);
+                    }
+                }
+            };
+
+        for mode in SeamActivation::INACTIVE {
+            let mname = mode.name();
+
+            // 1. Command::Shape (dropping sewn line)
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "line_1".into(),
+                        points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                        tangents: vec![DVec2::ZERO; 2],
+                        closed: false,
+                        group: None,
+                    });
+                attach_seam(&mut t, "s_1", "B", "line_1", mode);
+                let mut poly = t.panels[1].polygon.clone().unwrap();
+                poly.lines.clear();
+                check_outcome(
+                    &t,
+                    Command::Shape {
+                        panel: "B".into(),
+                        polygon: poly,
+                    },
+                    &format!("01 Shape ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 2. Command::RemoveLine
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "line_1".into(),
+                        points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                        tangents: vec![DVec2::ZERO; 2],
+                        closed: false,
+                        group: None,
+                    });
+                attach_seam(&mut t, "s_2", "B", "line_1", mode);
+                check_outcome(
+                    &t,
+                    Command::RemoveLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                    },
+                    &format!("02 RemoveLine ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 3. Command::ConvertToHole
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "shape_1".into(),
+                        points: vec![
+                            DVec2::new(0.06, 0.06),
+                            DVec2::new(0.14, 0.06),
+                            DVec2::new(0.14, 0.14),
+                            DVec2::new(0.06, 0.14),
+                        ],
+                        tangents: vec![DVec2::ZERO; 4],
+                        closed: true,
+                        group: None,
+                    });
+                attach_seam(&mut t, "s_3", "B", "shape_1", mode);
+                check_outcome(
+                    &t,
+                    Command::ConvertToHole {
+                        panel: "B".into(),
+                        line: "shape_1".into(),
+                    },
+                    &format!("03 ConvertToHole ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 4. Command::ConvertToInternalShape
+            {
+                let mut t = base_two_panel();
+                t.panels[1].polygon.as_mut().unwrap().holes.push(Hole {
+                    points: vec![
+                        DVec2::new(0.06, 0.06),
+                        DVec2::new(0.06, 0.14),
+                        DVec2::new(0.14, 0.14),
+                        DVec2::new(0.14, 0.06),
+                    ],
+                    edges: vec!["h1".into(), "h2".into(), "h3".into(), "h4".into()],
+                });
+                attach_seam(&mut t, "s_4", "B", "h1", mode);
+                check_outcome(
+                    &t,
+                    Command::ConvertToInternalShape {
+                        panel: "B".into(),
+                        hole: 0,
+                    },
+                    &format!("04 ConvertToInternalShape ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 5, 6, 7. SplitLine, TrimLine, ExtendLine
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "line_1".into(),
+                        points: vec![
+                            DVec2::new(0.04, 0.10),
+                            DVec2::new(0.10, 0.10),
+                            DVec2::new(0.16, 0.10),
+                        ],
+                        tangents: vec![DVec2::ZERO; 3],
+                        closed: false,
+                        group: None,
+                    });
+                attach_seam(&mut t, "s_567", "B", "line_1", mode);
+                check_outcome(
+                    &t,
+                    Command::SplitLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        point: 1,
+                    },
+                    &format!("05 SplitLine ({mname})"),
+                    Some(false),
+                );
+                check_outcome(
+                    &t,
+                    Command::TrimLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        segment: 0,
+                    },
+                    &format!("06 TrimLine ({mname})"),
+                    Some(false),
+                );
+                check_outcome(
+                    &t,
+                    Command::ExtendLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        at_start: true,
+                    },
+                    &format!("07 ExtendLine ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 8. Command::CutAndExtend (sewn line refusal AND sewn outer edge chain-rewrite)
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "line_1".into(),
+                        points: vec![DVec2::new(0.10, 0.04), DVec2::new(0.10, 0.16)],
+                        tangents: vec![DVec2::ZERO; 2],
+                        closed: false,
+                        group: None,
+                    });
+                let mut t_line = t.clone();
+                attach_seam(&mut t_line, "s_8a", "B", "line_1", mode);
+                check_outcome(
+                    &t_line,
+                    Command::CutAndExtend {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        at_start: true,
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                    &format!("08a CutAndExtend sewn line ({mname})"),
+                    Some(false),
+                );
+                let mut t_edge = t;
+                attach_seam(&mut t_edge, "s_8b", "B", "edge_1", mode);
+                check_outcome(
+                    &t_edge,
+                    Command::CutAndExtend {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        at_start: true,
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                    &format!("08b CutAndExtend sewn edge ({mname})"),
+                    Some(true),
+                );
+            }
+
+            // 9. Command::CleanUpPoints
+            {
+                let t0 = base_two_panel();
+                let mut t = authoring::apply(
+                    &t0,
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                )
+                .unwrap()
+                .template;
+                let new_edge = t.panels[1]
+                    .polygon
+                    .as_ref()
+                    .unwrap()
+                    .edges
+                    .iter()
+                    .find(|e| e.starts_with("edge_1_"))
+                    .unwrap()
+                    .clone();
+                attach_seam(&mut t, "s_9", "B", &new_edge, mode);
+                check_outcome(
+                    &t,
+                    Command::CleanUpPoints {
+                        panels: vec!["B".into()],
+                        overlap_m: 1e-4,
+                        straight_degrees: Some(1.0),
+                    },
+                    &format!("09 CleanUpPoints ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 10. Command::OptimizeCurvePoints
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "curve_line".into(),
+                        points: vec![
+                            DVec2::new(0.03, 0.10),
+                            DVec2::new(0.10, 0.12),
+                            DVec2::new(0.17, 0.10),
+                        ],
+                        tangents: vec![
+                            DVec2::new(0.02, 0.01),
+                            DVec2::new(0.02, 0.0),
+                            DVec2::new(0.02, -0.01),
+                        ],
+                        closed: false,
+                        group: None,
+                    });
+                attach_seam(&mut t, "s_10", "B", "curve_line", mode);
+                check_outcome(
+                    &t,
+                    Command::OptimizeCurvePoints {
+                        panels: vec!["B".into()],
+                        ratio: 0.0,
+                    },
+                    &format!("10 OptimizeCurvePoints ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 11. Command::RemovePoint (collinear join rewrite + non-collinear refusal)
+            {
+                let t0 = base_two_panel();
+                let mut t_col = authoring::apply(
+                    &t0,
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                )
+                .unwrap()
+                .template;
+                let new_edge = t_col.panels[1]
+                    .polygon
+                    .as_ref()
+                    .unwrap()
+                    .edges
+                    .iter()
+                    .find(|e| e.starts_with("edge_1_"))
+                    .unwrap()
+                    .clone();
+                attach_seam(&mut t_col, "s_11a", "B", &new_edge, mode);
+                check_outcome(
+                    &t_col,
+                    Command::RemovePoint {
+                        panel: "B".into(),
+                        point: 1,
+                    },
+                    &format!("11a RemovePoint collinear ({mname})"),
+                    Some(true),
+                );
+                let mut t_corner = base_two_panel();
+                attach_seam(&mut t_corner, "s_11b", "B", "edge_1", mode);
+                check_outcome(
+                    &t_corner,
+                    Command::RemovePoint {
+                        panel: "B".into(),
+                        point: 0,
+                    },
+                    &format!("11b RemovePoint corner ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 12. Command::ReplaceOutline
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "shape_1".into(),
+                        points: vec![
+                            DVec2::new(0.04, 0.04),
+                            DVec2::new(0.16, 0.04),
+                            DVec2::new(0.16, 0.16),
+                            DVec2::new(0.04, 0.16),
+                        ],
+                        tangents: vec![DVec2::ZERO; 4],
+                        closed: true,
+                        group: None,
+                    });
+                attach_seam(&mut t, "s_12", "B", "shape_1", mode);
+                check_outcome(
+                    &t,
+                    Command::ReplaceOutline {
+                        panel: "B".into(),
+                        line: "shape_1".into(),
+                    },
+                    &format!("12 ReplaceOutline ({mname})"),
+                    Some(false),
+                );
+            }
+
+            // 13. Command::Boolean
+            {
+                let mut t = base_two_panel();
+                let fabric = t.fabrics[0].id.clone();
+                t.panels
+                    .push(v2_rect("TOOL", DVec2::new(0.50, 0.05), 0.15, 0.15, &fabric));
+                attach_seam(&mut t, "s_13", "B", "edge_1", mode);
+                check_outcome(
+                    &t,
+                    Command::Boolean {
+                        a: "B".into(),
+                        b: "TOOL".into(),
+                        op: BooleanOp::Union,
+                        keep_tool: true,
+                    },
+                    &format!("13 Boolean ({mname})"),
+                    None,
+                );
+            }
+
+            // 14. Command::Unfold (fold edge refusal + non-fold preservation)
+            {
+                let mut t_fold = base_two_panel();
+                attach_seam(&mut t_fold, "s_14a", "B", "edge_2", mode);
+                check_outcome(
+                    &t_fold,
+                    Command::Unfold {
+                        panel: "B".into(),
+                        edge: "edge_2".into(),
+                    },
+                    &format!("14a Unfold sewn fold edge ({mname})"),
+                    Some(false),
+                );
+                let mut t_keep = base_two_panel();
+                attach_seam(&mut t_keep, "s_14b", "B", "edge_4", mode);
+                check_outcome(
+                    &t_keep,
+                    Command::Unfold {
+                        panel: "B".into(),
+                        edge: "edge_2".into(),
+                    },
+                    &format!("14b Unfold non-fold edge ({mname})"),
+                    Some(true),
+                );
+            }
+
+            // 15. Command::DartCutSew
+            {
+                let mut t = base_two_panel();
+                attach_seam(&mut t, "s_15", "B", "edge_1", mode);
+                check_outcome(
+                    &t,
+                    Command::DartCutSew {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        left_t: 0.35,
+                        right_t: 0.65,
+                        apex: DVec2::new(0.10, 0.08),
+                    },
+                    &format!("15 DartCutSew ({mname})"),
+                    None,
+                );
+            }
+
+            // 16. Command::MergeAlongSeam (remapping !is_active seams on b_id outer/line/hole)
+            {
+                let mut t = base_two_panel();
+                let fabric = t.fabrics[0].id.clone();
+                let mut c = v2_rect("C", DVec2::new(0.70, 0.0), 0.20, 0.20, &fabric);
+                c.polygon.as_mut().unwrap().lines.push(InternalLine {
+                    id: "c_line".into(),
+                    points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                });
+                t.panels.push(c);
+                t.seams.push(SeamSpec {
+                    id: "s_merge".into(),
+                    a: edge_ref("B", "edge_2", [0.0, 1.0]),
+                    b: edge_ref("C", "edge_4", [0.0, 1.0]),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: true,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: false,
+                });
+                attach_seam(&mut t, "s_16", "C", "c_line", mode);
+                check_outcome(
+                    &t,
+                    Command::MergeAlongSeam {
+                        seam: "s_merge".into(),
+                    },
+                    &format!("16 MergeAlongSeam ({mname})"),
+                    Some(true),
+                );
+            }
+
+            // 17. Command::RemovePanels / RemovePanel
+            {
+                let mut t = base_two_panel();
+                attach_seam(&mut t, "s_17", "B", "edge_1", mode);
+                check_outcome(
+                    &t,
+                    Command::RemovePanels {
+                        panels: vec!["B".into()],
+                    },
+                    &format!("17a RemovePanels ({mname})"),
+                    Some(true),
+                );
+                check_outcome(
+                    &t,
+                    Command::RemovePanel { panel: "B".into() },
+                    &format!("17b RemovePanel ({mname})"),
+                    Some(true),
+                );
+            }
+
+            // 18. Command::ArchivePanels & SplitBoundary
+            {
+                let mut t = base_two_panel();
+                attach_seam(&mut t, "s_18", "B", "edge_1", mode);
+                check_outcome(
+                    &t,
+                    Command::ArchivePanels {
+                        panels: vec!["B".into()],
+                    },
+                    &format!("18a ArchivePanels ({mname})"),
+                    Some(true),
+                );
+                check_outcome(
+                    &t,
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                    &format!("18b SplitBoundary ({mname})"),
+                    Some(true),
+                );
+            }
+
+            // 19. Command::CutAndSew & Command::SlashSpread
+            {
+                let mut t = base_two_panel();
+                let b_poly = t.panels[1].polygon.as_mut().unwrap();
+                b_poly.lines.push(InternalLine {
+                    id: "line_cut".into(),
+                    points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                });
+                b_poly.lines.push(InternalLine {
+                    id: "line_sewn".into(),
+                    points: vec![DVec2::new(0.04, 0.16), DVec2::new(0.16, 0.16)],
+                    tangents: vec![DVec2::ZERO; 2],
+                    closed: false,
+                    group: None,
+                });
+                let mut t_cut_sewn = t.clone();
+                attach_seam(&mut t_cut_sewn, "s_19a", "B", "line_cut", mode);
+                check_outcome(
+                    &t_cut_sewn,
+                    Command::CutAndSew {
+                        panel: "B".into(),
+                        line: "line_cut".into(),
+                    },
+                    &format!("19a CutAndSew on sewn cut line ({mname})"),
+                    Some(false),
+                );
+                check_outcome(
+                    &t_cut_sewn,
+                    Command::SlashSpread {
+                        panel: "B".into(),
+                        line: "line_cut".into(),
+                        degrees: 15.0,
+                        side: SpreadSide::Right,
+                    },
+                    &format!("19b SlashSpread on sewn cut line ({mname})"),
+                    Some(false),
+                );
+
+                let mut t_b_line = t;
+                attach_seam(&mut t_b_line, "s_19c", "B", "line_sewn", mode);
+                check_outcome(
+                    &t_b_line,
+                    Command::CutAndSew {
+                        panel: "B".into(),
+                        line: "line_cut".into(),
+                    },
+                    &format!("19c CutAndSew remapping b_half line ({mname})"),
+                    Some(true),
+                );
+                check_outcome(
+                    &t_b_line,
+                    Command::SlashSpread {
+                        panel: "B".into(),
+                        line: "line_cut".into(),
+                        degrees: 15.0,
+                        side: SpreadSide::Right,
+                    },
+                    &format!("19d SlashSpread preserving b_half line ({mname})"),
+                    Some(true),
+                );
+            }
+        }
+    }
+}

@@ -504,6 +504,7 @@ fn split_along(
     {
         return Err("Cut and sew needs a straight internal line with two points".into());
     }
+    line_unsewn(template, panel, line)?;
     if template
         .line_springs
         .iter()
@@ -628,50 +629,6 @@ fn split_along(
             return Err("A hole lies across the cut; move the cut line".into());
         }
     }
-    // Which piece each original boundary name now belongs to (the cut parts are added below).
-    let mut in_b: BTreeSet<String> = b_edges.iter().cloned().collect();
-    in_b.extend(b_holes.iter().flat_map(|h| h.edges.iter().cloned()));
-
-    // Seams: split those crossing the cut, carry per-seam settings (refusing crossing tears
-    // or zippers via `sewn_edit::carry_seam_data`), then move every reference to its piece/part.
-    let done = split_crossing_seams(&mut template.seams, panel, &[(&ei, ti), (&ej, tj)])?;
-    super::sewn_edit::carry_seam_data(template, &done)?;
-    super::prune_archived_seams(template, |s| s.references().any(|r| r.panel == panel));
-    let move_ref = |r: &mut BoundaryRef| {
-        if r.panel != panel {
-            return;
-        }
-        let Some(edge) = r.edge.clone() else {
-            return;
-        };
-        let rescale = |r: &mut BoundaryRef, lo: f64, hi: f64| {
-            r.range = r.range.map(|x| ((x - lo) / (hi - lo)).clamp(0., 1.));
-        };
-        if edge == ei {
-            if r.range[1] <= ti + 1e-9 {
-                r.panel = b_id.clone();
-                rescale(r, 0., ti);
-            } else {
-                r.edge = Some(ei_cut.clone());
-                rescale(r, ti, 1.);
-            }
-        } else if edge == ej {
-            if r.range[1] <= tj + 1e-9 {
-                rescale(r, 0., tj);
-            } else {
-                r.panel = b_id.clone();
-                r.edge = Some(ej_cut.clone());
-                rescale(r, tj, 1.);
-            }
-        } else if in_b.contains(&edge) {
-            r.panel = b_id.clone();
-        }
-    };
-    for seam in &mut template.seams {
-        for r in seam.references_mut() {
-            move_ref(r);
-        }
-    }
     // Internal lines go with the piece holding them; a line along or across the cut is refused.
     let eps_snap = crate::garment::planar_arrangement::EPS_SNAP_M;
     let mut a_lines = vec![];
@@ -721,9 +678,77 @@ fn split_along(
         }
         moving.push((item, on_b));
     }
+    // Refuse if any original boundary dropped from both halves carries a live seam.
+    let surviving: BTreeSet<&str> = a_edges
+        .iter()
+        .chain(&b_edges)
+        .chain(a_lines.iter().map(|l| &l.id))
+        .chain(b_lines.iter().map(|l| &l.id))
+        .chain(a_holes.iter().flat_map(|h| h.edges.iter()))
+        .chain(b_holes.iter().flat_map(|h| h.edges.iter()))
+        .map(String::as_str)
+        .collect();
+    for dropped in polygon
+        .edges
+        .iter()
+        .chain(polygon.lines.iter().map(|l| &l.id))
+        .chain(polygon.holes.iter().flat_map(|h| h.edges.iter()))
+        .filter(|name| !surviving.contains(name.as_str()))
+    {
+        if super::seam_uses(template, panel, dropped) {
+            return Err(format!(
+                "Boundary {dropped} is sewn; delete its seam before cutting"
+            ));
+        }
+    }
+    // Which piece each original boundary name now belongs to (the cut parts are added below).
     let b_line_ids: BTreeSet<String> = b_lines.iter().map(|l| l.id.clone()).collect();
+    let mut in_b: BTreeSet<String> = b_edges.iter().cloned().collect();
+    in_b.extend(b_holes.iter().flat_map(|h| h.edges.iter().cloned()));
+    in_b.extend(b_line_ids.iter().cloned());
+
+    // Seams: split those crossing the cut, carry per-seam settings (refusing crossing tears
+    // or zippers via `sewn_edit::carry_seam_data`), then move every reference to its piece/part.
+    let done = split_crossing_seams(&mut template.seams, panel, &[(&ei, ti), (&ej, tj)])?;
+    super::sewn_edit::carry_seam_data(template, &done)?;
+    super::prune_archived_seams(template, |s| s.references().any(|r| r.panel == panel));
+    let move_ref = |r: &mut BoundaryRef| {
+        if r.panel != panel {
+            return;
+        }
+        let Some(edge) = r.edge.clone() else {
+            return;
+        };
+        let rescale = |r: &mut BoundaryRef, lo: f64, hi: f64| {
+            r.range = r.range.map(|x| ((x - lo) / (hi - lo)).clamp(0., 1.));
+        };
+        if edge == ei {
+            if r.range[1] <= ti + 1e-9 {
+                r.panel = b_id.clone();
+                rescale(r, 0., ti);
+            } else {
+                r.edge = Some(ei_cut.clone());
+                rescale(r, ti, 1.);
+            }
+        } else if edge == ej {
+            if r.range[1] <= tj + 1e-9 {
+                rescale(r, 0., tj);
+            } else {
+                r.panel = b_id.clone();
+                r.edge = Some(ej_cut.clone());
+                rescale(r, tj, 1.);
+            }
+        } else if in_b.contains(&edge) {
+            r.panel = b_id.clone();
+        }
+    };
+    for seam in &mut template.seams {
+        for r in seam.references_mut() {
+            move_ref(r);
+        }
+    }
     for s in &mut template.line_springs {
-        if s.panel == panel && (b_line_ids.contains(&s.line) || in_b.contains(&s.line)) {
+        if s.panel == panel && in_b.contains(&s.line) {
             s.panel = b_id.clone();
         }
     }
