@@ -12,7 +12,7 @@ pub(super) fn add_polygon(
     if !origin.is_finite() {
         return Err("Invalid 2D position".into());
     }
-    let id = unused_id("panel", t.panels.iter().map(|p| p.id.clone()));
+    let id = unused_panel_id(t);
     let placement = if let Some(p) = t.panels.first().filter(|_| !replace) {
         let delta = origin - layout(t, 0);
         Placement {
@@ -124,7 +124,7 @@ pub(super) fn mirror(
         }
     };
     if let Some(side) = copy_side {
-        p.id = unused_id("panel", t.panels.iter().map(|p| p.id.clone()));
+        p.id = unused_panel_id(t);
         p.name = format!("{} mirror", p.name);
         let delta = match axis {
             MirrorAxis::X => DVec2::new(p.pattern.width + 0.05, 0.),
@@ -239,11 +239,7 @@ pub(super) fn boolean(
     t.panels.retain(|p| p.id != a && (keep_tool || p.id != b));
     for (i, polygon) in polygons.into_iter().enumerate() {
         let mut p = original.clone();
-        p.id = if i == 0 {
-            a.into()
-        } else {
-            unused_id("panel", t.panels.iter().map(|p| p.id.clone()))
-        };
+        p.id = if i == 0 { a.into() } else { unused_panel_id(t) };
         p.name = format!("{} · boolean {}", original.name, i + 1);
         p.layout_2d = Some(origin);
         p.polygon = Some(polygon);

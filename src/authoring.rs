@@ -2306,6 +2306,10 @@ fn unused_id(prefix: &str, ids: impl Iterator<Item = String>) -> String {
         .unwrap()
 }
 
+pub(super) fn unused_panel_id(template: &GarmentTemplate) -> String {
+    unused_id("panel", template.reserved_panel_ids().into_iter())
+}
+
 /// Millimetres to metres. Division by 1000 is correctly rounded, so 400 mm is
 /// the exact f64 0.4; `mm * 0.001` is not.
 pub fn mm_to_m(mm: f64) -> f64 {
@@ -2811,7 +2815,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 .copied()
                 .fold(DVec2::splat(f64::INFINITY), DVec2::min);
             polygon.translate_material(-lo);
-            let id = unused_id("panel", template.panels.iter().map(|p| p.id.clone()));
+            let id = unused_panel_id(&template);
             let translation = if let Some(first) = template.panels.first() {
                 let delta = lo - layout(&template, 0);
                 first.placement.translation + DVec3::new(delta.x, -delta.y, 0.12)
@@ -4371,7 +4375,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 template.panels.clear();
                 template.seams.clear();
             }
-            let id = unused_id("panel", template.panels.iter().map(|p| p.id.clone()));
+            let id = unused_panel_id(&template);
             let curves = (0..points.len())
                 .filter_map(|i| {
                     let j = (i + 1) % points.len();
@@ -5612,7 +5616,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 .find(|p| p.id == panel)
                 .ok_or("Panel not found")?
                 .clone();
-            copy.id = unused_id("panel", template.panels.iter().map(|p| p.id.clone()));
+            copy.id = unused_panel_id(&template);
             copy.name = format!("{} copy", copy.name);
             copy.placement.translation.x += copy.pattern.width + 0.05;
             let i = template.panels.iter().position(|p| p.id == panel).unwrap();
@@ -5812,7 +5816,8 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let renamed: std::collections::BTreeMap<&String, &String> =
                 entry.ids.iter().zip(&created).collect();
             // Sew the pieces back to the ones still on the board, restoring archived per-seam
-            // settings under each seam's restored id (or dropping them if the partner is gone).
+            // settings under each seam's restored id (or dropping them if the partner is gone or
+            // if a stale pre-fix crossing seam is no longer compatible with the surviving board).
             for mut seam in entry.seams {
                 let original_id = seam.id.clone();
                 for r in seam.references_mut() {
@@ -5820,38 +5825,48 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                         r.panel = (*new).clone();
                     }
                 }
-                let present = seam
-                    .references()
-                    .all(|r| template.panels.iter().any(|p| p.id == r.panel));
-                if present {
-                    if template.seams.iter().any(|s| s.id == seam.id) {
-                        seam.id = unused_id("seam", template.seams.iter().map(|s| s.id.clone()));
+                let refs_exist = seam.references().all(|r| {
+                    let Some(panel) = template.panels.iter().find(|p| p.id == r.panel) else {
+                        return false;
+                    };
+                    match (&r.edge, &panel.polygon) {
+                        (Some(edge), Some(poly)) => {
+                            poly.edges.iter().any(|e| e == edge)
+                                || poly.lines.iter().any(|l| l.id == *edge)
+                                || poly.holes.iter().any(|h| h.edges.iter().any(|e| e == edge))
+                        }
+                        (Some(_), None) => false,
+                        (None, _) => true,
                     }
-                    let restored_id = seam.id.clone();
-                    template.seams.push(seam);
-                    if let Some(fold) = entry.seam_folds.get(&original_id) {
-                        template
-                            .seam_folds
-                            .insert(restored_id.clone(), fold.clone());
-                    }
-                    if let Some(zipper) = entry.seam_zippers.get(&original_id) {
-                        template
-                            .seam_zippers
-                            .insert(restored_id.clone(), zipper.clone());
-                    }
-                    if let Some(tears) = entry.seam_tears.get(&original_id) {
-                        template
-                            .seam_tears
-                            .insert(restored_id.clone(), tears.clone());
-                    }
-                    if let Some(&strength) = entry.seam_strengths.get(&original_id) {
-                        template
-                            .seam_strengths
-                            .insert(restored_id.clone(), strength);
-                    }
-                    if entry.inactive_seams.contains(&original_id) {
-                        template.inactive_seams.insert(restored_id);
-                    }
+                });
+                if !refs_exist {
+                    continue;
+                }
+                let mut trial = template.clone();
+                if trial.seams.iter().any(|s| s.id == seam.id) {
+                    seam.id = unused_id("seam", trial.seams.iter().map(|s| s.id.clone()));
+                }
+                let restored_id = seam.id.clone();
+                trial.seams.push(seam);
+                if let Some(fold) = entry.seam_folds.get(&original_id) {
+                    trial.seam_folds.insert(restored_id.clone(), fold.clone());
+                }
+                if let Some(zipper) = entry.seam_zippers.get(&original_id) {
+                    trial
+                        .seam_zippers
+                        .insert(restored_id.clone(), zipper.clone());
+                }
+                if let Some(tears) = entry.seam_tears.get(&original_id) {
+                    trial.seam_tears.insert(restored_id.clone(), tears.clone());
+                }
+                if let Some(&strength) = entry.seam_strengths.get(&original_id) {
+                    trial.seam_strengths.insert(restored_id.clone(), strength);
+                }
+                if entry.inactive_seams.contains(&original_id) {
+                    trial.inactive_seams.insert(restored_id);
+                }
+                if trial.compile().is_ok() {
+                    template = trial;
                 }
             }
             selected = created.first().cloned();

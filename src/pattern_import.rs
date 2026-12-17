@@ -253,7 +253,7 @@ pub fn prepare(
         let mut serial = 1;
         let id = loop {
             let id = format!("dxf_{serial}");
-            if !template.panels.iter().any(|p| p.id == id) {
+            if !template.panel_id_in_use(&id) {
                 break id;
             }
             serial += 1;

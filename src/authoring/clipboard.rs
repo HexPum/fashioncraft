@@ -29,6 +29,10 @@ pub struct PatternClipboard {
 }
 
 impl PatternClipboard {
+    pub(crate) fn panel_ids(&self) -> impl Iterator<Item = &str> {
+        self.template.panels.iter().map(|p| p.id.as_str())
+    }
+
     pub fn capture(source: &GarmentTemplate, ids: &[String]) -> Result<Self, String> {
         let ids: BTreeSet<_> = ids.iter().collect();
         if ids.is_empty() || ids.len() > 64 {
@@ -256,7 +260,7 @@ impl PatternClipboard {
             let mut copy = p.clone();
             let taken = target.panels.iter().any(|q| q.id == p.id);
             if !restore || taken {
-                copy.id = unused_id("panel", target.panels.iter().map(|p| p.id.clone()));
+                copy.id = unused_panel_id(target);
             }
             if !restore {
                 copy.name = format!("{} copy", p.name);

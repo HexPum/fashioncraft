@@ -1132,6 +1132,37 @@ fn unique_ids<'a>(ids: impl Iterator<Item = &'a str>, kind: &str) -> Result<(), 
     Ok(())
 }
 impl GarmentTemplate {
+    /// Every panel ID currently occupied on the board or still referenced by any entry in
+    /// `self.archive` (archived pieces' own IDs and archived crossing seams' partner IDs).
+    /// Panel-creating commands and importers skip these IDs so restoring an archived piece
+    /// never attaches a stale crossing seam onto an unrelated replacement panel.
+    pub fn reserved_panel_ids(&self) -> BTreeSet<String> {
+        let mut ids: BTreeSet<String> = self.panels.iter().map(|p| p.id.clone()).collect();
+        for entry in &self.archive {
+            ids.extend(entry.ids.iter().cloned());
+            ids.extend(entry.pieces.panel_ids().map(str::to_string));
+            for seam in &entry.seams {
+                for r in seam.references() {
+                    ids.insert(r.panel.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Returns `true` if `id` is used by an active panel or still referenced by `self.archive`.
+    pub fn panel_id_in_use(&self, id: &str) -> bool {
+        self.panels.iter().any(|p| p.id == id)
+            || self.archive.iter().any(|entry| {
+                entry.ids.iter().any(|a| a == id)
+                    || entry.pieces.panel_ids().any(|a| a == id)
+                    || entry
+                        .seams
+                        .iter()
+                        .any(|s| s.references().any(|r| r.panel == id))
+            })
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let template: Self =
             serde_json::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)

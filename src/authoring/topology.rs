@@ -606,7 +606,7 @@ pub(super) fn cut_and_sew(
     panel: &str,
     line: &str,
 ) -> Result<String, String> {
-    let b_id = unused_id("panel", template.panels.iter().map(|p| p.id.clone()));
+    let b_id = unused_panel_id(template);
     let Split {
         source,
         a_poly,

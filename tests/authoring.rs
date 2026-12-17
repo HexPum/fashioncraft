@@ -1477,7 +1477,9 @@ mod track_a_fix_m1 {
             .unwrap();
             let aid = t.archive[0].id.clone();
 
-            // Create colliding panel_3 and seam_2 on the board while archived
+            // Create a new panel and colliding seam_2 on the board while panel_3 is archived.
+            // Under fix2 Item 3, Command::Polygon skips archived panel_3 and allocates panel_4;
+            // seam_2 still collides and is renamed to seam_3 on restore.
             let fabric = t.fabrics[0].id.clone();
             apply_recorded(
                 &mut t,
@@ -1499,13 +1501,13 @@ mod track_a_fix_m1 {
                 },
             )
             .unwrap();
-            assert!(t.panels.iter().any(|p| p.id == "panel_3"));
+            assert!(t.panels.iter().any(|p| p.id == "panel_4"));
             apply_recorded(
                 &mut t,
                 &mut history,
                 Command::Sew {
                     a: edge_ref("panel_2", "edge_2", [0.0, 1.0], false),
-                    b: edge_ref("panel_3", "edge_4", [0.0, 1.0], false),
+                    b: edge_ref("panel_4", "edge_4", [0.0, 1.0], false),
                     reverse: true,
                     ease: false,
                 },
@@ -1525,8 +1527,55 @@ mod track_a_fix_m1 {
             )
             .unwrap();
 
+            // Also verify pre-fix2 legacy panel+seam collision (panel_3 already occupied on board
+            // when loaded from a pre-fix2 file) still renames restored panel_3 -> panel_4 and
+            // seam_2 -> seam_3 with all 5 archived settings preserved.
+            {
+                let mut legacy = t.clone();
+                legacy
+                    .panels
+                    .iter_mut()
+                    .find(|p| p.id == "panel_4")
+                    .unwrap()
+                    .id = "panel_3".into();
+                legacy
+                    .seams
+                    .iter_mut()
+                    .find(|s| s.id == "seam_2")
+                    .unwrap()
+                    .b
+                    .panel = "panel_3".into();
+                let legacy_restored =
+                    authoring::apply(&legacy, Command::RestoreArchived { id: aid.clone() })
+                        .unwrap()
+                        .template;
+                assert!(legacy_restored.panels.iter().any(|p| p.id == "panel_4"));
+                assert!(legacy_restored.seams.iter().any(|s| s.id == "seam_3"));
+                assert!(legacy_restored.inactive_seams.contains("seam_3"));
+                assert_eq!(
+                    legacy_restored.seam_folds.get("seam_3"),
+                    Some(&SeamFold {
+                        angle: 55.0,
+                        strength: 2.0
+                    })
+                );
+                assert_eq!(
+                    legacy_restored.seam_tears.get("seam_3"),
+                    Some(&vec![[0.2, 0.4]])
+                );
+                assert_eq!(
+                    legacy_restored.seam_zippers.get("seam_3"),
+                    Some(&SeamZipper {
+                        closed: 0.5,
+                        width_m: 0.009
+                    })
+                );
+                assert_eq!(legacy_restored.seam_strengths.get("seam_3"), Some(&333.0));
+            }
+
             let before_restore = t.clone();
             apply_recorded(&mut t, &mut history, Command::RestoreArchived { id: aid }).unwrap();
+            assert!(t.panels.iter().any(|p| p.id == "panel_3"));
             assert!(t.panels.iter().any(|p| p.id == "panel_4"));
             assert!(t.seams.iter().any(|s| s.id == "seam_3"));
 
@@ -2043,5 +2092,787 @@ mod track_a_fix_m1 {
                 &mut history,
             );
         }
+    }
+}
+
+mod track_a_fix2_archive_ids {
+    use fashioncraft::{
+        authoring::{self, Command, History, SpreadSide, clipboard::PatternClipboard},
+        fcraft,
+        fitting::FittingProject,
+        garment::{
+            dxf_aama::{self, Dialect, ReadOptions, Units, WriteOptions, template::PieceOptions},
+            dxf_import,
+            meshing::MeshingSettings,
+            presets::GarmentKind,
+            seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
+            shapes::{BooleanOp, MirrorAxis, Primitive},
+            shapes2d::{InternalShapeKind, Spiral},
+            svg_import,
+            template::{GarmentTemplate, SeamFold, SeamZipper},
+        },
+        pattern_import,
+    };
+    use glam::{DVec2, DVec3};
+    use std::path::PathBuf;
+
+    fn run(t: &GarmentTemplate, cmd: Command) -> GarmentTemplate {
+        authoring::apply(t, cmd)
+            .unwrap_or_else(|e| panic!("command failed: {e}"))
+            .template
+    }
+
+    fn make_v2_archive_fixture(partner_id: &str) -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let fabric = t.fabrics[0].id.clone();
+        t.panels.clear();
+        t.seams.clear();
+        t.version = 2;
+
+        let rect = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.20, 0.0),
+            DVec2::new(0.20, 0.20),
+            DVec2::new(0.0, 0.20),
+        ];
+        for (i, (id, name)) in [
+            ("P0", "ArchivedHost"),
+            (partner_id, "Partner"),
+            ("P2", "Unrelated"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            t = run(
+                &t,
+                Command::Polygon {
+                    points: rect.clone(),
+                    tangents: vec![DVec2::ZERO; 4],
+                    meshing: MeshingSettings::default(),
+                    fabric: fabric.clone(),
+                    replace: false,
+                },
+            );
+            let p = t.panels.last_mut().unwrap();
+            p.id = id.into();
+            p.name = name.into();
+            p.layout_2d = Some(DVec2::new(i as f64 * 0.40, 0.0));
+            p.placement.translation.x = i as f64 * 0.40;
+        }
+        // Give P2 an open vertical line_1 at x=0.10 and a closed shape_1 at (0.05, 0.10).
+        t = run(
+            &t,
+            Command::InternalLine {
+                panel: "P2".into(),
+                points: vec![DVec2::new(0.10, 0.02), DVec2::new(0.10, 0.18)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        );
+        t = run(
+            &t,
+            Command::InternalShape {
+                panel: "P2".into(),
+                kind: InternalShapeKind::Rectangle,
+                center: DVec2::new(0.05, 0.10),
+                size: DVec2::new(0.05, 0.05),
+                count: 1,
+                interval_m: 0.0,
+                angle_degrees: 0.0,
+            },
+        );
+        t.seams.push(SeamSpec {
+            id: "s_cross".into(),
+            a: BoundaryRef {
+                panel: "P0".into(),
+                side: Side::Top,
+                edge: Some("edge_1".into()),
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            b: BoundaryRef {
+                panel: partner_id.into(),
+                side: Side::Top,
+                edge: Some("edge_1".into()),
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: true,
+            notches: vec![[0.25, 0.25]],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        t.seam_folds.insert(
+            "s_cross".into(),
+            SeamFold {
+                angle: 120.0,
+                strength: 2.0,
+            },
+        );
+        t.seam_zippers.insert(
+            "s_cross".into(),
+            SeamZipper {
+                closed: 0.6,
+                width_m: 0.01,
+            },
+        );
+        t.seam_tears.insert("s_cross".into(), vec![[0.1, 0.3]]);
+        t.seam_strengths.insert("s_cross".into(), 240.0);
+        t.inactive_seams.insert("s_cross".into());
+        t.compile().expect("fixture must compile");
+        t
+    }
+
+    fn assert_orphan_dropped_cleanly(label: &str, t: &GarmentTemplate, forbidden_id: &str) {
+        assert!(
+            !t.panels.iter().any(|p| p.id == forbidden_id),
+            "{label}: forbidden archived partner ID {forbidden_id} must not be reused"
+        );
+        let aid = t.archive[0].id.clone();
+        let restored = run(t, Command::RestoreArchived { id: aid });
+        assert!(
+            !restored
+                .seams
+                .iter()
+                .any(|s| s.id == "s_cross" || s.references().any(|r| r.panel == "P0")),
+            "{label}: orphaned crossing seam must be dropped on restore, got {:?}",
+            restored.seams
+        );
+        assert!(
+            !restored.seam_folds.contains_key("s_cross")
+                && !restored.seam_zippers.contains_key("s_cross")
+                && !restored.seam_tears.contains_key("s_cross")
+                && !restored.seam_strengths.contains_key("s_cross")
+                && !restored.inactive_seams.contains("s_cross"),
+            "{label}: orphaned crossing seam settings must not leak"
+        );
+        restored.compile().expect("restored template must compile");
+    }
+
+    #[test]
+    fn fix2_h11_copy_clone_allocators_skip_archived_partner_id() {
+        let base = make_v2_archive_fixture("panel_1");
+        let clip_p2 = PatternClipboard::capture(&base, &["P2".into()]).unwrap();
+        let archived = run(
+            &base,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        let deleted = run(
+            &archived,
+            Command::RemovePanel {
+                panel: "panel_1".into(),
+            },
+        );
+
+        let h11a = run(&deleted, Command::Duplicate { panel: "P2".into() });
+        assert_orphan_dropped_cleanly("H11a_Duplicate", &h11a, "panel_1");
+
+        let h11b = run(
+            &deleted,
+            Command::Paste {
+                clipboard: clip_p2,
+                center: DVec2::new(1.0, 0.2),
+            },
+        );
+        assert_orphan_dropped_cleanly("H11b_Paste", &h11b, "panel_1");
+
+        let h11c = run(
+            &deleted,
+            Command::Mirror {
+                panel: "P2".into(),
+                axis: MirrorAxis::X,
+                copy_side: Some(1),
+            },
+        );
+        assert_orphan_dropped_cleanly("H11c_MirrorCopy", &h11c, "panel_1");
+
+        let h11d = run(
+            &deleted,
+            Command::LinkedMirror {
+                panel: "P2".into(),
+                axis: MirrorAxis::X,
+            },
+        );
+        assert_orphan_dropped_cleanly("H11d_LinkedMirror", &h11d, "panel_1");
+    }
+
+    #[test]
+    fn fix2_h12_drafting_and_topology_commands_skip_archived_partner_id() {
+        let base = make_v2_archive_fixture("panel_1");
+        let fabric = base.fabrics[0].id.clone();
+        let archived = run(
+            &base,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        let deleted = run(
+            &archived,
+            Command::RemovePanel {
+                panel: "panel_1".into(),
+            },
+        );
+        let rect_0_20 = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.20, 0.0),
+            DVec2::new(0.20, 0.20),
+            DVec2::new(0.0, 0.20),
+        ];
+
+        // H12a: Polygon add
+        let h12a = run(
+            &deleted,
+            Command::Polygon {
+                points: rect_0_20.clone(),
+                tangents: vec![DVec2::ZERO; 4],
+                meshing: MeshingSettings::default(),
+                fabric: fabric.clone(),
+                replace: false,
+            },
+        );
+        assert_orphan_dropped_cleanly("H12a_Polygon", &h12a, "panel_1");
+
+        // H12b: Primitive add
+        let h12b = run(
+            &deleted,
+            Command::Primitive {
+                kind: Primitive::Rectangle,
+                origin: DVec2::new(1.2, 0.0),
+                size: DVec2::splat(0.20),
+                sweep_degrees: 180.0,
+                meshing: MeshingSettings::default(),
+                fabric: fabric.clone(),
+                replace: false,
+            },
+        );
+        assert_orphan_dropped_cleanly("H12b_Primitive", &h12b, "panel_1");
+
+        // H12c: Freehand
+        let h12c = run(
+            &deleted,
+            Command::Freehand {
+                samples: vec![
+                    DVec2::new(1.2, 0.0),
+                    DVec2::new(1.4, 0.0),
+                    DVec2::new(1.4, 0.2),
+                    DVec2::new(1.2, 0.2),
+                    DVec2::new(1.2, 0.0),
+                ],
+                tolerance_m: 0.002,
+                meshing: MeshingSettings::default(),
+                fabric: fabric.clone(),
+            },
+        );
+        assert_orphan_dropped_cleanly("H12c_Freehand", &h12c, "panel_1");
+
+        // H12d: Ruffle
+        let h12d = run(
+            &deleted,
+            Command::Ruffle {
+                panel: "P2".into(),
+                line: "line_1".into(),
+                width: 0.04,
+                ratio: 1.5,
+            },
+        );
+        assert_orphan_dropped_cleanly("H12d_Ruffle", &h12d, "panel_1");
+
+        // H12e: Spiral
+        let h12e = run(
+            &deleted,
+            Command::Spiral {
+                spiral: Spiral {
+                    radius_m: 0.06,
+                    inner_length_m: 0.25,
+                    inner_width_m: 0.03,
+                    outer_width_m: 0.03,
+                    offset_m: 0.06,
+                    clockwise: true,
+                },
+                origin: DVec2::new(1.5, 0.0),
+                meshing: MeshingSettings::default(),
+                fabric: fabric.clone(),
+            },
+        );
+        assert_orphan_dropped_cleanly("H12e_Spiral", &h12e, "panel_1");
+
+        // H12f: CloneShapeAsPanel
+        let h12f = run(
+            &deleted,
+            Command::CloneShapeAsPanel {
+                panel: "P2".into(),
+                line: "shape_1".into(),
+                origin: DVec2::new(1.6, 0.0),
+            },
+        );
+        assert_orphan_dropped_cleanly("H12f_CloneShape", &h12f, "panel_1");
+
+        // H12g: RemovePanels + CutAndSew
+        let del_multi = run(
+            &archived,
+            Command::RemovePanels {
+                panels: vec!["panel_1".into()],
+            },
+        );
+        let h12g = run(
+            &del_multi,
+            Command::CutAndSew {
+                panel: "P2".into(),
+                line: "line_1".into(),
+            },
+        );
+        assert_orphan_dropped_cleanly("H12g_CutAndSew", &h12g, "panel_1");
+
+        // H12h: Polygon replace=true and Primitive replace=true directly after ArchivePanels
+        let h12h_poly = run(
+            &archived,
+            Command::Polygon {
+                points: rect_0_20,
+                tangents: vec![DVec2::ZERO; 4],
+                meshing: MeshingSettings::default(),
+                fabric: fabric.clone(),
+                replace: true,
+            },
+        );
+        assert_orphan_dropped_cleanly("H12h_PolygonReplace", &h12h_poly, "panel_1");
+
+        let h12h_prim = run(
+            &archived,
+            Command::Primitive {
+                kind: Primitive::Rectangle,
+                origin: DVec2::new(0.0, 0.0),
+                size: DVec2::splat(0.20),
+                sweep_degrees: 180.0,
+                meshing: MeshingSettings::default(),
+                fabric: fabric.clone(),
+                replace: true,
+            },
+        );
+        assert_orphan_dropped_cleanly("H12h_PrimitiveReplace", &h12h_prim, "panel_1");
+
+        // H12i: Boolean 2-island split
+        {
+            let mut tb = deleted.clone();
+            // Clear internal lines on P2 so Boolean accepts it.
+            tb.panels
+                .iter_mut()
+                .find(|p| p.id == "P2")
+                .unwrap()
+                .polygon
+                .as_mut()
+                .unwrap()
+                .lines
+                .clear();
+            tb = run(
+                &tb,
+                Command::Primitive {
+                    kind: Primitive::Rectangle,
+                    origin: DVec2::new(0.88, -0.05),
+                    size: DVec2::new(0.04, 0.30),
+                    sweep_degrees: 180.0,
+                    meshing: MeshingSettings::default(),
+                    fabric: fabric.clone(),
+                    replace: false,
+                },
+            );
+            let cutter_id = tb.panels.last().unwrap().id.clone();
+            let h12i = run(
+                &tb,
+                Command::Boolean {
+                    a: "P2".into(),
+                    b: cutter_id,
+                    op: BooleanOp::Difference,
+                    keep_tool: false,
+                },
+            );
+            assert!(h12i.panels.len() >= 2, "H12i must produce 2 islands");
+            assert_orphan_dropped_cleanly("H12i_BooleanSplit", &h12i, "panel_1");
+        }
+
+        // H12j: SlashSpread -> Unfold -> Duplicate
+        {
+            let t1 = run(
+                &deleted,
+                Command::SlashSpread {
+                    panel: "P2".into(),
+                    line: "line_1".into(),
+                    degrees: 15.0,
+                    side: SpreadSide::Right,
+                },
+            );
+            let t2 = run(
+                &t1,
+                Command::Unfold {
+                    panel: "P2".into(),
+                    edge: "edge_4".into(),
+                },
+            );
+            let h12j = run(&t2, Command::Duplicate { panel: "P2".into() });
+            assert_orphan_dropped_cleanly("H12j_SlashUnfoldDup", &h12j, "panel_1");
+        }
+    }
+
+    #[test]
+    fn fix2_h13_importers_skip_archived_partner_ids() {
+        // H13a: Plain ASCII DXF -> must allocate dxf_2, never dxf_1
+        {
+            let base = make_v2_archive_fixture("dxf_1");
+            let archived = run(
+                &base,
+                Command::ArchivePanels {
+                    panels: vec!["P0".into()],
+                },
+            );
+            let deleted = run(
+                &archived,
+                Command::RemovePanel {
+                    panel: "dxf_1".into(),
+                },
+            );
+            let dxf_text = "\
+0\nSECTION\n2\nENTITIES\n\
+0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n\
+10\n0.0\n20\n0.0\n\
+10\n200.0\n20\n0.0\n\
+10\n200.0\n20\n200.0\n\
+10\n0.0\n20\n200.0\n\
+0\nENDSEC\n0\nEOF\n";
+            let dxf = dxf_import::read_ascii(
+                dxf_text,
+                dxf_import::Options {
+                    metres_per_unit: Some(0.001),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fabric = deleted.fabrics[0].id.clone();
+            let prep = pattern_import::prepare(
+                &deleted,
+                &dxf,
+                &[0],
+                &fabric,
+                MeshingSettings::default(),
+                DVec3::new(1.0, 1.5, 0.4),
+            )
+            .unwrap()
+            .template;
+            assert!(
+                prep.panels.iter().any(|p| p.id == "dxf_2"),
+                "H13a must allocate dxf_2, got {:?}",
+                prep.panels.iter().map(|p| &p.id).collect::<Vec<_>>()
+            );
+            assert_orphan_dropped_cleanly("H13a_DxfImport", &prep, "dxf_1");
+        }
+
+        // H13b: SVG -> must allocate svg_2, never svg_1
+        {
+            let base = make_v2_archive_fixture("svg_1");
+            let archived = run(
+                &base,
+                Command::ArchivePanels {
+                    panels: vec!["P0".into()],
+                },
+            );
+            let deleted = run(
+                &archived,
+                Command::RemovePanel {
+                    panel: "svg_1".into(),
+                },
+            );
+            let svg_text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="300mm" height="300mm" viewBox="0 0 300 300"><polygon points="0,0 200,0 200,200 0,200"/></svg>"#;
+            let svg = svg_import::read_svg(svg_text, svg_import::Options::default()).unwrap();
+            let fabric = deleted.fabrics[0].id.clone();
+            let prep = svg_import::prepare(
+                &deleted,
+                &svg,
+                &[0],
+                &fabric,
+                MeshingSettings::default(),
+                DVec3::new(1.0, 1.5, 0.4),
+            )
+            .unwrap()
+            .template;
+            assert!(
+                prep.panels.iter().any(|p| p.id == "svg_2"),
+                "H13b must allocate svg_2, got {:?}",
+                prep.panels.iter().map(|p| &p.id).collect::<Vec<_>>()
+            );
+            assert_orphan_dropped_cleanly("H13b_SvgImport", &prep, "svg_1");
+        }
+
+        // H13c: DXF-AAMA -> must allocate dxf_2, never dxf_1
+        {
+            let base = make_v2_archive_fixture("dxf_1");
+            let mut single = base.clone();
+            single.panels.retain(|p| p.id == "P2");
+            single.seams.clear();
+            single.seam_folds.clear();
+            single.seam_zippers.clear();
+            single.seam_tears.clear();
+            single.seam_strengths.clear();
+            single.inactive_seams.clear();
+            let pieces = dxf_aama::template::pieces(&single, &PieceOptions::default()).unwrap();
+            let bytes = dxf_aama::write(
+                &pieces,
+                &WriteOptions {
+                    dialect: Dialect::Aama,
+                    units: Units::Millimetres,
+                    ..WriteOptions::default()
+                },
+            )
+            .unwrap();
+            let aama_text = String::from_utf8(bytes).unwrap();
+            let aama_file = dxf_aama::read(&aama_text, ReadOptions::default()).unwrap();
+
+            let archived = run(
+                &base,
+                Command::ArchivePanels {
+                    panels: vec!["P0".into()],
+                },
+            );
+            let deleted = run(
+                &archived,
+                Command::RemovePanel {
+                    panel: "dxf_1".into(),
+                },
+            );
+            let fabric = deleted.fabrics[0].id.clone();
+            let prep = dxf_aama::template::prepare(
+                &deleted,
+                &aama_file,
+                &[0],
+                &fabric,
+                MeshingSettings::default(),
+                DVec3::new(1.0, 1.5, 0.4),
+            )
+            .unwrap()
+            .template;
+            assert!(
+                prep.panels.iter().any(|p| p.id == "dxf_2"),
+                "H13c must allocate dxf_2, got {:?}",
+                prep.panels.iter().map(|p| &p.id).collect::<Vec<_>>()
+            );
+            assert_orphan_dropped_cleanly("H13c_DxfAamaImport", &prep, "dxf_1");
+        }
+    }
+
+    #[test]
+    fn fix2_h14_multiple_archives_preserve_own_and_partner_ids() {
+        // H14a: Solo archive ID reservation
+        {
+            let base = make_v2_archive_fixture("panel_1");
+            let a = run(
+                &base,
+                Command::ArchivePanels {
+                    panels: vec!["panel_1".into()],
+                },
+            );
+            let dup = run(&a, Command::Duplicate { panel: "P2".into() });
+            assert!(
+                !dup.panels.iter().any(|p| p.id == "panel_1"),
+                "H14a Duplicate must not steal archived panel_1 ID"
+            );
+            let aid = dup.archive[0].id.clone();
+            let rest = run(&dup, Command::RestoreArchived { id: aid });
+            let partner = rest.panels.iter().find(|p| p.id == "panel_1").unwrap();
+            assert_eq!(partner.name, "Partner");
+        }
+
+        // H14b: Two separate archives sharing crossing seam s_cross
+        {
+            let base = make_v2_archive_fixture("panel_1");
+            let t1 = run(
+                &base,
+                Command::ArchivePanels {
+                    panels: vec!["P0".into()],
+                },
+            );
+            let a0 = t1.archive[0].id.clone();
+            let t2 = run(
+                &t1,
+                Command::ArchivePanels {
+                    panels: vec!["panel_1".into()],
+                },
+            );
+            let a1 = t2.archive[1].id.clone();
+            let dup = run(&t2, Command::Duplicate { panel: "P2".into() });
+            assert!(
+                !dup.panels.iter().any(|p| p.id == "panel_1"),
+                "H14b Duplicate must allocate panel_2, not panel_1"
+            );
+
+            // Order 1: Restore a1 (panel_1) then a0 (P0) -> reconnects to real Partner!
+            let o1 = run(&dup, Command::RestoreArchived { id: a1.clone() });
+            let o1 = run(&o1, Command::RestoreArchived { id: a0.clone() });
+            let s = o1
+                .seams
+                .iter()
+                .find(|s| s.id == "s_cross")
+                .expect("H14b Order 1 must reconnect s_cross to real Partner");
+            let b_panel = o1.panels.iter().find(|p| p.id == s.b.panel).unwrap();
+            assert_eq!(b_panel.name, "Partner");
+
+            // Order 2: Restore a0 (P0) then a1 (panel_1) -> must NEVER sew to Unrelated copy!
+            let o2 = run(&dup, Command::RestoreArchived { id: a0 });
+            let o2 = run(&o2, Command::RestoreArchived { id: a1 });
+            for s in &o2.seams {
+                for r in s.references() {
+                    let p = o2.panels.iter().find(|p| p.id == r.panel).unwrap();
+                    assert_ne!(
+                        p.name, "Unrelated copy",
+                        "H14b Order 2 must never sew P0 to Unrelated copy"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fix2_h15_save_reload_json_fcraft_and_history_undo_redo() {
+        let base = make_v2_archive_fixture("panel_1");
+        let mannequin =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/makehuman/mannequin.obj");
+        let mut proj = FittingProject::basic(GarmentKind::Tshirt, 0, mannequin);
+        proj.template = base.clone();
+
+        let mut history = History::default();
+        let mut snaps = vec![base.clone()];
+        let mut curr = base;
+
+        let apply_step = |curr: &mut GarmentTemplate,
+                          history: &mut History,
+                          snaps: &mut Vec<GarmentTemplate>,
+                          cmd: Command| {
+            let ed = authoring::apply(curr, cmd).unwrap();
+            history.record_named(curr.clone(), "step");
+            *curr = ed.template;
+            snaps.push(curr.clone());
+        };
+        apply_step(
+            &mut curr,
+            &mut history,
+            &mut snaps,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        apply_step(
+            &mut curr,
+            &mut history,
+            &mut snaps,
+            Command::RemovePanel {
+                panel: "panel_1".into(),
+            },
+        );
+
+        // Round-trip via JSON and .fcraft BEFORE Duplicate
+        let json_rt: GarmentTemplate =
+            serde_json::from_str(&serde_json::to_string(&curr).unwrap()).unwrap();
+        let dup_json = run(&json_rt, Command::Duplicate { panel: "P2".into() });
+        assert_orphan_dropped_cleanly("H15_JsonReload", &dup_json, "panel_1");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fc_path = tmp.path().join("archived.fcraft");
+        proj.template = curr.clone();
+        fcraft::save(&proj, &fc_path).unwrap();
+        let loaded = fcraft::open(&fc_path).unwrap().project.template;
+        let dup_fc = run(&loaded, Command::Duplicate { panel: "P2".into() });
+        assert_orphan_dropped_cleanly("H15_FcraftReload", &dup_fc, "panel_1");
+
+        // Continue live history through Duplicate -> RestoreArchived, then full Undo/Redo walk.
+        apply_step(
+            &mut curr,
+            &mut history,
+            &mut snaps,
+            Command::Duplicate { panel: "P2".into() },
+        );
+        assert!(!curr.panels.iter().any(|p| p.id == "panel_1"));
+        let aid = curr.archive[0].id.clone();
+        apply_step(
+            &mut curr,
+            &mut history,
+            &mut snaps,
+            Command::RestoreArchived { id: aid },
+        );
+        assert!(curr.seams.is_empty());
+
+        for expected in snaps.iter().rev().skip(1) {
+            let prev = history.restore(&curr, false).unwrap();
+            curr = prev.template;
+            curr.compile().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&curr).unwrap(),
+                serde_json::to_vec(expected).unwrap()
+            );
+        }
+        for expected in snaps.iter().skip(1) {
+            let next = history.restore(&curr, true).unwrap();
+            curr = next.template;
+            curr.compile().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&curr).unwrap(),
+                serde_json::to_vec(expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h16_pre_fix2_legacy_reused_id_never_traps_archive() {
+        // Construct exact pre-fix2 legacy JSON where panel_1 was deleted and reused by a
+        // 0.35 m x 0.20 m piece while archive[0].seams[0] has active s_cross (allow_ease=false).
+        let mut base = make_v2_archive_fixture("panel_1");
+        base.seams[0].allow_ease = false;
+        base.inactive_seams.clear();
+        let archived = run(
+            &base,
+            Command::ArchivePanels {
+                panels: vec!["P0".into()],
+            },
+        );
+        let mut legacy = run(
+            &archived,
+            Command::RemovePanel {
+                panel: "panel_1".into(),
+            },
+        );
+        let fabric = legacy.fabrics[0].id.clone();
+        legacy = run(
+            &legacy,
+            Command::Primitive {
+                kind: Primitive::Rectangle,
+                origin: DVec2::new(1.2, 0.0),
+                size: DVec2::new(0.35, 0.20),
+                sweep_degrees: 180.0,
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        );
+        // Force the pre-fix2 reused ID "panel_1" onto the newly created incompatible piece.
+        legacy.panels.last_mut().unwrap().id = "panel_1".into();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        let loaded: GarmentTemplate = serde_json::from_str(&legacy_json).unwrap();
+        let aid = loaded.archive[0].id.clone();
+        let restored = authoring::apply(&loaded, Command::RestoreArchived { id: aid })
+            .expect("H16: RestoreArchived must never permanently trap archived pieces")
+            .template;
+        assert!(restored.archive.is_empty());
+        assert!(restored.panels.iter().any(|p| p.id == "P0"));
+        assert!(
+            restored.seams.is_empty(),
+            "H16: incompatible stale crossing seam must be dropped cleanly"
+        );
+        assert!(
+            restored.seam_folds.is_empty()
+                && restored.seam_zippers.is_empty()
+                && restored.seam_tears.is_empty()
+                && restored.seam_strengths.is_empty()
+                && restored.inactive_seams.is_empty(),
+            "H16: dropped seam settings must not leak"
+        );
+        restored.compile().unwrap();
     }
 }
