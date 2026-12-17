@@ -617,8 +617,10 @@ impl PlanarArrangement {
         resolve_exact_immovable_coincidences(&vertices, &mut source_paths)?;
 
         // 4. Bounded deterministic snap-and-split convergence loop (<= MAX_ARRANGE_ITERS passes).
+        let initial_pos: Vec<DVec2> = vertices.iter().map(|v| v.pos).collect();
         let mut converged = false;
         let mut passes_run = 0usize;
+        let mut allow_zero_dist_contour_split = false;
         for pass in 0..MAX_ARRANGE_ITERS {
             passes_run = pass + 1;
             let mut changed = false;
@@ -636,8 +638,10 @@ impl PlanarArrangement {
             // Step 3 & 4: Segment-segment intersections, collinear overlaps, and atomic edge splits.
             if run_step3_intersections_and_collinear(
                 &mut vertices,
+                &initial_pos,
                 &mut source_paths,
                 settings.max_vertices,
+                allow_zero_dist_contour_split,
             )? {
                 changed = true;
             }
@@ -652,6 +656,15 @@ impl PlanarArrangement {
                     break;
                 }
                 if !changed {
+                    // Only if the normal convergence loop stalled on an exact-projection
+                    // (`dist == 0.0`, `perp ~ 1 ULP > 0.0`) touch on a slanted contour edge,
+                    // allow one retry with zero-distance contour splits enabled. Keeping this
+                    // strictly off the normal path preserves bit-identity of every currently
+                    // meshing panel.
+                    if !allow_zero_dist_contour_split && pass + 1 < MAX_ARRANGE_ITERS {
+                        allow_zero_dist_contour_split = true;
+                        continue;
+                    }
                     break;
                 }
             }
@@ -1816,8 +1829,10 @@ fn run_step2_t_junction_snap(
 /// Step 3 & 4: Segment-segment intersections, collinear overlaps, and atomic edge splitting.
 fn run_step3_intersections_and_collinear(
     vertices: &mut Vec<ArrangementVertex>,
+    initial_pos: &[DVec2],
     source_paths: &mut [SourceSegmentChain],
     max_vertices: usize,
+    allow_zero_dist_contour_split: bool,
 ) -> Result<bool, String> {
     let working_edges = build_working_edges(source_paths);
     if working_edges.len() < 2 {
@@ -2446,8 +2461,13 @@ fn run_step3_intersections_and_collinear(
         } else {
             for touch in &interior_touches {
                 // Split any Line edge at `v` without moving `v`, or split an Outer/Hole edge
-                // only when `perp == 0.0` (zero bend, preserving `!snapped` for exact touches).
-                if !touch.e_is_contour || touch.perp == 0.0 {
+                // when `perp == 0.0` (or `dist == 0.0` on the stall-recovery retry, where `v`
+                // already equals its exact floating-point projection `a + d * t` and any tiny
+                // `perp` is irreducible 1-ULP rounding on a slanted segment).
+                if !touch.e_is_contour
+                    || touch.perp == 0.0
+                    || (allow_zero_dist_contour_split && touch.dist == 0.0)
+                {
                     edge_splits
                         .entry(touch.e_idx)
                         .or_default()
@@ -2667,6 +2687,71 @@ fn run_step3_intersections_and_collinear(
                     {
                         vertices[w].pos = ev.pos;
                     }
+                    chosen_v = Some(w);
+                }
+            }
+
+            // 2c. For a Line-Line crossing, if one of the two crossing segments ends in a
+            //     degree-1 movable free end `w` that originally sat at exact zero gap
+            //     (`<= EXACT_COINCIDENCE_M`) on the opposing segment before an earlier snap
+            //     shifted that opposing segment slightly past `w`, pull `w` onto `ev.pos`
+            //     rather than splitting off a sub-micron dangling stub that creates a degenerate
+            //     CDT triangle. Restricted strictly to `!i_is_contour && !j_is_contour` and to
+            //     originally exact-touching free ends so intentional overshoots and exterior
+            //     stubs remain completely unchanged.
+            if chosen_v.is_none() && !i_is_contour && !j_is_contour {
+                let mut best_free: Option<(f64, RepKey, usize)> = None;
+                for (w, other_u, other_v) in [
+                    (e_i.u, e_j.u, e_j.v),
+                    (e_i.v, e_j.u, e_j.v),
+                    (e_j.u, e_i.u, e_i.v),
+                    (e_j.v, e_i.u, e_i.v),
+                ] {
+                    if w >= adj.len()
+                        || w >= initial_pos.len()
+                        || other_u >= initial_pos.len()
+                        || other_v >= initial_pos.len()
+                        || adj[w].len() != 1
+                        || !vertices[w].is_free_end
+                        || !vertices[w].is_movable_anchor()
+                        || !(vertices[other_u].snapped || vertices[other_v].snapped)
+                        || moved_in_pass.contains(&w)
+                        || vertex_remap.contains_key(&w)
+                        || remap_targets.contains(&w)
+                        || split_vertices_in_pass.contains(&w)
+                        || !can_bind_geometry(w, vertices)
+                    {
+                        continue;
+                    }
+                    if point_segment_distance(
+                        initial_pos[w],
+                        initial_pos[other_u],
+                        initial_pos[other_v],
+                    ) > EXACT_COINCIDENCE_M
+                    {
+                        continue;
+                    }
+                    let d = ev.pos.distance(vertices[w].pos);
+                    if d > EPS_SNAP_M {
+                        continue;
+                    }
+                    if !move_preserves_polyline_simplicity(source_paths, vertices, w, ev.pos) {
+                        continue;
+                    }
+                    let key = vertices[w].rep_key();
+                    let better = match best_free {
+                        None => true,
+                        Some((bd, bk, _)) => d.total_cmp(&bd).then_with(|| key.cmp(&bk)).is_lt(),
+                    };
+                    if better {
+                        best_free = Some((d, key, w));
+                    }
+                }
+                if let Some((_, _, w)) = best_free {
+                    vertices[w].pos = ev.pos;
+                    vertices[w].snapped = true;
+                    moved_in_pass.insert(w);
+                    split_vertices_in_pass.insert(w);
                     chosen_v = Some(w);
                 }
             }

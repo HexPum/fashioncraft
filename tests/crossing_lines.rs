@@ -7534,6 +7534,180 @@ fn fix4_scale_panel_fit_pieces_remove_point_and_random_outline_edits() {
     );
 }
 
+#[test]
+fn lows2_seed_26795_and_seed_23309() {
+    use fashioncraft::authoring::{self, Command};
+    use fashioncraft::garment::{
+        meshing::MeshingSettings, polygon::PolygonPattern, template::GarmentTemplate,
+    };
+    use serde_json::Value;
+
+    let load_panel = |json: &str| -> (GarmentTemplate, String) {
+        let mut v: Value = serde_json::from_str(json).unwrap();
+        let panel_id = v
+            .as_object_mut()
+            .unwrap()
+            .remove("panel")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        v.as_object_mut()
+            .unwrap()
+            .insert("subdivisions".into(), serde_json::json!(0));
+        let poly: PolygonPattern = serde_json::from_value(v).unwrap();
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        t.panels.clear();
+        t.seams.clear();
+        let fabric = t.fabrics[0].id.clone();
+        t = authoring::apply(
+            &t,
+            Command::Polygon {
+                points: poly.points.clone(),
+                tangents: vec![],
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0].id = panel_id.clone();
+        t.panels[0].polygon = Some(poly);
+        (t, panel_id)
+    };
+
+    // 1. Seed 26795: CutAndExtend on s1 splits curved edge_1; re-flattening leaves s2's unattached
+    //    interior point s2[1] 4.67 um outside edge_1_2 while s2[0] and s2[2] sit at dist == 0.0
+    //    (with 1-ULP perp > 0.0) on slanted edge_1_2. Arrangement must converge via the stall-
+    //    recovery zero-distance contour split and refuse clearly naming 's2' (not non-convergence).
+    let j1 = r#"{"panel": "panel_1", "points": [[0.3130447851550735, 0.21877770629692037], [0.18320593291972903, 0.2976089609930118], [0.0, 0.2806175249287305], [0.02648394257400352, 0.011441146321237994], [0.08349380926237873, 0.009009003855789842], [0.29466651649891784, 0.0]], "edges": ["edge_1", "edge_2", "edge_3", "edge_4", "edge_4_2", "edge_5"], "curves": {"edge_1": [[0.2707223081711585, 0.24565564044687366], [0.2265770984111414, 0.27245826704354476]]}, "holes": [], "lines": [{"id": "s0", "points": [[0.20083441185732043, 0.13758966754189966], [0.08149130759720428, 0.27980325432315933]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}, {"id": "s1", "points": [[0.08349380926237873, 0.009009003855789842], [0.17617873739596596, 0.19160377365522768], [0.23654586694508417, 0.2652237861995393]], "tangents": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]}, {"id": "s2", "points": [[0.23104375467887317, 0.2693323500172867], [0.23111708450405896, 0.2692901507481646], [0.23118880320846483, 0.2692452679116392]], "tangents": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]}, {"id": "offset_1", "points": [[0.007003208980541422, 0.2812670376150354], [0.03358084516758065, 0.011138379814778093]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}]}"#;
+    let (t1, id1) = load_panel(j1);
+    t1.compile().expect("Seed 26795 compiles before edit");
+    let err1 = authoring::apply(
+        &t1,
+        Command::CutAndExtend {
+            panel: id1.clone(),
+            line: "s1".into(),
+            at_start: false,
+            edge: "edge_1".into(),
+            at_m: 0.08940155070353281,
+        },
+    )
+    .err()
+    .expect("Seed 26795 CutAndExtend must refuse because s2[1] lies outside re-flattened edge_1_2");
+    assert!(
+        err1.contains("The internal line must stay inside the fabric") && err1.contains("'s2'"),
+        "expected clear refusal naming 's2', got: {err1}"
+    );
+    let err1_split = authoring::apply(
+        &t1,
+        Command::SplitBoundary {
+            panel: id1.clone(),
+            edge: "edge_1".into(),
+            at_m: 0.08940155070353281,
+        },
+    )
+    .err()
+    .expect("Seed 26795 SplitBoundary alone must refuse naming 's2'");
+    assert!(
+        err1_split.contains("The internal line must stay inside the fabric")
+            && err1_split.contains("'s2'"),
+        "expected clear SplitBoundary refusal naming 's2', got: {err1_split}"
+    );
+    // Without s2, the exact same CutAndExtend succeeds cleanly and passes OGC.
+    let mut t1_nos2 = t1.clone();
+    t1_nos2.panels[0]
+        .polygon
+        .as_mut()
+        .unwrap()
+        .lines
+        .retain(|l| l.id != "s2");
+    let ed1_ok = authoring::apply(
+        &t1_nos2,
+        Command::CutAndExtend {
+            panel: id1,
+            line: "s1".into(),
+            at_start: false,
+            edge: "edge_1".into(),
+            at_m: 0.08940155070353281,
+        },
+    )
+    .expect("Seed 26795 CutAndExtend without s2 must succeed");
+    let x1: Vec<glam::DVec3> = ed1_ok
+        .garment
+        .mesh
+        .uv
+        .iter()
+        .map(|u| glam::DVec3::new(u.x, u.y, 0.0))
+        .collect();
+    let tris1: Vec<[usize; 3]> = ed1_ok
+        .garment
+        .mesh
+        .triangles
+        .iter()
+        .map(|t| t.vertices)
+        .collect();
+    OgcWorld::new(&x1, tris1, x1.len(), std::iter::empty::<[usize; 2]>())
+        .expect("Seed 26795 without s2 passes OgcWorld::new");
+
+    // 2. Seed 23309: ExtendLine on s2 lands exact zero-gap on s1 (23.85 deg); Step 2 snaps s1[1]
+    //    0.624 um onto hole rim h1..h2, shifting s1 by 0.23 um across s2[1]. Phase 3C Step 2c
+    //    re-attaches originally exact-touching free end s2[1] onto the moved s1 instead of leaving
+    //    a 0.575 um dangling stub, so ExtendLine succeeds, passes OGC, and is invariant to reload
+    //    and line order/reversal.
+    let j2 = r#"{"panel": "panel_1", "points": [[0.35577556046094605, 0.19869300704562726], [0.2186556413409177, 0.29464575880136556], [0.0417568512767519, 0.29430588859468193], [0.0, 0.10188378442003407], [0.09380367796757587, 0.0], [0.26344945215202115, 0.07739492024422724]], "edges": ["edge_1", "edge_2", "edge_3", "edge_4", "edge_5", "edge_6"], "curves": {}, "holes": [{"points": [[0.15024019719970208, 0.14915389318432268], [0.15024019719970208, 0.1731538931843227], [0.1742401971997021, 0.1731538931843227], [0.1742401971997021, 0.14915389318432268]], "edges": ["h0", "h1", "h2", "h3"]}], "lines": [{"id": "s0", "points": [[0.09380367796757587, 0.0], [0.32415701769413885, 0.22081879449103795]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}, {"id": "s1", "points": [[0.35577556046094605, 0.19869300704562726], [0.16557890989268625, 0.17315451713939198]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}, {"id": "s2", "points": [[0.05119398416656823, 0.04628002815546437], [0.2553561885337908, 0.17136813593805897]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}, {"id": "offset_1", "points": [[0.224944097331702, 0.059828205838160245], [0.33937603607182854, 0.2101689436033475]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}, {"id": "offset_2", "points": [[0.1864387425113831, 0.0422614914320936], [0.32297651168271097, 0.22164488016106773]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}]}"#;
+    let (t2, id2) = load_panel(j2);
+    t2.compile().expect("Seed 23309 compiles before edit");
+    let ed2 = authoring::apply(
+        &t2,
+        Command::ExtendLine {
+            panel: id2,
+            line: "s2".into(),
+            at_start: false,
+        },
+    )
+    .expect("Seed 23309 ExtendLine on s2 must succeed");
+    assert!(!ed2.garment.junction_vertices.is_empty());
+    let x2: Vec<glam::DVec3> = ed2
+        .garment
+        .mesh
+        .uv
+        .iter()
+        .map(|u| glam::DVec3::new(u.x, u.y, 0.0))
+        .collect();
+    let tris2: Vec<[usize; 3]> = ed2
+        .garment
+        .mesh
+        .triangles
+        .iter()
+        .map(|t| t.vertices)
+        .collect();
+    OgcWorld::new(&x2, tris2, x2.len(), std::iter::empty::<[usize; 2]>())
+        .expect("Seed 23309 extended mesh passes OgcWorld::new");
+    let re2: GarmentTemplate =
+        serde_json::from_str(&serde_json::to_string(&ed2.template).unwrap()).unwrap();
+    assert_eq!(re2.compile().unwrap().mesh.uv, ed2.garment.mesh.uv);
+    // Line-order and reversal invariance on the extended panel.
+    let mut rev_t = ed2.template.clone();
+    {
+        let lines = &mut rev_t.panels[0].polygon.as_mut().unwrap().lines;
+        lines.reverse();
+        for l in lines.iter_mut() {
+            l.points.reverse();
+            l.tangents.reverse();
+        }
+    }
+    let rev_g = rev_t
+        .compile()
+        .expect("Seed 23309 compiles under line order/direction reversal");
+    assert_eq!(
+        rev_g.mesh.uv, ed2.garment.mesh.uv,
+        "Seed 23309 must stay bit-identical under line order and direction reversal"
+    );
+}
+
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;
 

@@ -1,5 +1,18 @@
 # Repository handoff
 
+## v0.2.9 crossing lines, B4 lows 2: stall-recovery `dist == 0.0` contour split & snapped-target free-end re-attachment (`t3/v029-crossing-lines`) — 16 December 2026
+
+Implemented one commit on `t3/v029-crossing-lines` on top of `68d7bb0` (base `v029-base` `71da698`), addressing both Mac 40,000-sequence lows (`brief-v029-b4-lows2.md`) while keeping every currently meshing panel bit-identical:
+
+- **Seed 26795 (`CutAndExtend` on `s1`, `edge_1` -> `"Arrangement failed to converge to a planar graph"`):**
+  - Root cause: After `edge_1` split and re-flattened, `s2[0]` and `s2[2]` sat bit-for-bit at their exact floating-point projections (`dist == 0.0`) onto slanted `edge_1_2` while carrying irreducible `1-ULP` perpendicular residuals (`perp ~ 1e-17 m > 0.0`). In `PlanarArrangement` Phase 3B, `can_project_v` required `top.dist > 0.0` while the `else` branch required `!touch.e_is_contour || touch.perp == 0.0`, so neither branch split `edge_1_2`, causing `verify_zero_crossings` to stall on `unsplit_touch`.
+  - Fix (`src/garment/planar_arrangement.rs`): Added a stall-recovery retry (`allow_zero_dist_contour_split = true`, triggered strictly when `!changed && !verify_zero_crossings`) that enables `touch.dist == 0.0` contour splits in Phase 3B without touching the normal path of any already-converging panel. Seed 26795 now converges and returns the clear named refusal `"The internal line must stay inside the fabric ('s2')"` (reflecting `s2[1]` lying `4.67 µm` outside re-flattened `edge_1_2`).
+- **Seed 23309 (`ExtendLine` on `s2` -> `"Degenerate polygon triangle near 's1', 's2'"`):**
+  - Root cause: `ExtendLine` placed `s2[1]` at exact zero gap (`<= 1e-12 m`) on `s1` (`23.85°` angle). In `PlanarArrangement` Pass 1 Step 2, `s1`'s other end (`s1[1]`, `0.624 µm` from hole rim `h1..h2`) snapped onto `h1..h2`, rotating `s1` by `0.23 µm` across `s2[1]` and turning the exact T-junction into a `0.575 µm` dangling stub in Phase 3C that produced a `<= 1e-14 m²` CDT triangle. Note: `format_degenerate_triangle_error` already emitted `"Degenerate polygon triangle near 's1', 's2'"` on `68d7bb0`; added a defensive `!name.is_empty()` guard in `src/garment/meshing.rs` so empty names can never appear.
+  - Fix (`src/garment/planar_arrangement.rs`): Added Phase 3C Step 2c (strictly for `!i_is_contour && !j_is_contour` Line-Line crossings when `chosen_v.is_none()`): if one crossing segment ends in a degree-1 movable free end `w` that originally sat `<= EXACT_COINCIDENCE_M` on the opposing segment before an earlier snap moved that segment (`vertices[other_u].snapped || vertices[other_v].snapped`), pull `w` onto `ev.pos` instead of creating a sub-micron stub. Seed 23309 now succeeds, passes `OgcWorld::new`, and is bit-identical under JSON reload and line-order/direction reversal.
+- **Tests & documentation (`tests/crossing_lines.rs`, `docs/meshing.md`, `docs/handoff.md`):**
+  - Added `lows2_seed_26795_and_seed_23309` in `tests/crossing_lines.rs` covering both exact brief panels, `OgcWorld::new`, JSON reload bit-identity, and line-order/direction invariance. Zero existing tests modified.
+
 ## v0.2.9 crossing lines, B4 correction 4: `ScalePanel`/`FitPieces` curved-edge re-attachment & named line refusals (`t3/v029-crossing-lines`) — 16 December 2026
 
 Implemented one commit on `t3/v029-crossing-lines` on top of `486c6b8` (base `v029-base` `71da698`), preserving serialized formats, `71da698` bit-identity on all `52` golden fixtures and `94` garments (`91` repository + `3` saved `71da698` gapped-line documents), and zero `catch_unwind` in production code:

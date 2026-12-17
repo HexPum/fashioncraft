@@ -497,7 +497,7 @@ pub(crate) fn format_degenerate_triangle_error<'a>(
 ) -> String {
     let mut names: BTreeSet<&'a str> = BTreeSet::new();
     for (name, chain) in named_chains {
-        if chain.iter().any(|v| verts.contains(v)) {
+        if !name.is_empty() && chain.iter().any(|v| verts.contains(v)) {
             names.insert(name);
         }
     }
