@@ -2699,4 +2699,2304 @@ mod step3_multilayer_weld {
             assert_eq!(res, baseline, "mixed trial {trial} diverged");
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Track A Fix (B1 + H01..H08 + H16): shifted cycles, A/B side-swap invariance,
+    // 3/4/5-layer start/middle/near-end stacks, inactive seams, zippers, and
+    // 6-component bit-identity preservation of old garments & working stacks.
+    // -------------------------------------------------------------------------
+
+    fn template_v1(panels: Vec<Panel>, seams: Vec<SeamSpec>) -> GarmentTemplate {
+        let mut t = base_v2_template();
+        t.version = 1;
+        t.panels = panels;
+        t.seams = seams;
+        t
+    }
+
+    fn flip_seam_sides(spec: &SeamSpec) -> SeamSpec {
+        let mut s = spec.clone();
+        std::mem::swap(&mut s.a, &mut s.b);
+        std::mem::swap(&mut s.a_tail, &mut s.b_tail);
+        if !s.reverse_b {
+            for n in &mut s.notches {
+                n.swap(0, 1);
+            }
+        } else {
+            s.notches = s
+                .notches
+                .iter()
+                .rev()
+                .map(|&[na, nb]| [1.0 - nb, 1.0 - na])
+                .collect();
+        }
+        s
+    }
+
+    fn canonical_weld_pairs(
+        garment: &CompiledGarment,
+        pairs: &[fashioncraft::garment::seam::StitchGuide],
+    ) -> Vec<((String, i64, i64), (String, i64, i64))> {
+        let point_key = |p: [(usize, f64); 2]| -> (String, i64, i64) {
+            let pid = garment.panels[piece_of_vertex(garment, p[0].0)].id.clone();
+            let uv = garment.mesh.uv[p[0].0] * p[0].1 + garment.mesh.uv[p[1].0] * p[1].1;
+            (
+                pid,
+                (uv.x * 1e12).round() as i64,
+                (uv.y * 1e12).round() as i64,
+            )
+        };
+        let mut out: Vec<_> = pairs
+            .iter()
+            .map(|&[a, b]| {
+                let pa = point_key(a);
+                let pb = point_key(b);
+                if pa <= pb { (pa, pb) } else { (pb, pa) }
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn canonical_exclusions(garment: &CompiledGarment) -> Vec<((String, usize), (String, usize))> {
+        let vert_key = |v: usize| -> (String, usize) {
+            let k = piece_of_vertex(garment, v);
+            (
+                garment.panels[k].id.clone(),
+                v - garment.panels[k].vertices.start,
+            )
+        };
+        let mut out: Vec<_> = garment
+            .contact_exclusions()
+            .map(|[a, b]| {
+                let ka = vert_key(a);
+                let kb = vert_key(b);
+                if ka <= kb { (ka, kb) } else { (kb, ka) }
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn assert_welded_eq_tol(
+        tag: &str,
+        a: &Welded,
+        b: &Welded,
+        x_a: &[DVec3],
+        x_b: &[DVec3],
+        tol: f64,
+    ) {
+        assert_eq!(a.vertices, b.vertices, "{tag}: w.vertices mismatch");
+        assert_eq!(a.added.len(), b.added.len(), "{tag}: w.added.len mismatch");
+        for (i, (aa, bb)) in a.added.iter().zip(&b.added).enumerate() {
+            assert_eq!(aa.edge, bb.edge, "{tag}: w.added[{i}].edge mismatch");
+            assert!(
+                (aa.t - bb.t).abs() <= tol,
+                "{tag}: w.added[{i}].t mismatch: {} vs {} (diff {:.3e})",
+                aa.t,
+                bb.t,
+                (aa.t - bb.t).abs()
+            );
+        }
+        assert_eq!(a.triangles, b.triangles, "{tag}: w.triangles mismatch");
+        assert_eq!(
+            a.piece_added, b.piece_added,
+            "{tag}: w.piece_added mismatch"
+        );
+        assert_eq!(a.group, b.group, "{tag}: w.group mismatch");
+        assert_eq!(a.groups, b.groups, "{tag}: w.groups mismatch");
+        assert_eq!(a.flipped, b.flipped, "{tag}: w.flipped mismatch");
+        let pos_a = a.positions(x_a);
+        let pos_b = b.positions(x_b);
+        assert_eq!(pos_a.len(), pos_b.len(), "{tag}: w.positions len mismatch");
+        for (i, (pa, pb)) in pos_a.iter().zip(&pos_b).enumerate() {
+            assert!(
+                pa.distance(*pb) <= tol,
+                "{tag}: w.positions[{i}] mismatch: {pa:?} vs {pb:?}"
+            );
+        }
+    }
+
+    fn assert_welded_eq_bits(tag: &str, a: &Welded, b: &Welded, x_a: &[DVec3], x_b: &[DVec3]) {
+        assert_eq!(a.vertices, b.vertices, "{tag}: w.vertices mismatch");
+        assert_eq!(a.added.len(), b.added.len(), "{tag}: w.added.len mismatch");
+        for (i, (aa, bb)) in a.added.iter().zip(&b.added).enumerate() {
+            assert_eq!(aa.edge, bb.edge, "{tag}: w.added[{i}].edge mismatch");
+            assert_eq!(
+                aa.t.to_bits(),
+                bb.t.to_bits(),
+                "{tag}: w.added[{i}].t bits mismatch"
+            );
+        }
+        assert_eq!(a.triangles, b.triangles, "{tag}: w.triangles mismatch");
+        assert_eq!(
+            a.piece_added, b.piece_added,
+            "{tag}: w.piece_added mismatch"
+        );
+        assert_eq!(a.group, b.group, "{tag}: w.group mismatch");
+        assert_eq!(a.groups, b.groups, "{tag}: w.groups mismatch");
+        assert_eq!(a.flipped, b.flipped, "{tag}: w.flipped mismatch");
+        let pos_a = a.positions(x_a);
+        let pos_b = b.positions(x_b);
+        assert_eq!(pos_a.len(), pos_b.len(), "{tag}: w.positions len mismatch");
+        for (i, (pa, pb)) in pos_a.iter().zip(&pos_b).enumerate() {
+            assert_eq!(
+                [pa.x.to_bits(), pa.y.to_bits(), pa.z.to_bits()],
+                [pb.x.to_bits(), pb.y.to_bits(), pb.z.to_bits()],
+                "{tag}: w.positions[{i}] bits mismatch"
+            );
+        }
+    }
+
+    fn assert_compiled_and_welded_bit_identical(
+        tag: &str,
+        t_a: &GarmentTemplate,
+        g_a: &CompiledGarment,
+        t_b: &GarmentTemplate,
+        g_b: &CompiledGarment,
+    ) {
+        // 1. Meshes
+        assert_eq!(g_a.mesh.uv.len(), g_b.mesh.uv.len(), "{tag}: uv len");
+        for (i, (u, v)) in g_a.mesh.uv.iter().zip(&g_b.mesh.uv).enumerate() {
+            assert_eq!(
+                [u.x.to_bits(), u.y.to_bits()],
+                [v.x.to_bits(), v.y.to_bits()],
+                "{tag}: uv[{i}]"
+            );
+        }
+        assert_eq!(
+            g_a.mesh.triangles.len(),
+            g_b.mesh.triangles.len(),
+            "{tag}: tri len"
+        );
+        for (i, (ta, tb)) in g_a
+            .mesh
+            .triangles
+            .iter()
+            .zip(&g_b.mesh.triangles)
+            .enumerate()
+        {
+            assert_eq!(ta.vertices, tb.vertices, "{tag}: tri[{i}].vertices");
+            assert_eq!(ta.material, tb.material, "{tag}: tri[{i}].material");
+            assert_eq!(ta.area.to_bits(), tb.area.to_bits(), "{tag}: tri[{i}].area");
+            for c in 0..3 {
+                assert_eq!(
+                    [ta.rest[c].x.to_bits(), ta.rest[c].y.to_bits()],
+                    [tb.rest[c].x.to_bits(), tb.rest[c].y.to_bits()],
+                    "{tag}: tri[{i}].rest[{c}]"
+                );
+            }
+            for c in 0..4 {
+                assert_eq!(
+                    ta.inv_dm.to_cols_array()[c].to_bits(),
+                    tb.inv_dm.to_cols_array()[c].to_bits(),
+                    "{tag}: tri[{i}].inv_dm[{c}]"
+                );
+            }
+        }
+        assert_eq!(
+            g_a.mesh.hinges.len(),
+            g_b.mesh.hinges.len(),
+            "{tag}: hinge len"
+        );
+        for (i, (ha, hb)) in g_a.mesh.hinges.iter().zip(&g_b.mesh.hinges).enumerate() {
+            assert_eq!(ha.vertices, hb.vertices, "{tag}: hinge[{i}].vertices");
+            assert_eq!(ha.material, hb.material, "{tag}: hinge[{i}].material");
+            assert_eq!(
+                ha.weight.to_bits(),
+                hb.weight.to_bits(),
+                "{tag}: hinge[{i}].weight"
+            );
+            assert_eq!(
+                [ha.across.x.to_bits(), ha.across.y.to_bits()],
+                [hb.across.x.to_bits(), hb.across.y.to_bits()],
+                "{tag}: hinge[{i}].across"
+            );
+            assert_eq!(
+                ha.rest_angle.to_bits(),
+                hb.rest_angle.to_bits(),
+                "{tag}: hinge[{i}].rest_angle"
+            );
+        }
+        assert_eq!(
+            g_a.mesh.masses.len(),
+            g_b.mesh.masses.len(),
+            "{tag}: masses len"
+        );
+        for (i, (ma, mb)) in g_a.mesh.masses.iter().zip(&g_b.mesh.masses).enumerate() {
+            assert_eq!(ma.to_bits(), mb.to_bits(), "{tag}: mass[{i}]");
+        }
+        assert_eq!(g_a.panels.len(), g_b.panels.len(), "{tag}: panels len");
+        for (pa, pb) in g_a.panels.iter().zip(&g_b.panels) {
+            assert_eq!(pa.id, pb.id, "{tag}: panel id");
+            assert_eq!(pa.vertices, pb.vertices, "{tag}: panel vertices");
+            assert_eq!(pa.triangles, pb.triangles, "{tag}: panel triangles");
+        }
+        for (label, xa, xb) in [
+            ("x", &g_a.initial_state.x, &g_b.initial_state.x),
+            ("v", &g_a.initial_state.v, &g_b.initial_state.v),
+        ] {
+            assert_eq!(xa.len(), xb.len(), "{tag}: initial_state.{label} len");
+            for (i, (pa, pb)) in xa.iter().zip(xb).enumerate() {
+                assert_eq!(
+                    [pa.x.to_bits(), pa.y.to_bits(), pa.z.to_bits()],
+                    [pb.x.to_bits(), pb.y.to_bits(), pb.z.to_bits()],
+                    "{tag}: initial_state.{label}[{i}]"
+                );
+            }
+        }
+        // 2 & 3. Seams + weld_pairs
+        assert_eq!(g_a.seams.len(), g_b.seams.len(), "{tag}: seams len");
+        let point_bits = |p: &fashioncraft::garment::seam::StitchPoint| -> Vec<(usize, u64)> {
+            p.terms.iter().map(|&(v, w)| (v, w.to_bits())).collect()
+        };
+        let guide_bits = |g: &fashioncraft::garment::seam::StitchGuide| {
+            [
+                [
+                    (g[0][0].0, g[0][0].1.to_bits()),
+                    (g[0][1].0, g[0][1].1.to_bits()),
+                ],
+                [
+                    (g[1][0].0, g[1][0].1.to_bits()),
+                    (g[1][1].0, g[1][1].1.to_bits()),
+                ],
+            ]
+        };
+        for (sa, sb) in g_a.seams.iter().zip(&g_b.seams) {
+            assert_eq!(sa.id, sb.id, "{tag}: seam id");
+            assert_eq!(
+                sa.stiffness.to_bits(),
+                sb.stiffness.to_bits(),
+                "{tag}: seam {} stiffness",
+                sa.id
+            );
+            assert_eq!(
+                sa.samples.len(),
+                sb.samples.len(),
+                "{tag}: seam {} samples len",
+                sa.id
+            );
+            for (i, (xa, xb)) in sa.samples.iter().zip(&sb.samples).enumerate() {
+                assert_eq!(
+                    xa.weight_m.to_bits(),
+                    xb.weight_m.to_bits(),
+                    "{tag}: seam {} sample[{i}].weight_m",
+                    sa.id
+                );
+                assert_eq!(
+                    [xa.span[0].to_bits(), xa.span[1].to_bits()],
+                    [xb.span[0].to_bits(), xb.span[1].to_bits()],
+                    "{tag}: seam {} sample[{i}].span",
+                    sa.id
+                );
+                assert_eq!(
+                    point_bits(&xa.point),
+                    point_bits(&xb.point),
+                    "{tag}: seam {} sample[{i}].terms",
+                    sa.id
+                );
+            }
+            assert_eq!(
+                sa.pairs.iter().map(guide_bits).collect::<Vec<_>>(),
+                sb.pairs.iter().map(guide_bits).collect::<Vec<_>>(),
+                "{tag}: seam {} pairs",
+                sa.id
+            );
+            assert_eq!(
+                sa.probes.iter().map(point_bits).collect::<Vec<_>>(),
+                sb.probes.iter().map(point_bits).collect::<Vec<_>>(),
+                "{tag}: seam {} probes",
+                sa.id
+            );
+            assert_eq!(
+                sa.guides.iter().map(guide_bits).collect::<Vec<_>>(),
+                sb.guides.iter().map(guide_bits).collect::<Vec<_>>(),
+                "{tag}: seam {} guides",
+                sa.id
+            );
+            assert_eq!(
+                sa.torn.iter().map(point_bits).collect::<Vec<_>>(),
+                sb.torn.iter().map(point_bits).collect::<Vec<_>>(),
+                "{tag}: seam {} torn",
+                sa.id
+            );
+            assert_eq!(
+                sa.weld_pairs.is_some(),
+                sb.weld_pairs.is_some(),
+                "{tag}: seam {} weld_pairs Option variant",
+                sa.id
+            );
+            assert_eq!(
+                sa.weld_pairs().iter().map(guide_bits).collect::<Vec<_>>(),
+                sb.weld_pairs().iter().map(guide_bits).collect::<Vec<_>>(),
+                "{tag}: seam {} weld_pairs",
+                sa.id
+            );
+        }
+        // 4. junction_vertices
+        assert_eq!(
+            g_a.junction_vertices, g_b.junction_vertices,
+            "{tag}: junction_vertices"
+        );
+        // 5. contact_exclusions
+        assert_eq!(
+            g_a.extra_seam_exclusions, g_b.extra_seam_exclusions,
+            "{tag}: extra_seam_exclusions"
+        );
+        assert_eq!(
+            g_a.contact_exclusions().collect::<Vec<_>>(),
+            g_b.contact_exclusions().collect::<Vec<_>>(),
+            "{tag}: contact_exclusions"
+        );
+        // 6. weld output
+        let kept_a = vec![true; g_a.panels.len()];
+        let kept_b = vec![true; g_b.panels.len()];
+        let tris_a = front_triangles(t_a, g_a);
+        let tris_b = front_triangles(t_b, g_b);
+        let w_a = weld(g_a, &tris_a, &kept_a);
+        let w_b = weld(g_b, &tris_b, &kept_b);
+        assert_welded_eq_bits(tag, &w_a, &w_b, &g_a.initial_state.x, &g_b.initial_state.x);
+    }
+
+    fn b1_reproducer_template(shift_um: u32) -> GarmentTemplate {
+        let delta = (shift_um as f64 * 1e-6) / 0.10;
+        let json = format!(
+            r#"{{
+  "format": "fashioncraft-template",
+  "version": 1,
+  "name": "B1 shifted cycle weld non-manifold reproducer ({shift_um} um)",
+  "fabrics": [
+    {{
+      "id": "woven-demo",
+      "name": "Uncalibrated woven reference",
+      "properties": {{
+        "warp": 350.0, "weft": 180.0, "shear": 45.0,
+        "compression_ratio": 0.15, "compression_transition": 0.005,
+        "bend_warp": 0.00008, "bend_weft": 0.00004,
+        "density": 0.2, "thickness": 0.001
+      }}
+    }}
+  ],
+  "panels": [
+    {{
+      "id": "H", "name": "H",
+      "pattern": {{ "width": 0.1, "height": 0.1, "nx": 1, "ny": 1 }},
+      "fabric": "woven-demo", "grain_degrees": 0.0,
+      "placement": {{ "translation": [0.0, 1.2, 0.0], "rotation_degrees": [0.0, 0.0, 0.0] }},
+      "pins": []
+    }},
+    {{
+      "id": "A", "name": "A",
+      "pattern": {{ "width": 0.1, "height": 0.1, "nx": 1, "ny": 1 }},
+      "fabric": "woven-demo", "grain_degrees": 0.0,
+      "placement": {{ "translation": [0.0, 1.2, 0.005], "rotation_degrees": [0.0, 0.0, 0.0] }},
+      "pins": []
+    }},
+    {{
+      "id": "B", "name": "B",
+      "pattern": {{ "width": 0.1, "height": 0.1, "nx": 1, "ny": 1 }},
+      "fabric": "woven-demo", "grain_degrees": 0.0,
+      "placement": {{ "translation": [0.0, 1.2, 0.010], "rotation_degrees": [0.0, 0.0, 0.0] }},
+      "pins": []
+    }},
+    {{
+      "id": "T", "name": "T",
+      "pattern": {{ "width": 0.1, "height": 0.05, "nx": 1, "ny": 1 }},
+      "fabric": "woven-demo", "grain_degrees": 0.0,
+      "placement": {{ "translation": [0.0, 1.2, 0.015], "rotation_degrees": [0.0, 0.0, 0.0] }},
+      "pins": []
+    }}
+  ],
+  "seams": [
+    {{
+      "id": "s_ha",
+      "a": {{ "panel": "H", "side": "right", "range": [0.0, 1.0] }},
+      "b": {{ "panel": "A", "side": "right", "range": [0.0, 1.0] }},
+      "reverse_b": false, "notches": [], "stiffness": 1000.0, "allow_ease": false
+    }},
+    {{
+      "id": "s_ab",
+      "a": {{ "panel": "A", "side": "right", "range": [0.0, 1.0] }},
+      "b": {{ "panel": "B", "side": "right", "range": [0.0, 1.0] }},
+      "reverse_b": false, "notches": [], "stiffness": 1000.0, "allow_ease": false
+    }},
+    {{
+      "id": "s_bh",
+      "a": {{ "panel": "B", "side": "right", "range": [0.0, {b_hi:.17}] }},
+      "b": {{ "panel": "H", "side": "right", "range": [{h_lo:.17}, 1.0] }},
+      "reverse_b": false, "notches": [], "stiffness": 1000.0, "allow_ease": false
+    }},
+    {{
+      "id": "s_bt",
+      "a": {{ "panel": "B", "side": "right", "range": [0.0, 0.5] }},
+      "b": {{ "panel": "T", "side": "right", "range": [0.0, 1.0] }},
+      "reverse_b": false, "notches": [], "stiffness": 1000.0, "allow_ease": false
+    }}
+  ]
+}}"#,
+            b_hi = 1.0 - delta,
+            h_lo = delta,
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn all_perms(n: usize) -> Vec<Vec<usize>> {
+        fn rec(cur: &mut Vec<usize>, used: &mut [bool], out: &mut Vec<Vec<usize>>) {
+            if cur.len() == used.len() {
+                out.push(cur.clone());
+                return;
+            }
+            for i in 0..used.len() {
+                if !used[i] {
+                    used[i] = true;
+                    cur.push(i);
+                    rec(cur, used, out);
+                    cur.pop();
+                    used[i] = false;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        rec(&mut Vec::new(), &mut vec![false; n], &mut out);
+        out
+    }
+
+    #[test]
+    fn hostile_afix_h01_shifted_cycle_all_side_panel_seam_orders_and_shifts() {
+        let perms4 = all_perms(4);
+        assert_eq!(perms4.len(), 24);
+
+        for shift_um in [1u32, 4, 9, 10, 11, 100] {
+            let base = b1_reproducer_template(shift_um);
+            let expect_valid = shift_um <= 10;
+
+            let check_variant = |tag: &str, t: &GarmentTemplate| {
+                let audit = fashioncraft::garment::seam::audit::report(t).unwrap();
+                if expect_valid {
+                    let g = t
+                        .compile()
+                        .unwrap_or_else(|e| panic!("{tag}: compile failed: {e}"));
+                    assert!(audit.valid, "{tag}: audit should be valid");
+                    let cycle_warnings: Vec<_> = audit
+                        .warnings
+                        .iter()
+                        .filter(|w| w.code == "redundant_seam_cycle")
+                        .collect();
+                    assert_eq!(
+                        cycle_warnings.len(),
+                        1,
+                        "{tag}: expected 1 redundant_seam_cycle audit warning, got {:?}",
+                        audit.warnings
+                    );
+                    assert_eq!(
+                        g.warnings.len(),
+                        1,
+                        "{tag}: expected 1 compiled warning, got {:?}",
+                        g.warnings
+                    );
+                    for s in &g.seams {
+                        assert_eq!(
+                            s.weld_pairs,
+                            Some(vec![]),
+                            "{tag}: seam {} must have empty weld_pairs on >=3-layer shifted cycle",
+                            s.id
+                        );
+                    }
+                    let tris = front_triangles(t, &g);
+                    let all = vec![true; g.panels.len()];
+                    let w = weld(&g, &tris, &all);
+                    assert_welded_2_manifold(tag, t, &g, &all, &w);
+                    let none = Welded::none(&g, &tris);
+                    assert_welded_eq_bits(tag, &w, &none, &g.initial_state.x, &g.initial_state.x);
+                    Some(canonical_exclusions(&g))
+                } else {
+                    let err = t
+                        .compile()
+                        .err()
+                        .unwrap_or_else(|| panic!("{tag}: shift {shift_um} um must be rejected"));
+                    if shift_um == 11 {
+                        assert!(
+                            err.contains("unbounded refinement")
+                                || err.contains("shifts a boundary onto itself"),
+                            "{tag}: unexpected 11 um error: {err}"
+                        );
+                    } else {
+                        assert!(
+                            err.contains("shifts a boundary onto itself"),
+                            "{tag}: unexpected 100 um error: {err}"
+                        );
+                    }
+                    assert!(!audit.valid, "{tag}: audit must be invalid");
+                    assert!(
+                        audit
+                            .seams
+                            .iter()
+                            .flat_map(|s| &s.errors)
+                            .any(|e| e.code == "overlapping_ownership"),
+                        "{tag}: expected overlapping_ownership audit error"
+                    );
+                    None
+                }
+            };
+
+            let baseline_excl = check_variant(&format!("h01_{shift_um}um_base"), &base);
+
+            // All 24 panel orders x all 16 side-order masks (384 runs).
+            for (pi, p_perm) in perms4.iter().enumerate() {
+                for mask in 0..16usize {
+                    let mut t = base.clone();
+                    t.panels = p_perm.iter().map(|&i| base.panels[i].clone()).collect();
+                    t.seams = base
+                        .seams
+                        .iter()
+                        .enumerate()
+                        .map(|(si, s)| {
+                            if (mask >> si) & 1 != 0 {
+                                flip_seam_sides(s)
+                            } else {
+                                s.clone()
+                            }
+                        })
+                        .collect();
+                    let excl = check_variant(&format!("h01_{shift_um}um_p{pi}_m{mask}"), &t);
+                    assert_eq!(
+                        excl, baseline_excl,
+                        "h01_{shift_um}um_p{pi}_m{mask}: exclusions"
+                    );
+                }
+            }
+
+            // All 24 seam orders x all 16 side-order masks (384 runs).
+            for (si, s_perm) in perms4.iter().enumerate() {
+                for mask in 0..16usize {
+                    let mut t = base.clone();
+                    t.seams = s_perm
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &idx)| {
+                            let s = &base.seams[idx];
+                            if (mask >> k) & 1 != 0 {
+                                flip_seam_sides(s)
+                            } else {
+                                s.clone()
+                            }
+                        })
+                        .collect();
+                    let excl = check_variant(&format!("h01_{shift_um}um_s{si}_m{mask}"), &t);
+                    assert_eq!(
+                        excl, baseline_excl,
+                        "h01_{shift_um}um_s{si}_m{mask}: exclusions"
+                    );
+                }
+            }
+
+            // All 24 x 24 (panel_order, seam_order) pairs at canonical (mask 0) and all-flipped (mask 15).
+            for (pi, p_perm) in perms4.iter().enumerate() {
+                for (si, s_perm) in perms4.iter().enumerate() {
+                    for mask in [0usize, 15] {
+                        let mut t = base.clone();
+                        t.panels = p_perm.iter().map(|&i| base.panels[i].clone()).collect();
+                        t.seams = s_perm
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &idx)| {
+                                let s = &base.seams[idx];
+                                if (mask >> k) & 1 != 0 {
+                                    flip_seam_sides(s)
+                                } else {
+                                    s.clone()
+                                }
+                            })
+                            .collect();
+                        let excl =
+                            check_variant(&format!("h01_{shift_um}um_p{pi}_s{si}_m{mask}"), &t);
+                        assert_eq!(
+                            excl, baseline_excl,
+                            "h01_{shift_um}um_p{pi}_s{si}_m{mask}: exclusions"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_afix_h02_nonmatching_coprime_and_1m_1um_snap_boundary() {
+        // H02a: coprime nonmatching meshes ny = [2, 3, 5] + off-vertex cut bt = 0.27
+        let mut h02a = b1_reproducer_template(4);
+        h02a.panels[0].pattern.ny = 2;
+        h02a.panels[1].pattern.ny = 3;
+        h02a.panels[2].pattern.ny = 5;
+        h02a.panels[3].pattern.height = 0.027;
+        h02a.panels[3].pattern.ny = 2;
+        h02a.seams[3].a.range = [0.0, 0.27];
+
+        // H02b: 1.00 m panels with 1 um shift (delta = 1e-6 == weld::SNAP)
+        let mut h02b = b1_reproducer_template(4);
+        for p in &mut h02b.panels[..3] {
+            p.pattern.height = 1.0;
+        }
+        h02b.panels[3].pattern.height = 0.5;
+        h02b.seams[2].a.range = [0.0, 0.999999];
+        h02b.seams[2].b.range = [0.000001, 1.0];
+
+        for (label, base) in [("h02a", h02a), ("h02b", h02b)] {
+            for mask in 0..16usize {
+                let mut t = base.clone();
+                for (si, s) in t.seams.iter_mut().enumerate() {
+                    if (mask >> si) & 1 != 0 {
+                        *s = flip_seam_sides(s);
+                    }
+                }
+                let g = t
+                    .compile()
+                    .unwrap_or_else(|e| panic!("{label}_m{mask}: compile failed: {e}"));
+                assert!(
+                    fashioncraft::garment::seam::audit::report(&t)
+                        .unwrap()
+                        .valid,
+                    "{label}_m{mask}: audit invalid"
+                );
+                for s in &g.seams {
+                    assert!(
+                        s.weld_pairs().is_empty(),
+                        "{label}_m{mask}: {} must have empty weld_pairs",
+                        s.id
+                    );
+                }
+                let tris = front_triangles(&t, &g);
+                let all = vec![true; g.panels.len()];
+                let w = weld(&g, &tris, &all);
+                assert_welded_2_manifold(&format!("{label}_m{mask}"), &t, &g, &all, &w);
+                assert!(
+                    w.added.is_empty(),
+                    "{label}_m{mask}: expected no added vertices"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_afix_h03_hybrid_partial_shifted_cycle_with_reverse_b() {
+        let base = template_v1(
+            vec![
+                rect_panel("H", 0.10, 0.20, 1, 4, DVec3::new(0.0, 1.2, 0.0)),
+                rect_panel("A", 0.10, 0.20, 1, 4, DVec3::new(0.0, 1.2, 0.005)),
+                rect_panel("B", 0.10, 0.10, 1, 3, DVec3::new(0.0, 1.2, 0.010)),
+                rect_panel("T", 0.10, 0.05, 1, 2, DVec3::new(0.0, 1.2, 0.015)),
+            ],
+            vec![
+                make_seam(
+                    "s_ha",
+                    side_ref("H", Side::Right, [0.0, 1.0]),
+                    side_ref("A", Side::Left, [0.0, 1.0]),
+                    true,
+                    false,
+                ),
+                make_seam(
+                    "s_ab",
+                    side_ref("A", Side::Left, [0.25, 0.75]),
+                    side_ref("B", Side::Right, [0.0, 1.0]),
+                    false,
+                    false,
+                ),
+                make_seam(
+                    "s_bh",
+                    side_ref("B", Side::Right, [0.0, 0.99996]),
+                    side_ref("H", Side::Right, [0.25, 0.74998]),
+                    true,
+                    false,
+                ),
+                make_seam(
+                    "s_bt",
+                    side_ref("B", Side::Right, [0.0, 0.5]),
+                    side_ref("T", Side::Right, [0.0, 1.0]),
+                    false,
+                    false,
+                ),
+            ],
+        );
+        let mut baseline_ha_pairs = None;
+        for mask in 0..16usize {
+            let mut t = base.clone();
+            for (si, s) in t.seams.iter_mut().enumerate() {
+                if (mask >> si) & 1 != 0 {
+                    *s = flip_seam_sides(s);
+                }
+            }
+            let g = t
+                .compile()
+                .unwrap_or_else(|e| panic!("h03_m{mask}: compile failed: {e}"));
+            assert!(
+                fashioncraft::garment::seam::audit::report(&t)
+                    .unwrap()
+                    .valid,
+                "h03_m{mask}: audit invalid"
+            );
+            for s in &g.seams {
+                if s.id == "s_ha" {
+                    assert!(
+                        !s.weld_pairs().is_empty(),
+                        "h03_m{mask}: s_ha must weld 2-layer ends"
+                    );
+                    let canon = canonical_weld_pairs(&g, s.weld_pairs());
+                    // Verify zero pairs strictly inside H.Right (0.25, 0.75) => y in (0.05, 0.15).
+                    for (pa, pb) in &canon {
+                        for (pid, _x, y_pm) in [pa, pb] {
+                            if pid == "H" {
+                                let frac = (*y_pm as f64 * 1e-12) / 0.20;
+                                assert!(
+                                    frac <= 0.25 + 1e-9 || frac >= 0.75 - 1e-9,
+                                    "h03_m{mask}: s_ha weld_pair leaked into (0.25, 0.75) at frac={frac}"
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ref expected) = baseline_ha_pairs {
+                        assert_eq!(
+                            &canon, expected,
+                            "h03_m{mask}: s_ha weld_pairs not invariant"
+                        );
+                    } else {
+                        baseline_ha_pairs = Some(canon);
+                    }
+                } else {
+                    assert!(
+                        s.weld_pairs().is_empty(),
+                        "h03_m{mask}: {} must have empty weld_pairs",
+                        s.id
+                    );
+                }
+            }
+            let tris = front_triangles(&t, &g);
+            let all = vec![true; g.panels.len()];
+            let w = weld(&g, &tris, &all);
+            assert_welded_2_manifold(&format!("h03_m{mask}"), &t, &g, &all, &w);
+            let uses = edge_uses(&w, 0..g.panels.len());
+            // Both 2-layer ends of H.Right ([0, 0.25] and [0.75, 1.0]) must be completely welded to A.Left.
+            // Note: Side::Left runs bottom-to-top ((0, height) -> (0, 0)).
+            assert_stretch_completely_welded(
+                &format!("h03_m{mask}_lo"),
+                &g,
+                &w,
+                &uses,
+                0,
+                DVec2::new(0.10, 0.0),
+                DVec2::new(0.10, 0.20),
+                0.0,
+                0.25,
+                1,
+                DVec2::new(0.0, 0.20),
+                DVec2::new(0.0, 0.0),
+                1.0,
+                0.75,
+            );
+            assert_stretch_completely_welded(
+                &format!("h03_m{mask}_hi"),
+                &g,
+                &w,
+                &uses,
+                0,
+                DVec2::new(0.10, 0.0),
+                DVec2::new(0.10, 0.20),
+                0.75,
+                1.0,
+                1,
+                DVec2::new(0.0, 0.20),
+                DVec2::new(0.0, 0.0),
+                0.25,
+                0.0,
+            );
+            assert_eq!(
+                w.flipped[0], w.flipped[1],
+                "h03_m{mask}: H.Right (top->bottom) reversed against A.Left (bottom->top) runs opposite in UV, so front faces match"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_afix_h04_mn_chain_joint_in_shifted_cycle() {
+        let base_full = template_v1(
+            vec![
+                rect_panel("H1", 0.10, 0.05, 1, 1, DVec3::new(0.0, 1.2, 0.0)),
+                rect_panel("H2", 0.10, 0.05, 1, 1, DVec3::new(0.0, 1.2, 0.001)),
+                rect_panel("A", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.006)),
+                rect_panel("B", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.011)),
+                rect_panel("T", 0.10, 0.03, 1, 1, DVec3::new(0.0, 1.2, 0.016)),
+            ],
+            vec![
+                SeamSpec {
+                    id: "s_ha".into(),
+                    a: side_ref("H1", Side::Right, [0.0, 1.0]),
+                    a_tail: vec![side_ref("H2", Side::Right, [0.0, 1.0])],
+                    b: side_ref("A", Side::Right, [0.0, 1.0]),
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: 1000.0,
+                    allow_ease: false,
+                },
+                make_seam(
+                    "s_ab",
+                    side_ref("A", Side::Right, [0.0, 1.0]),
+                    side_ref("B", Side::Right, [0.0, 1.0]),
+                    false,
+                    false,
+                ),
+                SeamSpec {
+                    id: "s_bh".into(),
+                    a: side_ref("B", Side::Right, [0.0, 0.99996]),
+                    a_tail: vec![],
+                    b: side_ref("H1", Side::Right, [0.00008, 1.0]),
+                    b_tail: vec![side_ref("H2", Side::Right, [0.0, 1.0])],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: 1000.0,
+                    allow_ease: false,
+                },
+                make_seam(
+                    "s_bt",
+                    side_ref("B", Side::Right, [0.20, 0.50]),
+                    side_ref("T", Side::Right, [0.0, 1.0]),
+                    false,
+                    false,
+                ),
+            ],
+        );
+
+        for mask in 0..16usize {
+            let mut t = base_full.clone();
+            for (si, s) in t.seams.iter_mut().enumerate() {
+                if (mask >> si) & 1 != 0 {
+                    *s = flip_seam_sides(s);
+                }
+            }
+            let g = t.compile().unwrap();
+            for s in &g.seams {
+                assert!(
+                    s.weld_pairs().is_empty(),
+                    "h04_full_m{mask}: {} must have empty weld_pairs",
+                    s.id
+                );
+            }
+            let tris = front_triangles(&t, &g);
+            let all = vec![true; g.panels.len()];
+            let w = weld(&g, &tris, &all);
+            assert_welded_2_manifold(&format!("h04_full_m{mask}"), &t, &g, &all, &w);
+            assert!(w.added.is_empty());
+        }
+
+        // Hybrid variant: s_ab and s_bh cover only H1 ([0, 0.5]), leaving H2 ([0.5, 1.0]) 2-layer.
+        let mut base_hybrid = base_full.clone();
+        base_hybrid.panels[3].pattern.height = 0.05; // B: 0.05 m
+        base_hybrid.seams[1] = make_seam(
+            "s_ab",
+            side_ref("A", Side::Right, [0.0, 0.5]),
+            side_ref("B", Side::Right, [0.0, 1.0]),
+            false,
+            false,
+        );
+        base_hybrid.seams[2] = make_seam(
+            "s_bh",
+            side_ref("B", Side::Right, [0.0, 0.99992]),
+            side_ref("H1", Side::Right, [0.00008, 1.0]),
+            false,
+            false,
+        );
+        base_hybrid.seams[3] = make_seam(
+            "s_bt",
+            side_ref("B", Side::Right, [0.40, 1.0]),
+            side_ref("T", Side::Right, [0.0, 1.0]),
+            false,
+            false,
+        );
+        for mask in 0..16usize {
+            let mut t = base_hybrid.clone();
+            for (si, s) in t.seams.iter_mut().enumerate() {
+                if (mask >> si) & 1 != 0 {
+                    *s = flip_seam_sides(s);
+                }
+            }
+            let g = t.compile().unwrap();
+            let tris = front_triangles(&t, &g);
+            let all = vec![true; g.panels.len()];
+            let w = weld(&g, &tris, &all);
+            assert_welded_2_manifold(&format!("h04_hybrid_m{mask}"), &t, &g, &all, &w);
+            let uses = edge_uses(&w, 0..g.panels.len());
+            // H2.Right welds 100% to A.Right[0.5, 1.0].
+            assert_stretch_completely_welded(
+                &format!("h04_hybrid_m{mask}_h2"),
+                &g,
+                &w,
+                &uses,
+                1,
+                DVec2::new(0.10, 0.0),
+                DVec2::new(0.10, 0.05),
+                0.0,
+                1.0,
+                2,
+                DVec2::new(0.10, 0.0),
+                DVec2::new(0.10, 0.10),
+                0.5,
+                1.0,
+            );
+            // H1 must share zero welded groups with A, B, H2, or T.
+            let g_h1 = panel_group_set(&w, 0);
+            for other in 1..5 {
+                let g_o = panel_group_set(&w, other);
+                assert!(
+                    g_h1.is_disjoint(&g_o),
+                    "h04_hybrid_m{mask}: H1 pinched onto panel {}",
+                    g.panels[other].id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_afix_h05_shifted_cycle_stacks_3_4_5_layers_start_mid_end() {
+        let ranges = [
+            ("start", [0.0, 0.25]),
+            ("middle", [0.35, 0.65]),
+            ("near_end", [0.72, 0.96]),
+        ];
+
+        for (rname, range) in ranges {
+            let cut_h = (range[1] - range[0]) * 0.10;
+
+            // 1a. Literal H05 3-layer stack: s_ha [0,1], s_bh B[0.00004,1] <-> H[0,0.99996],
+            //     s_ab [range]. Note: on H.Right[0.99996, 1.0] (4 um at the end), neither s_bh
+            //     nor s_ab is present, so [0.99996, 1.0] is genuinely a 2-layer stretch on s_ha
+            //     while [0.0, 0.99996] (including all cycle-stop slivers at `range`) is 3-layer.
+            let t3_literal = template_v1(
+                vec![
+                    rect_panel("H", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.0)),
+                    rect_panel("A", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.005)),
+                    rect_panel("B", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.010)),
+                ],
+                vec![
+                    make_seam(
+                        "s_ha",
+                        side_ref("H", Side::Right, [0.0, 1.0]),
+                        side_ref("A", Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_bh",
+                        side_ref("B", Side::Right, [0.00004, 1.0]),
+                        side_ref("H", Side::Right, [0.0, 0.99996]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_ab",
+                        side_ref("A", Side::Right, range),
+                        side_ref("B", Side::Right, range),
+                        false,
+                        false,
+                    ),
+                ],
+            );
+            {
+                let mut baseline_ha = None;
+                for mask in 0..8usize {
+                    let mut t = t3_literal.clone();
+                    for (si, s) in t.seams.iter_mut().enumerate() {
+                        if (mask >> si) & 1 != 0 {
+                            *s = flip_seam_sides(s);
+                        }
+                    }
+                    let g = t.compile().unwrap();
+                    let tag = format!("h05_3layer_literal_{rname}_m{mask}");
+                    assert!(
+                        fashioncraft::garment::seam::audit::report(&t)
+                            .unwrap()
+                            .valid,
+                        "{tag}: audit invalid"
+                    );
+                    for s in &g.seams {
+                        if s.id == "s_ha" {
+                            let canon = canonical_weld_pairs(&g, s.weld_pairs());
+                            // Every welded pair on s_ha must lie strictly on the genuine 2-layer
+                            // overhang [0.99996, 1.0], NEVER inside the 3-layer [0.0, 0.99996).
+                            for (pa, pb) in &canon {
+                                for (_, _, y_pm) in [pa, pb] {
+                                    let frac = (*y_pm as f64 * 1e-12) / 0.10;
+                                    assert!(
+                                        frac >= 0.99996 - 1e-9,
+                                        "{tag}: s_ha weld_pair leaked into 3-layer stretch at frac={frac}"
+                                    );
+                                }
+                            }
+                            if let Some(ref exp) = baseline_ha {
+                                assert_eq!(
+                                    &canon, exp,
+                                    "{tag}: s_ha weld_pairs not side-swap invariant"
+                                );
+                            } else {
+                                baseline_ha = Some(canon);
+                            }
+                        } else {
+                            assert!(
+                                s.weld_pairs().is_empty(),
+                                "{tag}: {} must have empty weld_pairs",
+                                s.id
+                            );
+                        }
+                    }
+                    let tris = front_triangles(&t, &g);
+                    let all = vec![true; g.panels.len()];
+                    let w = weld(&g, &tris, &all);
+                    assert_welded_2_manifold(&tag, &t, &g, &all, &w);
+                }
+            }
+
+            // 1b. Full-coverage 3-layer shifted cycle (every point on [0.0, 0.99996] is 3-layer):
+            let t3 = template_v1(
+                vec![
+                    rect_panel("H", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.0)),
+                    rect_panel("A", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.005)),
+                    rect_panel("B", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.010)),
+                ],
+                vec![
+                    make_seam(
+                        "s_ha",
+                        side_ref("H", Side::Right, [0.0, 0.99996]),
+                        side_ref("A", Side::Right, [0.0, 0.99996]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_bh",
+                        side_ref("B", Side::Right, [0.00004, 1.0]),
+                        side_ref("H", Side::Right, [0.0, 0.99996]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_ab",
+                        side_ref("A", Side::Right, range),
+                        side_ref("B", Side::Right, range),
+                        false,
+                        false,
+                    ),
+                ],
+            );
+
+            // 2. 4-layer stack (H, A, B, T)
+            let t4 = template_v1(
+                vec![
+                    rect_panel("H", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.0)),
+                    rect_panel("A", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.005)),
+                    rect_panel("B", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.010)),
+                    rect_panel("T", 0.10, cut_h, 1, 1, DVec3::new(0.0, 1.2, 0.015)),
+                ],
+                vec![
+                    make_seam(
+                        "s_ha",
+                        side_ref("H", Side::Right, [0.0, 1.0]),
+                        side_ref("A", Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_ab",
+                        side_ref("A", Side::Right, [0.0, 1.0]),
+                        side_ref("B", Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_bh",
+                        side_ref("B", Side::Right, [0.0, 0.99996]),
+                        side_ref("H", Side::Right, [0.00004, 1.0]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_bt",
+                        side_ref("B", Side::Right, range),
+                        side_ref("T", Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ),
+                ],
+            );
+
+            // 3a. 5-layer stack (3-cycle + C + T)
+            let mut t5_star = t4.clone();
+            t5_star.panels.insert(
+                3,
+                rect_panel("C", 0.10, 0.10, 1, 1, DVec3::new(0.0, 1.2, 0.012)),
+            );
+            t5_star.seams.insert(
+                3,
+                make_seam(
+                    "s_bc",
+                    side_ref("B", Side::Right, [0.0, 1.0]),
+                    side_ref("C", Side::Right, [0.0, 1.0]),
+                    false,
+                    false,
+                ),
+            );
+
+            // 3b. 5-layer 4-cycle (H-A-B-C-H + B-T)
+            let t5_4cyc = template_v1(
+                t5_star.panels.clone(),
+                vec![
+                    make_seam(
+                        "s_ha",
+                        side_ref("H", Side::Right, [0.0, 1.0]),
+                        side_ref("A", Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_ab",
+                        side_ref("A", Side::Right, [0.0, 1.0]),
+                        side_ref("B", Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_bc",
+                        side_ref("B", Side::Right, [0.0, 1.0]),
+                        side_ref("C", Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_ch",
+                        side_ref("C", Side::Right, [0.0, 0.99996]),
+                        side_ref("H", Side::Right, [0.00004, 1.0]),
+                        false,
+                        false,
+                    ),
+                    make_seam(
+                        "s_bt",
+                        side_ref("B", Side::Right, range),
+                        side_ref("T", Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ),
+                ],
+            );
+
+            for (kind, base) in [
+                ("3layer", t3),
+                ("4layer", t4),
+                ("5layer_star", t5_star),
+                ("5layer_4cyc", t5_4cyc),
+            ] {
+                let s_count = base.seams.len();
+                let p_count = base.panels.len();
+                for mask in 0..(1usize << s_count) {
+                    let mut t = base.clone();
+                    for (si, s) in t.seams.iter_mut().enumerate() {
+                        if (mask >> si) & 1 != 0 {
+                            *s = flip_seam_sides(s);
+                        }
+                    }
+                    let g = t.compile().unwrap();
+                    assert!(
+                        fashioncraft::garment::seam::audit::report(&t)
+                            .unwrap()
+                            .valid,
+                        "h05_{kind}_{rname}_m{mask}: audit invalid"
+                    );
+                    let tag = format!("h05_{kind}_{rname}_m{mask}");
+                    for s in &g.seams {
+                        assert!(
+                            s.weld_pairs().is_empty(),
+                            "{tag}: seam {} had {} weld_pairs: {:?}",
+                            s.id,
+                            s.weld_pairs().len(),
+                            s.weld_pairs()
+                        );
+                    }
+                    let tris = front_triangles(&t, &g);
+                    let all = vec![true; g.panels.len()];
+                    let w = weld(&g, &tris, &all);
+                    assert_welded_2_manifold(&tag, &t, &g, &all, &w);
+                    let none = Welded::none(&g, &tris);
+                    assert_welded_eq_bits(&tag, &w, &none, &g.initial_state.x, &g.initial_state.x);
+                }
+                // Cyclic panel & seam rotations
+                for rot in 1..p_count.max(s_count) {
+                    let mut t = base.clone();
+                    t.panels.rotate_left(rot % p_count);
+                    t.seams.rotate_left(rot % s_count);
+                    let g = t.compile().unwrap();
+                    for s in &g.seams {
+                        assert!(
+                            s.weld_pairs().is_empty(),
+                            "h05_{kind}_{rname}_rot{rot}: {} non-empty",
+                            s.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn h06_acyclic_stack(k_extra: usize, range: [f64; 2]) -> GarmentTemplate {
+        let [lo, hi] = range;
+        let cut_h = 0.20 * (hi - lo);
+        let mut panels = vec![
+            rect_panel("H", 0.15, 0.20, 2, 5, DVec3::new(0.0, 1.2, 0.0)),
+            rect_panel("L1", 0.15, 0.20, 2, 7, DVec3::new(0.0, 1.2, -0.005)),
+        ];
+        let mut seams = vec![make_seam(
+            "s_base",
+            side_ref("H", Side::Right, [0.0, 1.0]),
+            side_ref("L1", Side::Left, [0.0, 1.0]),
+            true,
+            false,
+        )];
+        for m in 1..=k_extra {
+            let pid = format!("P_{m}");
+            panels.push(rect_panel(
+                &pid,
+                0.15,
+                cut_h,
+                2,
+                3 + m,
+                DVec3::new(0.0, 1.2, 0.005 * (m as f64 + 1.0)),
+            ));
+            seams.push(make_seam(
+                &format!("s_extra_{m}"),
+                side_ref("H", Side::Right, [lo, hi]),
+                side_ref(&pid, Side::Left, [0.0, 1.0]),
+                true,
+                false,
+            ));
+        }
+        template_v1(panels, seams)
+    }
+
+    #[test]
+    fn hostile_afix_h06_acyclic_nonmatching_3_4_5_layer_stacks_start_mid_end() {
+        use fashioncraft::{
+            body_comfort,
+            garment::sdf_arrange::{ArrangeOptions, separate_for_ogc},
+            vbd::VbdSolver,
+        };
+        use std::sync::Arc;
+        let far_avatar = SurfaceMesh {
+            vertices: vec![
+                DVec3::new(10.0, 0.0, 0.0),
+                DVec3::new(10.1, 0.0, 0.0),
+                DVec3::new(10.0, 0.1, 0.0),
+            ],
+            triangles: vec![[0, 1, 2]],
+        };
+        let ranges = [
+            ("start", [0.0, 0.25]),
+            ("middle", [0.35, 0.65]),
+            ("near_end", [0.72, 0.96]),
+        ];
+        for k_extra in 1..=3usize {
+            for (rname, range) in ranges {
+                let [lo, hi] = range;
+                let base = h06_acyclic_stack(k_extra, range);
+                let s_count = base.seams.len();
+                for mask in 0..(1usize << s_count) {
+                    let mut t = base.clone();
+                    for (si, s) in t.seams.iter_mut().enumerate() {
+                        if (mask >> si) & 1 != 0 {
+                            *s = flip_seam_sides(s);
+                        }
+                    }
+                    let tag = format!("h06_L{}_{rname}_m{mask}", 2 + k_extra);
+                    let g = t.compile().unwrap();
+                    let tris = front_triangles(&t, &g);
+                    let all = vec![true; g.panels.len()];
+                    let w = weld(&g, &tris, &all);
+                    assert_welded_2_manifold(&tag, &t, &g, &all, &w);
+                    let uses = edge_uses(&w, 0..g.panels.len());
+                    for s in &g.seams {
+                        if s.id != "s_base" {
+                            assert!(
+                                s.weld_pairs().is_empty(),
+                                "{tag}: {} must stay unwelded",
+                                s.id
+                            );
+                        }
+                    }
+                    // Verify 2-layer complement of [lo, hi] is 100% welded.
+                    if lo > 0.0 {
+                        assert_stretch_completely_welded(
+                            &format!("{tag}_lo"),
+                            &g,
+                            &w,
+                            &uses,
+                            0,
+                            DVec2::new(0.15, 0.0),
+                            DVec2::new(0.15, 0.20),
+                            0.0,
+                            lo,
+                            1,
+                            DVec2::new(0.0, 0.20),
+                            DVec2::new(0.0, 0.0),
+                            1.0,
+                            1.0 - lo,
+                        );
+                    }
+                    if hi < 1.0 {
+                        assert_stretch_completely_welded(
+                            &format!("{tag}_hi"),
+                            &g,
+                            &w,
+                            &uses,
+                            0,
+                            DVec2::new(0.15, 0.0),
+                            DVec2::new(0.15, 0.20),
+                            hi,
+                            1.0,
+                            1,
+                            DVec2::new(0.0, 0.20),
+                            DVec2::new(0.0, 0.0),
+                            1.0 - hi,
+                            0.0,
+                        );
+                    }
+                    // Check P_1..P_K are completely unwelded and unflipped.
+                    for m in 0..k_extra {
+                        let p_idx = 2 + m;
+                        assert!(!w.flipped[p_idx], "{tag}: P_{} must stay unflipped", m + 1);
+                        let gp = panel_group_set(&w, p_idx);
+                        for other in 0..g.panels.len() {
+                            if other != p_idx {
+                                assert!(
+                                    gp.is_disjoint(&panel_group_set(&w, other)),
+                                    "{tag}: P_{} merged into panel {}",
+                                    m + 1,
+                                    g.panels[other].id
+                                );
+                            }
+                        }
+                    }
+                    // On mask 0, verify OGC exclusions locality, no same-panel triangle edges,
+                    // and 3-consumer acceptance (VbdSolver, ExcludedPairs, body_comfort).
+                    if mask == 0 {
+                        let tri_edges: BTreeSet<[usize; 2]> = g
+                            .mesh
+                            .triangles
+                            .iter()
+                            .flat_map(|tr| {
+                                let [a, b, c] = tr.vertices;
+                                [
+                                    [a.min(b), a.max(b)],
+                                    [b.min(c), b.max(c)],
+                                    [a.min(c), a.max(c)],
+                                ]
+                            })
+                            .collect();
+                        let excl: Vec<[usize; 2]> = g.contact_exclusions().collect();
+                        for &[u, v] in &excl {
+                            assert!(
+                                !tri_edges.contains(&[u.min(v), u.max(v)]),
+                                "{tag}: exclusion [{u}, {v}] is a same-panel triangle edge"
+                            );
+                        }
+                        // Every pair among {L1, P_1..P_K} must have transitive exclusions on [lo, hi],
+                        // and L1 vertices outside [lo, hi] (with 1-ring margin of L1's 1/7 step)
+                        // must never be excluded against any P_m.
+                        let l1_step = 1.0 / 7.0;
+                        for m in 1..=k_extra {
+                            let pm_idx = 1 + m;
+                            let has_l1_pm = excl.iter().any(|&[u, v]| {
+                                let pu = piece_of_vertex(&g, u);
+                                let pv = piece_of_vertex(&g, v);
+                                (pu == 1 && pv == pm_idx) || (pv == 1 && pu == pm_idx)
+                            });
+                            assert!(has_l1_pm, "{tag}: missing transitive (L1, P_{m}) exclusion");
+                            for &[u, v] in &excl {
+                                let pu = piece_of_vertex(&g, u);
+                                let pv = piece_of_vertex(&g, v);
+                                let l1_v = if pu == 1 && pv == pm_idx {
+                                    Some(u)
+                                } else if pv == 1 && pu == pm_idx {
+                                    Some(v)
+                                } else {
+                                    None
+                                };
+                                if let Some(lv) = l1_v {
+                                    let frac = g.mesh.uv[lv].y / 0.20;
+                                    assert!(
+                                        frac >= lo - l1_step - 1e-9 && frac <= hi + l1_step + 1e-9,
+                                        "{tag}: (L1, P_{m}) exclusion leaked outside [lo, hi] at frac={frac}"
+                                    );
+                                }
+                            }
+                        }
+                        let g_arc = Arc::new(g.clone());
+                        let _ = VbdSolver::new(g_arc, None, &g.initial_state).unwrap();
+                        let mut sep_state = g.initial_state.clone();
+                        let _ = separate_for_ogc(
+                            &t,
+                            &g,
+                            &mut sep_state,
+                            None,
+                            &[],
+                            ArrangeOptions::default(),
+                        )
+                        .unwrap();
+                        let _ = body_comfort::contact_world(&g, &g.initial_state.x, &far_avatar)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_afix_h07_inactive_seams_reduction_cycle_break_and_reactivation_guard() {
+        use fashioncraft::authoring::{self, Command, History};
+        // H07a: 3-layer stack reduced to 2-layer via inactive_seams vs same-run RemoveSeam control
+        let mut t = h06_acyclic_stack(1, [0.35, 0.65]);
+        let mut history = History::default();
+        let before_all = t.clone();
+        let edit_off = authoring::apply(
+            &t,
+            Command::SetSeamsActive {
+                seams: vec!["s_extra_1".into()],
+                active: false,
+            },
+        )
+        .unwrap();
+        history.record_named(before_all.clone(), "Deactivate seams");
+        t = edit_off.template.clone();
+
+        let t_two = authoring::apply(
+            &before_all,
+            Command::RemoveSeam {
+                seam: "s_extra_1".into(),
+            },
+        )
+        .unwrap()
+        .template;
+        let g_off = t.compile().unwrap();
+        let g_two = t_two.compile().unwrap();
+        assert_eq!(g_off.seams[0].weld_pairs, None);
+        assert!(g_off.extra_seam_exclusions.is_empty());
+        assert_compiled_and_welded_bit_identical(
+            "h07a_inactive_vs_removed",
+            &t,
+            &g_off,
+            &t_two,
+            &g_two,
+        );
+
+        // Reactivate, Undo, Redo
+        let before_on = t.clone();
+        let edit_on = authoring::apply(
+            &t,
+            Command::SetSeamsActive {
+                seams: vec!["s_extra_1".into()],
+                active: true,
+            },
+        )
+        .unwrap();
+        history.record_named(before_on.clone(), "Activate seams");
+        let after_on = edit_on.template.clone();
+        assert!(after_on.compile().unwrap().seams[0].weld_pairs.is_some());
+        let undone = history.restore(&after_on, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(&undone.template).unwrap(),
+            serde_json::to_value(&before_on).unwrap()
+        );
+        let redone = history.restore(&undone.template, true).unwrap();
+        assert_eq!(
+            serde_json::to_value(&redone.template).unwrap(),
+            serde_json::to_value(&after_on).unwrap()
+        );
+
+        // H07b: H01 (4 um) with s_bh inactive, then both s_ab and s_bh inactive
+        let mut b4_no_bh = b1_reproducer_template(4);
+        b4_no_bh.inactive_seams.insert("s_bh".into());
+        for mask in 0..16usize {
+            let mut tv = b4_no_bh.clone();
+            for (si, s) in tv.seams.iter_mut().enumerate() {
+                if (mask >> si) & 1 != 0 {
+                    *s = flip_seam_sides(s);
+                }
+            }
+            let g = tv.compile().unwrap();
+            assert!(g.warnings.is_empty(), "h07b1_m{mask}: expected 0 warnings");
+            for s in &g.seams {
+                assert!(
+                    s.weld_pairs().is_empty(),
+                    "h07b1_m{mask}: {} non-empty",
+                    s.id
+                );
+            }
+            let tris = front_triangles(&tv, &g);
+            let all = vec![true; g.panels.len()];
+            let w = weld(&g, &tris, &all);
+            assert_welded_2_manifold(&format!("h07b1_m{mask}"), &tv, &g, &all, &w);
+        }
+        let mut b4_two = b4_no_bh.clone();
+        b4_two.inactive_seams.insert("s_ab".into());
+        let g_two_disjoint = b4_two.compile().unwrap();
+        assert_eq!(g_two_disjoint.seams.len(), 2);
+        for s in &g_two_disjoint.seams {
+            assert_eq!(
+                s.weld_pairs, None,
+                "h07b2: {} must have weld_pairs == None",
+                s.id
+            );
+        }
+        let tris = front_triangles(&b4_two, &g_two_disjoint);
+        let all = vec![true; g_two_disjoint.panels.len()];
+        let w = weld(&g_two_disjoint, &tris, &all);
+        assert_welded_2_manifold("h07b2", &b4_two, &g_two_disjoint, &all, &w);
+        let uses = edge_uses(&w, 0..g_two_disjoint.panels.len());
+        assert_stretch_completely_welded(
+            "h07b2_ha",
+            &g_two_disjoint,
+            &w,
+            &uses,
+            0,
+            DVec2::new(0.10, 0.0),
+            DVec2::new(0.10, 0.10),
+            0.0,
+            1.0,
+            1,
+            DVec2::new(0.10, 0.0),
+            DVec2::new(0.10, 0.10),
+            0.0,
+            1.0,
+        );
+        assert_stretch_completely_welded(
+            "h07b2_bt",
+            &g_two_disjoint,
+            &w,
+            &uses,
+            2,
+            DVec2::new(0.10, 0.0),
+            DVec2::new(0.10, 0.10),
+            0.0,
+            0.5,
+            3,
+            DVec2::new(0.10, 0.0),
+            DVec2::new(0.10, 0.05),
+            0.0,
+            1.0,
+        );
+
+        // H07c: 100 um shifted cycle with s_bh inactive
+        let mut b100 = b1_reproducer_template(100);
+        b100.inactive_seams.insert("s_bh".into());
+        b100.compile().unwrap();
+        let audit = fashioncraft::garment::seam::audit::report(&b100).unwrap();
+        assert!(audit.valid);
+        assert_eq!(
+            audit
+                .warnings
+                .iter()
+                .filter(|w| w.code == "inactive_overlapping_ownership")
+                .count(),
+            1
+        );
+        let err = authoring::apply(
+            &b100,
+            Command::SetSeamsActive {
+                seams: vec!["s_bh".into()],
+                active: true,
+            },
+        )
+        .err()
+        .expect("reactivating 100 um shifted cycle must fail");
+        assert!(err.contains("shifts a boundary onto itself"), "got {err}");
+    }
+
+    #[test]
+    fn hostile_afix_h08_zippers_open_partial_reversed_btail_and_shifted_cycle_slider() {
+        // H08a (1): open zipper closed: 0.0 on 3rd layer -> bit-identical to inactive control
+        let mut t_open = h06_acyclic_stack(1, [0.0, 1.0]);
+        t_open.seam_zippers.insert(
+            "s_extra_1".into(),
+            SeamZipper {
+                closed: 0.0,
+                width_m: 0.012,
+            },
+        );
+        let mut t_inact = h06_acyclic_stack(1, [0.0, 1.0]);
+        t_inact.inactive_seams.insert("s_extra_1".into());
+        let g_open = t_open.compile().unwrap();
+        let g_inact = t_inact.compile().unwrap();
+        assert_eq!(g_open.seams.len(), 1);
+        assert_eq!(g_open.seams[0].weld_pairs, None);
+        assert!(g_open.extra_seam_exclusions.is_empty());
+        assert_compiled_and_welded_bit_identical("h08a1", &t_open, &g_open, &t_inact, &g_inact);
+
+        // H08a (2): open zipper on 100 um shifted cycle (NOT inactive) must still reject in compile & audit
+        let mut t100_zip = b1_reproducer_template(100);
+        t100_zip.seam_zippers.insert(
+            "s_bh".into(),
+            SeamZipper {
+                closed: 0.0,
+                width_m: 0.012,
+            },
+        );
+        assert!(t100_zip.compile().is_err());
+        assert!(
+            !fashioncraft::garment::seam::audit::report(&t100_zip)
+                .unwrap()
+                .valid
+        );
+
+        // H08b: partial zipper closed: 0.35 on 3rd layer with reverse_b: true and 2-segment b_tail
+        let mut base_8b = template_v1(
+            vec![
+                rect_panel("H", 0.15, 0.20, 2, 5, DVec3::new(0.0, 1.2, 0.0)),
+                rect_panel("A", 0.15, 0.20, 2, 7, DVec3::new(0.0, 1.2, -0.005)),
+                rect_panel("B1", 0.15, 0.10, 2, 3, DVec3::new(0.0, 1.2, 0.005)),
+                rect_panel("B2", 0.15, 0.10, 2, 4, DVec3::new(0.0, 1.2, 0.006)),
+            ],
+            vec![
+                make_seam(
+                    "s_ha",
+                    side_ref("H", Side::Right, [0.0, 1.0]),
+                    side_ref("A", Side::Left, [0.0, 1.0]),
+                    true,
+                    false,
+                ),
+                SeamSpec {
+                    id: "s_zip".into(),
+                    a: side_ref("H", Side::Right, [0.0, 1.0]),
+                    a_tail: vec![],
+                    b: side_ref("B1", Side::Left, [0.0, 1.0]),
+                    b_tail: vec![side_ref("B2", Side::Left, [0.0, 1.0])],
+                    reverse_b: true,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: false,
+                },
+            ],
+        );
+        base_8b.seam_zippers.insert(
+            "s_zip".into(),
+            SeamZipper {
+                closed: 0.35,
+                width_m: 0.012,
+            },
+        );
+        for flip_ha in [false, true] {
+            let mut t = base_8b.clone();
+            if flip_ha {
+                t.seams[0] = flip_seam_sides(&t.seams[0]);
+            }
+            let tag = format!("h08b_flip{flip_ha}");
+            let g = t.compile().unwrap();
+            let s_zip = g.seams.iter().find(|s| s.id == "s_zip").unwrap();
+            assert!(
+                s_zip.weld_pairs().is_empty(),
+                "{tag}: s_zip must be unwelded"
+            );
+            let tris = front_triangles(&t, &g);
+            let all = vec![true; g.panels.len()];
+            let w = weld(&g, &tris, &all);
+            assert_welded_2_manifold(&tag, &t, &g, &all, &w);
+            let uses = edge_uses(&w, 0..g.panels.len());
+            assert_stretch_completely_welded(
+                &format!("{tag}_open_tail"),
+                &g,
+                &w,
+                &uses,
+                0,
+                DVec2::new(0.15, 0.0),
+                DVec2::new(0.15, 0.20),
+                0.35,
+                1.0,
+                1,
+                DVec2::new(0.0, 0.20),
+                DVec2::new(0.0, 0.0),
+                0.65,
+                0.0,
+            );
+            // Extra exclusions must include (A, B2) and emit zero pairs touching B1.
+            let has_a_b2 = g.extra_seam_exclusions.iter().any(|&[u, v]| {
+                let pu = piece_of_vertex(&g, u);
+                let pv = piece_of_vertex(&g, v);
+                (pu == 1 && pv == 3) || (pv == 1 && pu == 3)
+            });
+            assert!(has_a_b2, "{tag}: missing (A, B2) exclusion");
+            let touches_b1 = g
+                .extra_seam_exclusions
+                .iter()
+                .any(|&[u, v]| piece_of_vertex(&g, u) == 2 || piece_of_vertex(&g, v) == 2);
+            assert!(
+                !touches_b1,
+                "{tag}: extra exclusions must not touch open B1"
+            );
+        }
+
+        // H08c: 4-layer 4 um shifted cycle where 4th seam is a partial zipper closed: 0.60
+        let mut base_8c = b1_reproducer_template(4);
+        base_8c.panels[3].pattern.height = 0.10;
+        base_8c.seams[3].a.range = [0.0, 1.0];
+        base_8c.seam_zippers.insert(
+            "s_bt".into(),
+            SeamZipper {
+                closed: 0.60,
+                width_m: 0.012,
+            },
+        );
+        for mask in 0..16usize {
+            let mut t = base_8c.clone();
+            for (si, s) in t.seams.iter_mut().enumerate() {
+                if (mask >> si) & 1 != 0 {
+                    *s = flip_seam_sides(s);
+                }
+            }
+            let g = t.compile().unwrap();
+            for s in &g.seams {
+                assert!(
+                    s.weld_pairs().is_empty(),
+                    "h08c_m{mask}: {} must have empty weld_pairs",
+                    s.id
+                );
+            }
+            let tris = front_triangles(&t, &g);
+            let all = vec![true; g.panels.len()];
+            let w = weld(&g, &tris, &all);
+            assert_welded_2_manifold(&format!("h08c_m{mask}"), &t, &g, &all, &w);
+        }
+    }
+
+    #[test]
+    fn hostile_afix_h16_bit_identical_old_garments_and_working_stacks() {
+        use fashioncraft::{
+            fcraft,
+            fitting::FittingProject,
+            garment::presets::{self, GarmentKind},
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // Part A: All old / 2-layer garments
+        let mut old_targets: Vec<(String, GarmentTemplate)> =
+            vec![("two_panel_demo".into(), GarmentTemplate::two_panel_demo())];
+        for size in 0..=2u32 {
+            old_targets.push((
+                format!("preset_tshirt_{size}"),
+                presets::basic(GarmentKind::Tshirt, size),
+            ));
+            old_targets.push((
+                format!("preset_dress_{size}"),
+                presets::basic(GarmentKind::Dress, size),
+            ));
+        }
+        for name in [
+            "two-panel",
+            "local-ease",
+            "tshirt",
+            "dress",
+            "curved-panels",
+            "partial-chain",
+        ] {
+            let path = root.join(format!("examples/templates/{name}.json"));
+            let t = GarmentTemplate::load(&path).unwrap();
+            old_targets.push((format!("example_{name}"), t));
+        }
+        for entry in std::fs::read_dir(root.join("tests/fixtures/rewrite")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok(t) = GarmentTemplate::load(&path)
+                && t.compile().is_ok()
+            {
+                let label = path.file_stem().unwrap().to_string_lossy().into_owned();
+                old_targets.push((format!("rewrite_{label}"), t));
+            }
+        }
+        for dir_name in ["fashioncraft-0.2.8", "clothcraft-upstream"] {
+            let dir = root.join(format!("tests/fixtures/legacy-projects/{dir_name}"));
+            if dir.exists() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("json")
+                        || path.extension().and_then(|e| e.to_str()) == Some("clothcraft")
+                    {
+                        if let Ok(proj) = FittingProject::load(&path) {
+                            let label = path.file_name().unwrap().to_string_lossy().into_owned();
+                            old_targets.push((format!("legacy_{dir_name}_{label}"), proj.template));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Synthetic 2-layer with abutting 1e-12, tears, partial zipper, fold, inactive seam
+        {
+            let mut syn = template_v1(
+                vec![
+                    rect_panel("P", 0.20, 0.20, 2, 4, DVec3::new(0.0, 1.2, 0.0)),
+                    rect_panel("Q1", 0.20, 0.10, 2, 2, DVec3::new(0.0, 1.2, 0.005)),
+                    rect_panel("Q2", 0.20, 0.10, 2, 2, DVec3::new(0.0, 1.2, 0.010)),
+                    rect_panel("R", 0.20, 0.20, 2, 4, DVec3::new(0.0, 1.2, 0.015)),
+                ],
+                vec![
+                    make_seam(
+                        "s_lo",
+                        side_ref("P", Side::Right, [0.0, 0.5]),
+                        side_ref("Q1", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                    make_seam(
+                        "s_hi",
+                        side_ref("P", Side::Right, [0.5 - 1e-12, 1.0]),
+                        side_ref("Q2", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                    make_seam(
+                        "s_off",
+                        side_ref("P", Side::Right, [0.0, 1.0]),
+                        side_ref("R", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                ],
+            );
+            syn.inactive_seams.insert("s_off".into());
+            syn.seam_tears.insert("s_lo".into(), vec![[0.2, 0.4]]);
+            syn.seam_zippers.insert(
+                "s_hi".into(),
+                SeamZipper {
+                    closed: 0.5,
+                    width_m: 0.01,
+                },
+            );
+            syn.seam_folds.insert(
+                "s_lo".into(),
+                fashioncraft::garment::template::SeamFold {
+                    angle: 120.0,
+                    strength: 2.0,
+                },
+            );
+            old_targets.push(("synthetic_2layer_abutting_1e12".into(), syn));
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        for (label, t) in &old_targets {
+            let g = t.compile().unwrap();
+            assert!(g.junction_vertices.is_empty(), "{label}: junction_vertices");
+            assert!(
+                g.extra_seam_exclusions.is_empty(),
+                "{label}: extra_seam_exclusions"
+            );
+            let mut direct: Vec<[usize; 2]> = g
+                .seams
+                .iter()
+                .flat_map(|s| s.contact_exclusions())
+                .filter(|&[a, b]| a != b)
+                .collect();
+            direct.sort_unstable();
+            direct.dedup();
+            assert_eq!(
+                g.contact_exclusions().collect::<Vec<_>>(),
+                direct,
+                "{label}: contact_exclusions != direct"
+            );
+            for s in &g.seams {
+                assert_eq!(
+                    s.weld_pairs, None,
+                    "{label}: {} weld_pairs must be None",
+                    s.id
+                );
+            }
+            // JSON round-trip bit-identity
+            let t_json: GarmentTemplate =
+                serde_json::from_str(&serde_json::to_string(t).unwrap()).unwrap();
+            let g_json = t_json.compile().unwrap();
+            assert_compiled_and_welded_bit_identical(
+                &format!("{label}_json_rt"),
+                t,
+                &g,
+                &t_json,
+                &g_json,
+            );
+            // .fcraft round-trip bit-identity
+            let mut proj = FittingProject::empty(mannequin());
+            proj.template = t.clone();
+            proj.state = None;
+            let fc_path = tmp.path().join(format!("{label}.fcraft"));
+            fcraft::save(&proj, &fc_path).unwrap();
+            let opened = fcraft::open(&fc_path).unwrap();
+            let g_fc = opened.project.template.compile().unwrap();
+            assert_compiled_and_welded_bit_identical(
+                &format!("{label}_fcraft_rt"),
+                t,
+                &g,
+                &opened.project.template,
+                &g_fc,
+            );
+        }
+
+        // Adding a 3rd-layer seam in inactive_seams or closed=0.0 zipper on a 3-panel template
+        // produces all 6 components bit-identical to the same 3-panel 2-layer baseline.
+        {
+            let mut base = GarmentTemplate::two_panel_demo();
+            let mut p3 = base.panels[1].clone();
+            p3.id = "third_layer".into();
+            p3.name = "Third layer".into();
+            p3.placement.translation.z += 0.01;
+            base.panels.push(p3);
+            let g_base = base.compile().unwrap();
+            for as_zipper in [false, true] {
+                let mut t3 = base.clone();
+                let mut extra = t3.seams[0].clone();
+                extra.id = "s_suppressed_3rd".into();
+                extra.b.panel = "third_layer".into();
+                t3.seams.push(extra);
+                if as_zipper {
+                    t3.seam_zippers.insert(
+                        "s_suppressed_3rd".into(),
+                        SeamZipper {
+                            closed: 0.0,
+                            width_m: 0.01,
+                        },
+                    );
+                } else {
+                    t3.inactive_seams.insert("s_suppressed_3rd".into());
+                }
+                let g3 = t3.compile().unwrap();
+                assert_compiled_and_welded_bit_identical(
+                    &format!("h16a_suppressed_zip{as_zipper}"),
+                    &base,
+                    &g_base,
+                    &t3,
+                    &g3,
+                );
+            }
+        }
+
+        // Part B: Every stack that welds correctly today (same-run reference control bit-identity)
+        // Stack 1: Belt loop caught into [0.45, 0.50] of nonmatching 2-layer seam, ny = [40,5,3] & [4,5,3]
+        for ny_h in [40usize, 4] {
+            let panels = vec![
+                rect_panel("front", 0.20, 0.40, 2, ny_h, DVec3::new(0.0, 1.2, 0.0)),
+                rect_panel("back", 0.20, 0.40, 2, 5, DVec3::new(0.0, 1.2, -0.005)),
+                rect_panel("belt_loop", 0.06, 0.02, 1, 3, DVec3::new(0.0, 1.2, 0.005)),
+            ];
+            let t_stack = template_v1(
+                panels.clone(),
+                vec![
+                    make_seam(
+                        "side",
+                        side_ref("front", Side::Right, [0.0, 1.0]),
+                        side_ref("back", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                    make_seam(
+                        "loop_in",
+                        side_ref("front", Side::Right, [0.45, 0.50]),
+                        side_ref("belt_loop", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                ],
+            );
+            let t_ref = template_v1(
+                panels,
+                vec![
+                    make_seam(
+                        "side_lo",
+                        side_ref("front", Side::Right, [0.0, 0.45]),
+                        side_ref("back", Side::Left, [0.55, 1.0]),
+                        true,
+                        false,
+                    ),
+                    make_seam(
+                        "side_hi",
+                        side_ref("front", Side::Right, [0.50, 1.0]),
+                        side_ref("back", Side::Left, [0.0, 0.50]),
+                        true,
+                        false,
+                    ),
+                ],
+            );
+            let g_stack = t_stack.compile().unwrap();
+            let g_ref = t_ref.compile().unwrap();
+            assert_eq!(g_stack.mesh.uv, g_ref.mesh.uv);
+            assert_eq!(g_stack.junction_vertices, g_ref.junction_vertices);
+            let all = vec![true; 3];
+            let w_stack = weld(&g_stack, &front_triangles(&t_stack, &g_stack), &all);
+            let w_ref = weld(&g_ref, &front_triangles(&t_ref, &g_ref), &all);
+            assert_welded_eq_tol(
+                &format!("h16b_stack1_ny{ny_h}"),
+                &w_stack,
+                &w_ref,
+                &g_stack.initial_state.x,
+                &g_ref.initial_state.x,
+                1e-13,
+            );
+        }
+
+        // Stack 2 & 3: Full-tear [0, 1] and half-tear [0, 0.5] 3rd-layer belt loop
+        {
+            let panels = vec![
+                rect_panel("front", 0.20, 0.40, 2, 5, DVec3::new(0.0, 1.2, 0.0)),
+                rect_panel("back", 0.20, 0.40, 2, 7, DVec3::new(0.0, 1.2, -0.005)),
+                rect_panel("belt_loop", 0.06, 0.02, 1, 3, DVec3::new(0.0, 1.2, 0.005)),
+            ];
+            let base_bl = template_v1(
+                panels.clone(),
+                vec![
+                    make_seam(
+                        "side",
+                        side_ref("front", Side::Right, [0.0, 1.0]),
+                        side_ref("back", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                    make_seam(
+                        "loop_in",
+                        side_ref("front", Side::Right, [0.45, 0.50]),
+                        side_ref("belt_loop", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                ],
+            );
+            // Stack 2: full tear vs inactive
+            let mut t_full = base_bl.clone();
+            t_full.seam_tears.insert("loop_in".into(), vec![[0.0, 1.0]]);
+            let mut t_inact = base_bl.clone();
+            t_inact.inactive_seams.insert("loop_in".into());
+            let g_full = t_full.compile().unwrap();
+            let g_inact = t_inact.compile().unwrap();
+            let all = vec![true; 3];
+            let w_full = weld(&g_full, &front_triangles(&t_full, &g_full), &all);
+            let w_inact = weld(&g_inact, &front_triangles(&t_inact, &g_inact), &all);
+            assert_welded_eq_bits(
+                "h16b_stack2_full_tear",
+                &w_full,
+                &w_inact,
+                &g_full.initial_state.x,
+                &g_inact.initial_state.x,
+            );
+            assert_eq!(
+                export_all_welded_formats(&t_full, &g_full, &w_full),
+                export_all_welded_formats(&t_inact, &g_inact, &w_inact),
+                "h16b_stack2_exports"
+            );
+
+            // Stack 3: half tear [0, 0.5] vs 2-layer ref [0, 0.475] + [0.50, 1.0]
+            let mut t_half = base_bl.clone();
+            t_half.seam_tears.insert("loop_in".into(), vec![[0.0, 0.5]]);
+            let t_half_ref = template_v1(
+                panels,
+                vec![
+                    make_seam(
+                        "side_lo",
+                        side_ref("front", Side::Right, [0.0, 0.475]),
+                        side_ref("back", Side::Left, [0.525, 1.0]),
+                        true,
+                        false,
+                    ),
+                    make_seam(
+                        "side_hi",
+                        side_ref("front", Side::Right, [0.50, 1.0]),
+                        side_ref("back", Side::Left, [0.0, 0.50]),
+                        true,
+                        false,
+                    ),
+                ],
+            );
+            let g_half = t_half.compile().unwrap();
+            let g_half_ref = t_half_ref.compile().unwrap();
+            let w_half = weld(&g_half, &front_triangles(&t_half, &g_half), &all);
+            let w_half_ref = weld(
+                &g_half_ref,
+                &front_triangles(&t_half_ref, &g_half_ref),
+                &all,
+            );
+            assert_welded_eq_tol(
+                "h16b_stack3_half_tear",
+                &w_half,
+                &w_half_ref,
+                &g_half.initial_state.x,
+                &g_half_ref.initial_state.x,
+                1e-13,
+            );
+        }
+
+        // Stack 4: Staggered 3-layer [0, 0.70] + [0.30, 1.0] with 10% ease and notch [0.50, 0.55]
+        {
+            let panels = vec![
+                rect_panel("H", 0.15, 0.20, 2, 4, DVec3::new(0.0, 1.2, 0.0)),
+                rect_panel("A", 0.15, 0.14, 2, 3, DVec3::new(0.0, 1.2, -0.005)),
+                rect_panel("B", 0.15, 0.154, 2, 3, DVec3::new(0.0, 1.2, 0.005)),
+            ];
+            let mut s_hb = make_seam(
+                "s_hb",
+                side_ref("H", Side::Right, [0.30, 1.0]),
+                side_ref("B", Side::Left, [0.0, 1.0]),
+                true,
+                true,
+            );
+            s_hb.notches = vec![[0.50, 0.55]];
+            let t_stag = template_v1(
+                panels.clone(),
+                vec![
+                    make_seam(
+                        "s_ha",
+                        side_ref("H", Side::Right, [0.0, 0.70]),
+                        side_ref("A", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                    s_hb,
+                ],
+            );
+            // On s_hb, H[0.30, 1.0] has span 0.70; H = 0.70 is s_A = (0.70 - 0.30) / 0.70 = 4/7 > 0.50.
+            // With notch [0.50, 0.55], t_B(4/7) = 0.55 + ((4/7 - 0.50) / 0.50) * 0.45.
+            // Because reverse_b = true, s_A in [4/7, 1.0] maps to B.Left[0.0, 1.0 - t_B(4/7)].
+            let s_cut = (0.70 - 0.30) / 0.70;
+            let t_b_cut = 0.55 + ((s_cut - 0.50) / 0.50) * 0.45;
+            let t_stag_ref = template_v1(
+                panels,
+                vec![
+                    make_seam(
+                        "s_ha_2",
+                        side_ref("H", Side::Right, [0.0, 0.30]),
+                        side_ref("A", Side::Left, [1.0 - 3.0 / 7.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                    make_seam(
+                        "s_hb_2",
+                        side_ref("H", Side::Right, [0.70, 1.0]),
+                        side_ref("B", Side::Left, [0.0, 1.0 - t_b_cut]),
+                        true,
+                        true,
+                    ),
+                ],
+            );
+            let g_stag = t_stag.compile().unwrap();
+            let g_ref = t_stag_ref.compile().unwrap();
+            let all = vec![true; 3];
+            let w_stag = weld(&g_stag, &front_triangles(&t_stag, &g_stag), &all);
+            let w_ref = weld(&g_ref, &front_triangles(&t_stag_ref, &g_ref), &all);
+            assert_welded_eq_tol(
+                "h16b_stack4_staggered",
+                &w_stag,
+                &w_ref,
+                &g_stag.initial_state.x,
+                &g_ref.initial_state.x,
+                1e-13,
+            );
+        }
+
+        // Stack 5: Full-length 3-layer star, unshifted 0 um 3-cycle, and 8-layer chain
+        {
+            let star = h06_acyclic_stack(1, [0.0, 1.0]);
+            let mut cyc0 = b1_reproducer_template(4);
+            cyc0.panels.pop(); // H, A, B
+            cyc0.seams.pop(); // s_ha, s_ab, s_bh
+            cyc0.seams[2].a.range = [0.0, 1.0];
+            cyc0.seams[2].b.range = [0.0, 1.0];
+            let mut chain8_panels = Vec::new();
+            let mut chain8_seams = Vec::new();
+            for i in 0..8usize {
+                chain8_panels.push(rect_panel(
+                    &format!("L{i}"),
+                    0.10,
+                    0.10,
+                    1,
+                    2 + (i % 3),
+                    DVec3::new(0.0, 1.2, 0.005 * i as f64),
+                ));
+                if i > 0 {
+                    chain8_seams.push(make_seam(
+                        &format!("s_{i}"),
+                        side_ref(&format!("L{}", i - 1), Side::Right, [0.0, 1.0]),
+                        side_ref(&format!("L{i}"), Side::Right, [0.0, 1.0]),
+                        false,
+                        false,
+                    ));
+                }
+            }
+            let chain8 = template_v1(chain8_panels, chain8_seams);
+            for (tag, t) in [("star", star), ("cyc0", cyc0), ("chain8", chain8)] {
+                let g = t.compile().unwrap();
+                for s in &g.seams {
+                    assert_eq!(s.weld_pairs, Some(vec![]), "h16b_stack5_{tag}: {}", s.id);
+                }
+                let tris = front_triangles(&t, &g);
+                let all = vec![true; g.panels.len()];
+                let w = weld(&g, &tris, &all);
+                let none = Welded::none(&g, &tris);
+                assert_welded_eq_bits(
+                    &format!("h16b_stack5_{tag}"),
+                    &w,
+                    &none,
+                    &g.initial_state.x,
+                    &g.initial_state.x,
+                );
+            }
+        }
+
+        // Stack 6: M:N 2:2 chain joint at s = 0.5 with 3rd layer on [0.0, 0.5]
+        {
+            let panels = vec![
+                rect_panel("A1", 0.10, 0.10, 1, 2, DVec3::new(0.0, 1.2, 0.0)),
+                rect_panel("A2", 0.10, 0.10, 1, 3, DVec3::new(0.0, 1.2, 0.001)),
+                rect_panel("B1", 0.10, 0.10, 1, 4, DVec3::new(0.0, 1.2, -0.005)),
+                rect_panel("B2", 0.10, 0.10, 1, 5, DVec3::new(0.0, 1.2, -0.006)),
+                rect_panel("C1", 0.10, 0.10, 1, 2, DVec3::new(0.0, 1.2, 0.006)),
+            ];
+            let t_mn = template_v1(
+                panels.clone(),
+                vec![
+                    SeamSpec {
+                        id: "chain".into(),
+                        a: side_ref("A1", Side::Right, [0.0, 1.0]),
+                        a_tail: vec![side_ref("A2", Side::Right, [0.0, 1.0])],
+                        b: side_ref("B1", Side::Left, [0.0, 1.0]),
+                        b_tail: vec![side_ref("B2", Side::Left, [0.0, 1.0])],
+                        reverse_b: false,
+                        notches: vec![],
+                        stiffness: DEFAULT_SEAM_STIFFNESS,
+                        allow_ease: false,
+                    },
+                    make_seam(
+                        "s_c1",
+                        side_ref("A1", Side::Right, [0.0, 1.0]),
+                        side_ref("C1", Side::Left, [0.0, 1.0]),
+                        true,
+                        false,
+                    ),
+                ],
+            );
+            let t_mn_ref = template_v1(
+                panels,
+                vec![make_seam(
+                    "tail_only",
+                    side_ref("A2", Side::Right, [0.0, 1.0]),
+                    side_ref("B2", Side::Left, [0.0, 1.0]),
+                    false,
+                    false,
+                )],
+            );
+            let g_mn = t_mn.compile().unwrap();
+            let g_mn_ref = t_mn_ref.compile().unwrap();
+            let all = vec![true; 5];
+            let w_mn = weld(&g_mn, &front_triangles(&t_mn, &g_mn), &all);
+            let w_mn_ref = weld(&g_mn_ref, &front_triangles(&t_mn_ref, &g_mn_ref), &all);
+            assert_welded_eq_tol(
+                "h16b_stack6_mn_joint",
+                &w_mn,
+                &w_mn_ref,
+                &g_mn.initial_state.x,
+                &g_mn_ref.initial_state.x,
+                1e-13,
+            );
+        }
+    }
 }

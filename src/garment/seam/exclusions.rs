@@ -33,6 +33,11 @@ pub(crate) const OVERLAP_ULP_SLACK: f64 = 8.0 * f64::EPSILON;
 /// Does not snap or move cuts in `build_initial_cuts` or `build_1d_components`, and does not
 /// alter `eps_alpha` in co-refinement or per-link `overlap_eps` in Rules 1–2 / `find_overlapping_edges`.
 pub(crate) const CO_REFINE_SNAP_M: f64 = 1e-5;
+/// Picometre (`1e-12 m = 1e-7 * CO_REFINE_SNAP_M`) binary64 rounding slack on the `10 µm`
+/// cycle-displacement limit so exact decimal `10.0 µm` shifts (e.g. `0.0001` on a `0.10 m`
+/// edge whose affine composition rounds up by ~1 ULP) stay deterministically accepted while
+/// shifts above `10 µm` (e.g. `10.1 µm`, `11 µm`) remain rejected.
+const CO_REFINE_SNAP_LIMIT_M: f64 = CO_REFINE_SNAP_M + 1e-12;
 
 /// Total-ordering wrapper for finite `f64` boundary positions (`-0.0` canonicalized to `0.0`).
 #[derive(Clone, Copy, Debug)]
@@ -250,7 +255,7 @@ pub(crate) fn overlap_eps_alpha_for(delta_k: f64) -> f64 {
 
 fn snap_alpha_for(edge_len_m: f64, eps_alpha: f64) -> f64 {
     if edge_len_m > 0.0 {
-        (CO_REFINE_SNAP_M / edge_len_m).max(eps_alpha)
+        (CO_REFINE_SNAP_LIMIT_M / edge_len_m).max(eps_alpha)
     } else {
         eps_alpha
     }
@@ -861,7 +866,7 @@ pub(crate) fn co_refine_1d(
                         max_cycle_shift_m = max_cycle_shift_m.max(d_m_opp * (sk / next_scale));
                     }
                 }
-                if d_alpha_opp <= snap_opp && max_cycle_shift_m <= CO_REFINE_SNAP_M {
+                if d_alpha_opp <= snap_opp && max_cycle_shift_m <= CO_REFINE_SNAP_LIMIT_M {
                     continue;
                 }
                 vec![(e_opp, beta, 1.0)]
@@ -1400,7 +1405,8 @@ pub(crate) fn component_has_shifted_self_cycle(
                 let m_v = 0.5 * (comp.sub_spans[v][0] + comp.sub_spans[v][1]);
                 (m_v - m_u).abs()
             };
-            if shift_alpha > snap_e || (len_e > 0.0 && shift_alpha * len_e > CO_REFINE_SNAP_M) {
+            if shift_alpha > snap_e || (len_e > 0.0 && shift_alpha * len_e > CO_REFINE_SNAP_LIMIT_M)
+            {
                 return true;
             }
         }
@@ -1433,7 +1439,8 @@ pub(crate) fn component_has_shifted_self_cycle(
             let s0 = q[0] - p[0];
             let s1 = q[1] - p[1];
             let shift_alpha = s0.abs().max(s1.abs());
-            if shift_alpha > snap_w || (len_w > 0.0 && shift_alpha * len_w > CO_REFINE_SNAP_M) {
+            if shift_alpha > snap_w || (len_w > 0.0 && shift_alpha * len_w > CO_REFINE_SNAP_LIMIT_M)
+            {
                 return true;
             }
             if len_w > 0.0 {
@@ -1444,7 +1451,8 @@ pub(crate) fn component_has_shifted_self_cycle(
                 b0[1] = b0[1].max(sm0);
                 b1[0] = b1[0].min(sm1);
                 b1[1] = b1[1].max(sm1);
-                if b0[1] - b0[0] > CO_REFINE_SNAP_M || b1[1] - b1[0] > CO_REFINE_SNAP_M {
+                if b0[1] - b0[0] > CO_REFINE_SNAP_LIMIT_M || b1[1] - b1[0] > CO_REFINE_SNAP_LIMIT_M
+                {
                     return true;
                 }
             }
@@ -1698,6 +1706,108 @@ pub(crate) struct ExclusionsAndWelding {
     pub redundant_cycles: BTreeSet<Vec<String>>,
 }
 
+/// Propagates `closed_multilayer_subs` across one-way midpoint inclusion along closed `EdgeLink`s.
+///
+/// When `co_refine_1d` stops a cut trace on a `<= 10 µm` shifted simple cycle, the stopped edge
+/// keeps one coarse sub-interval while partner edges split off a `<= 10 µm` sliver. Because
+/// `build_1d_components` requires mutual midpoint inclusion (preventing slivers from bridging
+/// distinct macro components), the sliver can land in a 2-edge component even though its midpoint
+/// maps via a closed link directly into a `>= 3`-closed-layer sub-interval on the stopped edge.
+/// Closing `closed_multilayer_subs` over one-way midpoint inclusion marks every such interior
+/// sliver as `>= 3`-layer, order-independently and without changing any acyclic or unshifted stack.
+fn expand_closed_multilayer_slivers(
+    links: &[EdgeLink],
+    eps_alpha: &BTreeMap<(usize, usize), f64>,
+    cuts: &BTreeMap<(usize, usize), Vec<f64>>,
+    overflow_edges: &BTreeSet<(usize, usize)>,
+    closed_multilayer_subs: &mut BTreeSet<((usize, usize), usize)>,
+) {
+    if closed_multilayer_subs.is_empty() {
+        return;
+    }
+    type SubKey = ((usize, usize), usize);
+    let mut reverse_adj: BTreeMap<SubKey, Vec<SubKey>> = BTreeMap::new();
+    for link in links {
+        if !link.closed
+            || overflow_edges.contains(&link.canon_e0)
+            || overflow_edges.contains(&link.canon_e1)
+        {
+            continue;
+        }
+        for (e_src, a_src, e_dst, a_dst) in [
+            (
+                link.canon_e0,
+                link.canon_alpha0,
+                link.canon_e1,
+                link.canon_alpha1,
+            ),
+            (
+                link.canon_e1,
+                link.canon_alpha1,
+                link.canon_e0,
+                link.canon_alpha0,
+            ),
+        ] {
+            let (Some(cuts_src), Some(cuts_dst)) = (cuts.get(&e_src), cuts.get(&e_dst)) else {
+                continue;
+            };
+            if cuts_src.len() < 2 || cuts_dst.len() < 2 {
+                continue;
+            }
+            let eps_src = eps_alpha.get(&e_src).copied().unwrap_or(EPS);
+            let eps_dst = eps_alpha.get(&e_dst).copied().unwrap_or(EPS);
+            let src_lo = a_src[0].min(a_src[1]);
+            let src_hi = a_src[0].max(a_src[1]);
+            let dst_lo = a_dst[0].min(a_dst[1]);
+            let dst_hi = a_dst[0].max(a_dst[1]);
+            let span_src = a_src[1] - a_src[0];
+            let span_dst = a_dst[1] - a_dst[0];
+            if span_src.abs() <= eps_src || span_dst.abs() <= eps_dst {
+                continue;
+            }
+            let j_start = cuts_src.partition_point(|&c| src_lo - c > eps_src);
+            let j_end = cuts_src
+                .partition_point(|&c| c - src_hi <= eps_src)
+                .saturating_sub(1);
+            if j_start >= j_end {
+                continue;
+            }
+            for j_src in j_start..j_end {
+                let c0 = cuts_src[j_src];
+                let c1 = cuts_src[j_src + 1];
+                if src_lo - c0 > eps_src || c1 - src_hi > eps_src || c1 - c0 <= eps_src {
+                    continue;
+                }
+                let alpha_m = 0.5 * (c0 + c1);
+                let theta = ((alpha_m - a_src[0]) / span_src).clamp(0.0, 1.0);
+                let beta_m = a_dst[0] + theta * span_dst;
+                let pos_dst = cuts_dst.partition_point(|&c| c <= beta_m);
+                let j_dst = pos_dst.saturating_sub(1).min(cuts_dst.len() - 2);
+                let d0 = cuts_dst[j_dst];
+                let d1 = cuts_dst[j_dst + 1];
+                if dst_lo - d0 > eps_dst || d1 - dst_hi > eps_dst || d1 - d0 <= eps_dst {
+                    continue;
+                }
+                reverse_adj
+                    .entry((e_dst, j_dst))
+                    .or_default()
+                    .push((e_src, j_src));
+            }
+        }
+    }
+    let mut queue: VecDeque<SubKey> = closed_multilayer_subs.iter().copied().collect();
+    while let Some(dst) = queue.pop_front() {
+        let Some(srcs) = reverse_adj.get(&dst) else {
+            continue;
+        };
+        for &src in srcs {
+            if closed_multilayer_subs.insert(src) {
+                queue.push_back(src);
+            }
+        }
+    }
+}
+
 fn compute_weld_pairs_for_seams(
     seams: &[ActiveSeamCurve<'_>],
     links: &[EdgeLink],
@@ -1715,7 +1825,53 @@ fn compute_weld_pairs_for_seams(
         .enumerate()
         .map(|(pos, s)| (s.seam_idx, pos))
         .collect();
-    let mut raw_spans_by_pos: Vec<Vec<[f64; 2]>> = vec![Vec::new(); seams.len()];
+    let mut raw_a_by_pos: Vec<Vec<[f64; 2]>> = vec![Vec::new(); seams.len()];
+    let mut raw_b_by_pos: Vec<Vec<[f64; 2]>> = vec![Vec::new(); seams.len()];
+
+    let project_side =
+        |out: &mut Vec<[f64; 2]>, edge: (usize, usize), alpha: [f64; 2], s_span: [f64; 2]| {
+            let Some(edge_cuts) = cuts.get(&edge) else {
+                return;
+            };
+            if edge_cuts.len() < 2 {
+                return;
+            }
+            let eps = eps_alpha.get(&edge).copied().unwrap_or(EPS);
+            let [a0, a1] = alpha;
+            let a_lo = a0.min(a1);
+            let a_hi = a0.max(a1);
+            let span = a1 - a0;
+            if span.abs() <= eps {
+                return;
+            }
+            let [s0, s1] = s_span;
+            let j_start = edge_cuts.partition_point(|&c| a_lo - c > eps);
+            let j_end = edge_cuts
+                .partition_point(|&c| c - a_hi <= eps)
+                .saturating_sub(1);
+            if j_start >= j_end {
+                return;
+            }
+            for j in j_start..j_end {
+                if !closed_multilayer_subs.contains(&(edge, j)) {
+                    continue;
+                }
+                let c0 = edge_cuts[j];
+                let c1 = edge_cuts[j + 1];
+                if a_lo - c0 > eps || c1 - a_hi > eps {
+                    continue;
+                }
+                let theta0 = ((c0 - a0) / span).clamp(0.0, 1.0);
+                let theta1 = ((c1 - a0) / span).clamp(0.0, 1.0);
+                let u0 = s0 + theta0 * (s1 - s0);
+                let u1 = s0 + theta1 * (s1 - s0);
+                let lo = u0.min(u1);
+                let hi = u0.max(u1);
+                if hi - lo > EPS {
+                    out.push([lo, hi]);
+                }
+            }
+        };
 
     for link in links {
         if !link.closed {
@@ -1724,66 +1880,55 @@ fn compute_weld_pairs_for_seams(
         let Some(&seam_pos) = pos_by_seam_idx.get(&link.seam_idx) else {
             continue;
         };
-        let Some(cuts_a) = cuts.get(&link.e_a) else {
-            continue;
-        };
-        if cuts_a.len() < 2 {
-            continue;
-        }
-        let eps_a = eps_alpha.get(&link.e_a).copied().unwrap_or(EPS);
-        let [a0, a1] = link.alpha_a;
-        let a_lo = a0.min(a1);
-        let a_hi = a0.max(a1);
-        let span_a = a1 - a0;
-        if span_a.abs() <= eps_a {
-            continue;
-        }
-        let [s0, s1] = link.s_span;
-        let j_start = cuts_a.partition_point(|&c| a_lo - c > eps_a);
-        let j_end = cuts_a
-            .partition_point(|&c| c - a_hi <= eps_a)
-            .saturating_sub(1);
-        if j_start >= j_end {
-            continue;
-        }
-        for j in j_start..j_end {
-            if !closed_multilayer_subs.contains(&(link.e_a, j)) {
-                continue;
-            }
-            let c0 = cuts_a[j];
-            let c1 = cuts_a[j + 1];
-            if a_lo - c0 > eps_a || c1 - a_hi > eps_a {
-                continue;
-            }
-            let theta0 = ((c0 - a0) / span_a).clamp(0.0, 1.0);
-            let theta1 = ((c1 - a0) / span_a).clamp(0.0, 1.0);
-            let u0 = s0 + theta0 * (s1 - s0);
-            let u1 = s0 + theta1 * (s1 - s0);
-            let lo = u0.min(u1);
-            let hi = u0.max(u1);
-            if hi - lo > EPS {
-                raw_spans_by_pos[seam_pos].push([lo, hi]);
-            }
-        }
+        project_side(
+            &mut raw_a_by_pos[seam_pos],
+            link.e_a,
+            link.alpha_a,
+            link.s_span,
+        );
+        project_side(
+            &mut raw_b_by_pos[seam_pos],
+            link.e_b,
+            link.alpha_b,
+            link.s_span,
+        );
     }
 
-    let mut out = Vec::with_capacity(seams.len());
-    for (seam_pos, seam) in seams.iter().enumerate() {
-        let mut raw = std::mem::take(&mut raw_spans_by_pos[seam_pos]);
-        if raw.is_empty() && !torn_multilayer_seams.contains(&seam.seam_idx) {
-            out.push(None);
-            continue;
-        }
-        raw.sort_by(|x, y| x[0].total_cmp(&y[0]).then_with(|| x[1].total_cmp(&y[1])));
-        let mut closed_multilayer_spans: Vec<[f64; 2]> = Vec::with_capacity(raw.len());
-        for [lo, hi] in raw {
-            if let Some(last) = closed_multilayer_spans.last_mut()
+    let merge_spans = |mut spans: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
+        spans.sort_by(|x, y| x[0].total_cmp(&y[0]).then_with(|| x[1].total_cmp(&y[1])));
+        let mut merged: Vec<[f64; 2]> = Vec::with_capacity(spans.len());
+        for [lo, hi] in spans {
+            if let Some(last) = merged.last_mut()
                 && lo <= last[1] + EPS
             {
                 last[1] = last[1].max(hi);
             } else {
-                closed_multilayer_spans.push([lo, hi]);
+                merged.push([lo, hi]);
             }
+        }
+        merged
+    };
+
+    let mut out = Vec::with_capacity(seams.len());
+    for (seam_pos, seam) in seams.iter().enumerate() {
+        let raw_a = std::mem::take(&mut raw_a_by_pos[seam_pos]);
+        let raw_b = std::mem::take(&mut raw_b_by_pos[seam_pos]);
+        if raw_a.is_empty() && raw_b.is_empty() && !torn_multilayer_seams.contains(&seam.seam_idx) {
+            out.push(None);
+            continue;
+        }
+        let mut closed_multilayer_spans = merge_spans(raw_a);
+        let mut added_from_b = false;
+        for [lo, hi] in raw_b {
+            let idx = closed_multilayer_spans.partition_point(|span| span[0] <= lo + EPS);
+            let covered = idx > 0 && hi <= closed_multilayer_spans[idx - 1][1] + EPS;
+            if !covered {
+                closed_multilayer_spans.push([lo, hi]);
+                added_from_b = true;
+            }
+        }
+        if added_from_b {
+            closed_multilayer_spans = merge_spans(closed_multilayer_spans);
         }
 
         let mut torn_raw: Vec<[f64; 2]> = seam
@@ -2033,6 +2178,13 @@ pub(crate) fn compute_exclusions_and_welding(
                 }
             }
         }
+        expand_closed_multilayer_slivers(
+            links,
+            eps_alpha,
+            &corefined.cuts,
+            &corefined.overflow_edges,
+            &mut closed_multilayer_subs,
+        );
     }
 
     if junction_vertices.is_empty()
