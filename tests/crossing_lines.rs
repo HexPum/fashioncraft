@@ -5501,6 +5501,100 @@ fn degenerate_triangle_error_names_incident_lines() {
     assert_eq!(tri_err, build_err);
 }
 
+#[test]
+fn legacy_refine_matches_spade_on_recoverable_degenerate_initial_face() {
+    // Panel whose initial legacy CDT contains a face with a non-finite f64 circumcenter, yet
+    // Spade 2.15.1's `refine` recovers without panicking because earlier encroachment/insertions
+    // replace that face before its circumcenter is ever inserted. Must mesh bit-identically to
+    // the legacy pipeline (and 71da698) instead of triggering a premature arrangement fallback.
+    let poly: PolygonPattern = serde_json::from_str(
+        r#"{"points": [[0.09062563677839851, -0.1669485742875779], [0.13111256559812887, -0.05293718577786002], [0.09673276105464033, 0.0866851543933898], [0.030145992268127517, 0.18748328173019313], [-0.07513517533788708, 0.10700649924081769], [-0.17701821988816493, 0.016337879812316748], [-0.08807224809189253, -0.07771159622832863], [-0.05621985362197285, -0.14710568533088245]], "edges": ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7"], "subdivisions": 0, "meshing": {"target_edge_m": 0.025, "anisotropy": 1.0, "axis_degrees": 0.0, "min_angle_degrees": 25.0, "max_vertices": 20000}, "holes": [{"points": [[0.007928220361994486, -0.06934404295779843], [0.007928220361994486, -0.0308251016147483], [0.04644716170504462, -0.0308251016147483], [0.04644716170504462, -0.06934404295779843]], "edges": ["h0", "h1", "h2", "h3"]}], "lines": [{"id": "L0", "points": [[-0.05386775308593364, 0.12325699466007917], [-0.11964399897465439, 0.06739683102423005]], "tangents": [[0.0, 0.0], [0.0, 0.0]]}]}"#,
+    )
+    .expect("recoverable degenerate-face panel json parses");
+
+    assert_eq!(
+        poly.domain_validation_kind().as_deref(),
+        Ok("legacy_disjoint_with_fallback")
+    );
+
+    let outer = poly
+        .validate_geometry()
+        .expect("validate_geometry must succeed");
+    fashioncraft::garment::grading::apply::check(&poly).expect("grading::apply::check");
+    let contour = meshing::triangulate_domain(
+        &outer,
+        &poly.edges,
+        &poly.holes,
+        &poly.lines,
+        &poly.meshing_settings(),
+    )
+    .expect("triangulate_domain must succeed on legacy path");
+
+    let mat = Material::default();
+    let built = poly
+        .build(&mat)
+        .expect("PolygonPattern::build must succeed");
+    let legacy = poly
+        .build_legacy_direct(&mat)
+        .expect("build_legacy_direct must succeed");
+
+    // Same-run bit-identity against the direct legacy pipeline on every platform.
+    assert_eq!(built.mesh.uv.len(), legacy.mesh.uv.len());
+    for (a, b) in built.mesh.uv.iter().zip(legacy.mesh.uv.iter()) {
+        assert_eq!(a.x.to_bits(), b.x.to_bits());
+        assert_eq!(a.y.to_bits(), b.y.to_bits());
+    }
+    assert_eq!(built.mesh.triangles.len(), legacy.mesh.triangles.len());
+    for (a, b) in built
+        .mesh
+        .triangles
+        .iter()
+        .zip(legacy.mesh.triangles.iter())
+    {
+        assert_eq!(a.vertices, b.vertices);
+    }
+    assert_eq!(built.boundaries, legacy.boundaries);
+    assert_eq!(contour.faces.len(), built.mesh.triangles.len());
+    assert_eq!(contour.boundaries, built.boundaries);
+    assert!(built.junction_vertices.is_empty());
+
+    assert_manifold_and_ccw(&built.mesh);
+    let total_area: f64 = built.mesh.triangles.iter().map(|t| t.area).sum();
+    let hole_area: f64 = poly
+        .holes
+        .iter()
+        .map(|h| fashioncraft::garment::domain::area(&h.points).abs())
+        .sum();
+    let expected_area = fashioncraft::garment::domain::area(&outer) - hole_area;
+    assert!(
+        (total_area - expected_area).abs() < 1e-10,
+        "area mismatch: {total_area} vs {expected_area}"
+    );
+    for key in [
+        "e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "h0", "h1", "h2", "h3", "L0",
+    ] {
+        assert!(
+            built.boundaries.get(key).is_some_and(|c| c.len() >= 2),
+            "missing boundary chain '{key}'"
+        );
+    }
+    let x: Vec<DVec3> = built.mesh.uv.iter().map(|p| p.extend(0.0)).collect();
+    let tris: Vec<[usize; 3]> = built.mesh.triangles.iter().map(|t| t.vertices).collect();
+    OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>())
+        .expect("OgcWorld::new accepts legacy mesh");
+
+    // Exact 71da698 counts recorded on Linux x86-64 (platform-gated because transcendental
+    // rounding inside Spade's power-of-two encroachment split can differ across libm targets).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        assert_eq!(built.mesh.uv.len(), 1014);
+        assert_eq!(built.mesh.triangles.len(), 1749);
+        assert_eq!(built.boundaries["L0"].len(), 206);
+        assert_eq!(built.boundaries["e3"].len(), 96);
+        assert_eq!(built.boundaries["e4"].len(), 140);
+    }
+}
+
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;
 

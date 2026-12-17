@@ -9,8 +9,7 @@ use super::{
 use glam::DVec2;
 use serde::{Deserialize, Serialize};
 use spade::{
-    AngleLimit, ConstrainedDelaunayTriangulation, Point2, PositionInTriangulation,
-    RefinementParameters, Triangulation,
+    AngleLimit, ConstrainedDelaunayTriangulation, Point2, PositionInTriangulation, Triangulation,
     handles::{FixedFaceHandle, FixedUndirectedEdgeHandle, FixedVertexHandle, InnerTag},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -512,25 +511,6 @@ pub(crate) fn format_degenerate_triangle_error<'a>(
     }
     let c = (uv[fallback_tri[0]] + uv[fallback_tri[1]] + uv[fallback_tri[2]]) / 3.0;
     format!("Degenerate polygon triangle at ({:.4}, {:.4}) m", c.x, c.y)
-}
-
-/// Faces outside the single simple outer constraint loop of a boundary-only legacy CDT,
-/// matching Spade's `exclude_outer_faces(true)` peel from the convex hull.
-fn legacy_outer_faces(cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>) -> BTreeSet<usize> {
-    let mut outer = BTreeSet::new();
-    let mut stack: Vec<_> = cdt.convex_hull().map(|e| e.rev()).collect();
-    while let Some(edge) = stack.pop() {
-        if edge.is_constraint_edge() {
-            continue;
-        }
-        if let Some(inner) = edge.face().as_inner()
-            && outer.insert(inner.index())
-        {
-            stack.push(edge.prev().rev());
-            stack.push(edge.next().rev());
-        }
-    }
-    outer
 }
 
 pub(crate) fn triangulate_validated(
@@ -2053,88 +2033,73 @@ pub(crate) fn triangulate_domain_legacy(
         super::domain::inside(q, points)
             && !holes.iter().any(|h| super::domain::inside(q, &h.points))
     };
+    let mut dcel = super::legacy_refine::LegacyDcel::from_spade_cdt(&cdt)?;
     let mut excluded = BTreeSet::new();
     let mut complete = false;
     for _ in 0..8 {
-        // Spade's `refine` computes each skinny face's circumcenter in plain `f64`
-        // (`1 / (2 * cross)`) without validating finiteness before `locate_with_hint`.
-        // When exact `orient2d` keeps a collinear-in-`f64` sliver face, `circumcenter()`
-        // returns non-finite/out-of-range coordinates and `locate_with_hint` spins until
-        // panicking. Reject it before calling `refine` so `LegacyDisjointWithFallback`
-        // hands off to the arrangement (or a clean `Err` is returned).
-        let pre_excluded = if legacy {
-            legacy_outer_faces(&cdt)
-        } else {
-            BTreeSet::new()
-        };
-        if cdt.inner_faces().any(|f| {
-            !pre_excluded.contains(&f.index())
-                && spade::validate_vertex(&spade::mitigate_underflow(f.circumcenter())).is_err()
-        }) {
-            return Err(
-                "Delaunay refinement cannot start on a degenerate initial triangulation face"
-                    .into(),
-            );
-        }
-        let parameters = RefinementParameters::new()
-            .exclude_outer_faces(legacy)
-            .with_max_allowed_area(max_area)
-            .with_angle_limit(AngleLimit::from_deg(settings.min_angle_degrees))
-            .with_max_additional_vertices(settings.max_vertices.saturating_sub(cdt.num_vertices()));
-        let result = cdt.refine(parameters);
+        // Run legacy refinement through our faithful copy of Spade 2.15.1's `refine` so every
+        // panel that does not panic in Spade stays bit-identical, while non-finite or invalid
+        // circumcenters return `Err` at the exact locate/insertion site instead of panicking.
+        let result = dcel.refine(
+            legacy,
+            max_area,
+            AngleLimit::from_deg(settings.min_angle_degrees),
+            settings.max_vertices.saturating_sub(dcel.num_vertices()),
+        )?;
         if !result.refinement_complete {
             return Err(format!(
                 "Delaunay refinement incomplete at {} / {} vertices; increase target size or budget",
-                cdt.num_vertices(),
+                dcel.num_vertices(),
                 settings.max_vertices
             ));
         }
-        excluded = result.excluded_faces.iter().map(|f| f.index()).collect();
+        excluded = result.excluded_faces;
         // A refinement pass can leave newly formed triangles over the requested
         // area. Check the actual postcondition and seed their centroids explicitly.
-        let oversized: Vec<_> = cdt
-            .inner_faces()
-            .filter(|f| {
-                !excluded.contains(&f.index())
-                    && material_face(f.vertices().map(|v| v.position()))
-                    && f.area() > max_area * (1.0 + 1e-10)
-            })
-            .map(|f| {
-                let p = f.vertices().map(|v| v.position());
-                Point2::new(
+        let oversized: Vec<_> = (1..dcel.num_all_faces())
+            .filter_map(|f| {
+                if excluded.contains(&f) {
+                    return None;
+                }
+                let p = dcel.face_positions(f)?;
+                if !material_face(p) || dcel.face_area(f)? <= max_area * (1.0 + 1e-10) {
+                    return None;
+                }
+                Some(Point2::new(
                     (p[0].x + p[1].x + p[2].x) / 3.0,
                     (p[0].y + p[1].y + p[2].y) / 3.0,
-                )
+                ))
             })
             .collect();
         if oversized.is_empty() {
             complete = true;
             break;
         }
-        if cdt.num_vertices() + oversized.len() > settings.max_vertices {
+        if dcel.num_vertices() + oversized.len() > settings.max_vertices {
             return Err("Delaunay area refinement exceeds vertex budget".into());
         }
         for p in oversized {
-            cdt.insert(p).map_err(|e| e.to_string())?;
+            dcel.insert(p)?;
         }
     }
     if !complete {
         return Err("Delaunay refinement did not satisfy the requested area bound".into());
     }
-    let raw_faces: Vec<_> = cdt
-        .inner_faces()
-        .filter(|f| {
-            !excluded.contains(&f.index()) && material_face(f.vertices().map(|v| v.position()))
+    let raw_faces: Vec<[usize; 3]> = (1..dcel.num_all_faces())
+        .filter_map(|f| {
+            if excluded.contains(&f) {
+                return None;
+            }
+            let p = dcel.face_positions(f)?;
+            material_face(p).then(|| dcel.face_vertices(f)).flatten()
         })
-        .map(|f| f.vertices().map(|v| v.index()))
         .collect();
     let used: BTreeSet<_> = raw_faces.iter().flatten().copied().collect();
     let mut remap = BTreeMap::new();
     let mut uv = vec![];
-    for v in cdt.vertices() {
-        if used.contains(&v.index()) {
-            remap.insert(v.index(), uv.len());
-            let p = v.position();
+    for (v_idx, p) in dcel.vertex_positions().enumerate() {
+        if used.contains(&v_idx) {
+            remap.insert(v_idx, uv.len());
             uv.push(settings.material_point(DVec2::new(p.x, p.y)));
         }
     }

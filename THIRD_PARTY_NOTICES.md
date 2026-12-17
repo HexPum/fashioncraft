@@ -24,7 +24,7 @@ Rust dependencies are resolved by `Cargo.lock` and retain their respective upstr
 
 ## Spade
 
-`src/garment/meshing.rs` adapts the Ruppert constrained Delaunay refinement routines (`MaterialRefinementHint`, `is_encroaching_edge`, `split_arrangement_constraint`, and `refine_arrangement_material`) from **spade** version `2.15.1` (`src/delaunay_core/refinement.rs`: `RefinementHint`, `is_encroaching_edge`, `resolve_encroachment`, `refine`), authored by Stefan Altmayer ([Stoeoef/spade](https://github.com/Stoeoef/spade)), dual-licensed under `MIT OR Apache-2.0`.
+`src/garment/meshing.rs` adapts the Ruppert constrained Delaunay refinement routines (`MaterialRefinementHint`, `is_encroaching_edge`, `split_arrangement_constraint`, and `refine_arrangement_material`) from **spade** version `2.15.1` (`src/delaunay_core/refinement.rs`: `RefinementHint`, `is_encroaching_edge`, `resolve_encroachment`, `refine`), and `src/garment/legacy_refine.rs` adapts a faithful non-panicking copy of `spade` `2.15.1`'s legacy constrained Delaunay refinement and DCEL snapshot helpers (`src/delaunay_core/{dcel.rs, dcel_operations.rs, triangulation_ext.rs, refinement.rs, math.rs, handles/handle_impls.rs}`) for `triangulate_domain_legacy`, authored by Stefan Altmayer ([Stoeoef/spade](https://github.com/Stoeoef/spade)), dual-licensed under `MIT OR Apache-2.0`.
 
 Upstream notice from `spade` `2.15.1` (`LICENSE-MIT`):
 
