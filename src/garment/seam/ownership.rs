@@ -8,7 +8,7 @@ use super::{
     exclusions::{
         ActiveSeamCurve, EPS, build_1d_components, co_refine_1d, component_has_shifted_self_cycle,
         component_is_non_sliver, extract_cycle_seam_sets, extract_edge_links,
-        find_overlapping_edges,
+        find_overlapping_edges, non_sliver_qualifying_subs,
     },
     interpolate,
 };
@@ -441,14 +441,24 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
             continue;
         }
 
+        let mut hit_positions: Vec<usize> = Vec::new();
         for &(pos, [lo, hi]) in &merged {
             let idx = over_cap.partition_point(|o| o[1] <= lo + EPS);
             if over_cap.get(idx).is_some_and(|o| o[0] < hi - EPS) {
                 locally_capped_positions.insert(pos);
+                hit_positions.push(pos);
+            }
+        }
+        if !hit_positions.is_empty() {
+            let mut offending_ids: Vec<&str> = hit_positions.iter().map(|&p| seams[p].id).collect();
+            offending_ids.sort_unstable();
+            offending_ids.dedup();
+            let seam_list = offending_ids.join(", ");
+            for pos in hit_positions {
                 let seam_idx = seams[pos].seam_idx;
                 report.record_conflict(seam_idx, key.clone(), || {
                     format!(
-                        "More than {MAX_LAYERS_PER_POINT} layers overlap on {} / {}",
+                        "More than {MAX_LAYERS_PER_POINT} layers overlap on {} / {} (seams: {seam_list})",
                         key.0, key.1
                     )
                 });
@@ -627,7 +637,20 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
     }
 
     let components = build_1d_components(&links, &eps_alpha, &edge_canon_key, &corefined, false);
+    let non_sliver_over_cap = non_sliver_qualifying_subs(
+        &components,
+        |comp| {
+            let distinct_layers: BTreeSet<(usize, usize)> =
+                comp.sub_edges.iter().copied().collect();
+            distinct_layers.len() > MAX_LAYERS_PER_POINT
+        },
+        &corefined.cuts,
+        &eps_alpha,
+        &edge_len_m,
+        &edge_canon_key,
+    );
     let seam_ids: Vec<&str> = seams.iter().map(|s| s.id).collect();
+    let mut over_cap_participants: Vec<(usize, usize, bool)> = Vec::new();
     for comp in &components {
         // Rule 4: shifted self-cycle (exact physical round-trip displacement > 10 µm on a
         // component with >= 3 sub-intervals, preserving legitimate 2-node single-seam self-folds
@@ -646,31 +669,47 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
 
         // Rule 3: global per-point transitive layer cap.
         // Count distinct canonical mesh edges (so <= 10 µm rounding duplicates of the same edge
-        // do not inflate the layer count) and skip strict sub-interval slivers <= 10 µm wide
-        // (such as <= 10 µm zipper transition overlaps or cycle slivers straddling mesh vertices)
-        // while still enforcing the cap on full mesh edges even if an edge is < 10 µm long.
-        let is_non_sliver = component_is_non_sliver(comp, &eps_alpha, &edge_len_m);
+        // do not inflate the layer count) and measure each contiguous `> MAX_LAYERS_PER_POINT`
+        // stretch whole (merged across notches, zippers, tears, abutting sub-seams, and shared
+        // mesh vertices) before applying the `<= 10 µm` sliver exemption.
         let distinct_layers: BTreeSet<(usize, usize)> = comp.sub_edges.iter().copied().collect();
-        if is_non_sliver && distinct_layers.len() > MAX_LAYERS_PER_POINT {
-            for &(pos, leaf_idx, is_b) in &comp.participants {
-                let seam = &seams[pos];
-                if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
-                    report.record_conflict(seam.seam_idx, key.clone(), || {
-                        format!(
-                            "More than {MAX_LAYERS_PER_POINT} layers are transitively sewn together along a shared seam stretch"
-                        )
-                    });
-                }
-            }
+        if distinct_layers.len() > MAX_LAYERS_PER_POINT
+            && comp
+                .sub_edges
+                .iter()
+                .zip(&comp.sub_cut_indices)
+                .any(|(&e, &j)| non_sliver_over_cap.contains(&(e, j)))
+        {
+            over_cap_participants.extend_from_slice(&comp.participants);
             continue;
         }
 
         // Valid component: detect static redundant unshifted seam cycles for audit warnings.
         // Apply the same non-sliver filter as Rule 3 so <= 10 µm transition-point overlaps
         // (e.g. alternating zipper switch points) do not emit spurious redundant-cycle warnings.
+        let is_non_sliver = component_is_non_sliver(comp, &eps_alpha, &edge_len_m);
         if is_non_sliver && distinct_layers.len() >= 3 {
             for cycle in extract_cycle_seam_sets(comp, &seam_ids) {
                 report.redundant_cycles.insert(cycle);
+            }
+        }
+    }
+    if !over_cap_participants.is_empty() {
+        let mut offending_ids: Vec<&str> = over_cap_participants
+            .iter()
+            .map(|&(pos, _, _)| seams[pos].id)
+            .collect();
+        offending_ids.sort_unstable();
+        offending_ids.dedup();
+        let seam_list = offending_ids.join(", ");
+        for (pos, leaf_idx, is_b) in over_cap_participants {
+            let seam = &seams[pos];
+            if let Some(key) = seam_leaf_key(seam, leaf_idx, is_b) {
+                report.record_conflict(seam.seam_idx, key.clone(), || {
+                    format!(
+                        "More than {MAX_LAYERS_PER_POINT} layers are transitively sewn together along a shared seam stretch (seams: {seam_list})"
+                    )
+                });
             }
         }
     }

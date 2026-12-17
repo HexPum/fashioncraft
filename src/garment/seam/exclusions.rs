@@ -930,23 +930,34 @@ pub(crate) struct Component1d {
 }
 
 /// Returns the set of `(edge, cut_idx)` sub-intervals belonging to a contiguous run of
-/// qualifying sub-intervals on `edge` whose merged physical span is either a full mesh edge
-/// or strictly wider than `CO_REFINE_SNAP_M` (10 µm).
+/// qualifying sub-intervals (within one canonical mesh edge or stitched across shared mesh
+/// vertices) whose merged physical span is either a full mesh edge or strictly wider than
+/// `CO_REFINE_SNAP_M` (10 µm).
 ///
 /// Using contiguous qualifying runs ensures:
-/// - Any isolated `<= 10 µm` overlap sliver (even if split into smaller sub-slices whose total
-///   span is `<= 10 µm`) is rejected identically to `component_is_non_sliver` and never leaves
-///   the fast path.
-/// - Interior `<= 10 µm` slices inside a macroscopic multi-layer stretch (e.g. nonmatching mesh
-///   vertices or staggered seam switch points) inherit the macroscopic span of their contiguous
-///   qualifying run instead of being misclassified as 2-layer stretches.
-fn non_sliver_qualifying_subs(
+/// - Any isolated `<= 10 µm` overlap sliver (even if split into smaller sub-slices across cuts
+///   or interior mesh vertices whose total span is `<= 10 µm`) is rejected identically to
+///   `component_is_non_sliver` and never leaves the fast path.
+/// - Interior `<= 10 µm` slices inside a macroscopic qualifying stretch (e.g. notches,
+///   nonmatching mesh vertices, abutting sub-seams, or staggered seam switch points) inherit
+///   the macroscopic span of their contiguous qualifying run instead of being misclassified.
+pub(crate) fn non_sliver_qualifying_subs(
     comps: &[Component1d],
     qualifies: impl Fn(&Component1d) -> bool,
     cuts: &BTreeMap<(usize, usize), Vec<f64>>,
     eps_alpha: &BTreeMap<(usize, usize), f64>,
     edge_len_m: &BTreeMap<(usize, usize), f64>,
+    edge_canon_key: &BTreeMap<(usize, usize), EdgeCanonKey>,
 ) -> BTreeSet<((usize, usize), usize)> {
+    struct Run {
+        edge: (usize, usize),
+        indices: Vec<usize>,
+        len_m: f64,
+        full_edge: bool,
+        touches_u: bool,
+        touches_v: bool,
+    }
+
     let mut by_edge: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for comp in comps {
         if !qualifies(comp) {
@@ -956,8 +967,18 @@ fn non_sliver_qualifying_subs(
             by_edge.entry(edge).or_default().push(cut_idx);
         }
     }
-    let mut non_sliver = BTreeSet::new();
-    for (edge, mut indices) in by_edge {
+
+    let mut ordered_edges: Vec<(usize, usize)> = by_edge.keys().copied().collect();
+    ordered_edges.sort_by(|&a, &b| cmp_edges_canon(a, b, edge_canon_key));
+
+    let mut runs: Vec<Run> = Vec::new();
+    let mut uf = DisjointSet::new();
+    let mut by_vertex: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+
+    for edge in ordered_edges {
+        let Some(mut indices) = by_edge.remove(&edge) else {
+            continue;
+        };
         let Some(edge_cuts) = cuts.get(&edge) else {
             continue;
         };
@@ -976,14 +997,53 @@ fn non_sliver_qualifying_subs(
             if j1 + 1 < edge_cuts.len() {
                 let c0 = edge_cuts[j0];
                 let c1 = edge_cuts[j1 + 1];
-                let full_edge = c0 <= eps && 1.0 - c1 <= eps;
-                if full_edge || (c1 - c0) * len_m > CO_REFINE_SNAP_M {
-                    for &j in &indices[run_start..=run_end] {
-                        non_sliver.insert((edge, j));
-                    }
+                let touches_u = c0 <= eps;
+                let touches_v = 1.0 - c1 <= eps;
+                let full_edge = touches_u && touches_v;
+                let run_id = uf.push();
+                if touches_u {
+                    by_vertex.entry(edge.0).or_default().push(run_id);
                 }
+                if touches_v {
+                    by_vertex.entry(edge.1).or_default().push(run_id);
+                }
+                runs.push(Run {
+                    edge,
+                    indices: indices[run_start..=run_end].to_vec(),
+                    len_m: (c1 - c0) * len_m,
+                    full_edge,
+                    touches_u,
+                    touches_v,
+                });
             }
             run_start = run_end + 1;
+        }
+    }
+
+    for incident in by_vertex.values() {
+        if let Some((&first, rest)) = incident.split_first() {
+            for &other in rest {
+                uf.union(first, other);
+            }
+        }
+    }
+
+    let mut cluster_len_m = vec![0.0f64; runs.len()];
+    let mut cluster_full_edge = vec![false; runs.len()];
+    for (run_id, run) in runs.iter().enumerate() {
+        let root = uf.find(run_id);
+        cluster_len_m[root] += run.len_m;
+        cluster_full_edge[root] |= run.full_edge;
+        let _ = (run.touches_u, run.touches_v);
+    }
+
+    let mut non_sliver = BTreeSet::new();
+    for (run_id, run) in runs.iter().enumerate() {
+        let root = uf.find(run_id);
+        if cluster_full_edge[root] || cluster_len_m[root] > CO_REFINE_SNAP_M {
+            for &j in &run.indices {
+                non_sliver.insert((run.edge, j));
+            }
         }
     }
     non_sliver
@@ -2105,6 +2165,7 @@ pub(crate) fn compute_exclusions_and_welding(
             &corefined.cuts,
             eps_alpha,
             edge_len_m,
+            edge_canon_key,
         );
         for comp in &comps_all {
             let comp_non_sliver = comp
@@ -2156,6 +2217,7 @@ pub(crate) fn compute_exclusions_and_welding(
             &corefined.cuts,
             eps_alpha,
             edge_len_m,
+            edge_canon_key,
         );
         for comp in &comps_closed {
             if is_closed_multilayer(comp) {

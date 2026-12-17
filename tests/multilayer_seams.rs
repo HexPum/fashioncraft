@@ -9877,3 +9877,480 @@ fn l1_full_3503_case_overlap_slack_sweep_matches_71da698() {
     assert_eq!(same_or_fold_checked, 2337);
     assert!(diff_fast_path > 500 && diff_overlap_sliver > 500 && diff_overlap_active >= 8);
 }
+
+mod track_a_fix2_layer_cap {
+    use super::*;
+    use fashioncraft::authoring::{self, Command};
+
+    fn base(n: usize, nx: usize) -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let p0 = t.panels[0].clone();
+        t.seams.clear();
+        t.panels = (0..n)
+            .map(|i| {
+                let mut p = p0.clone();
+                p.id = format!("P{i}");
+                p.name = p.id.clone();
+                p.polygon = None;
+                p.pattern.width = 0.1;
+                p.pattern.height = 0.1;
+                p.pattern.nx = nx;
+                p.pattern.ny = 1;
+                p.placement.translation.z = 0.01 * i as f64;
+                p.pins.clear();
+                p
+            })
+            .collect();
+        t
+    }
+
+    fn r(p: usize, range: [f64; 2]) -> BoundaryRef {
+        BoundaryRef {
+            panel: format!("P{p}"),
+            side: Side::Top,
+            edge: None,
+            range,
+            reversed: false,
+        }
+    }
+
+    fn r_rev(p: usize, range: [f64; 2], reversed: bool) -> BoundaryRef {
+        BoundaryRef {
+            panel: format!("P{p}"),
+            side: Side::Top,
+            edge: None,
+            range,
+            reversed,
+        }
+    }
+
+    fn seam(id: &str, a: BoundaryRef, b: BoundaryRef, notches: Vec<[f64; 2]>) -> SeamSpec {
+        SeamSpec {
+            id: id.into(),
+            a,
+            b,
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches,
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        }
+    }
+
+    fn assert_refused_over_cap(label: &str, t: &GarmentTemplate, expected_seams: &[&str]) {
+        let err = t
+            .compile()
+            .expect_err(&format!("{label}: compile must refuse >8-layer stretch"));
+        assert!(
+            err.contains("More than 8 layers"),
+            "{label}: compile error must state 8-layer maximum, got: {err}"
+        );
+        for id in expected_seams {
+            assert!(
+                err.contains(id),
+                "{label}: compile error must name offending seam {id}, got: {err}"
+            );
+        }
+        let aud = audit_report(t).expect("audit must succeed");
+        assert!(!aud.valid, "{label}: audit must be invalid");
+        for id in expected_seams {
+            let sa = aud
+                .seams
+                .iter()
+                .find(|s| s.seam_id == *id)
+                .unwrap_or_else(|| panic!("{label}: missing seam {id} in audit"));
+            assert!(
+                sa.errors.iter().any(|e| e.code == "overlapping_ownership"),
+                "{label}: audit seam {id} must report overlapping_ownership, got {:?}",
+                sa.errors
+            );
+        }
+    }
+
+    #[test]
+    fn fix2_h01_nine_layer_star_chopped_by_notches_refused() {
+        let all_seams = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+
+        // H01a: 16 um, identity notch on all seams and on s8 only.
+        for s8_only in [false, true] {
+            let mut t = base(9, 1);
+            t.seams = (1..9)
+                .map(|i| {
+                    let notches = if !s8_only || i == 8 {
+                        vec![[0.5, 0.5]]
+                    } else {
+                        vec![]
+                    };
+                    seam(
+                        &format!("s{i}"),
+                        r(0, [0.4, 0.4 + 1.6e-4]),
+                        r(i, [0.4, 0.4 + 1.6e-4]),
+                        notches,
+                    )
+                })
+                .collect();
+            assert_refused_over_cap(&format!("H01a(s8_only={s8_only})"), &t, &all_seams);
+        }
+
+        // H01b: 10.1 um = 5.05 um + 5.05 um.
+        {
+            let mut t = base(9, 1);
+            t.seams = (1..9)
+                .map(|i| {
+                    seam(
+                        &format!("s{i}"),
+                        r(0, [0.4, 0.4 + 1.01e-4]),
+                        r(i, [0.4, 0.4 + 1.01e-4]),
+                        vec![[0.5, 0.5]],
+                    )
+                })
+                .collect();
+            assert_refused_over_cap("H01b(10.1um)", &t, &all_seams);
+        }
+
+        // H01c: 25 um = 3 x 8.33 um.
+        {
+            let mut t = base(9, 1);
+            t.seams = (1..9)
+                .map(|i| {
+                    seam(
+                        &format!("s{i}"),
+                        r(0, [0.4, 0.4 + 2.5e-4]),
+                        r(i, [0.4, 0.4 + 2.5e-4]),
+                        vec![[1.0 / 3.0; 2], [2.0 / 3.0; 2]],
+                    )
+                })
+                .collect();
+            assert_refused_over_cap("H01c(25um)", &t, &all_seams);
+        }
+
+        // H01d: 1 mm = 125 x 8 um via 124-notch grid on s8 only.
+        {
+            let mut t = base(9, 1);
+            let grid: Vec<[f64; 2]> = (1..125).map(|k| [k as f64 / 125.0; 2]).collect();
+            t.seams = (1..9)
+                .map(|i| {
+                    seam(
+                        &format!("s{i}"),
+                        r(0, [0.4, 0.41]),
+                        r(i, [0.4, 0.41]),
+                        if i == 8 { grid.clone() } else { vec![] },
+                    )
+                })
+                .collect();
+            assert_refused_over_cap("H01d(1mm_124_notches)", &t, &all_seams);
+        }
+    }
+
+    #[test]
+    fn fix2_h02_nine_plus_layers_chopped_by_mesh_vertices_zippers_tears() {
+        let all_seams = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+
+        // H02a: Host & partner mesh-vertex straddling (nx=2, 16 um = 8 um + 8 um across s=0.5).
+        {
+            let mut t = base(9, 2);
+            t.seams = (1..9)
+                .map(|i| {
+                    seam(
+                        &format!("s{i}"),
+                        r(0, [0.49992, 0.50008]),
+                        r(i, [0.49992, 0.50008]),
+                        vec![],
+                    )
+                })
+                .collect();
+            assert_refused_over_cap("H02a(nx=2_mesh_vertex)", &t, &all_seams);
+
+            // Companion 3-layer check: 16 um 3-layer stack straddling s=0.5 must keep exclusions.
+            let mut t3 = base(3, 2);
+            t3.seams = (1..3)
+                .map(|i| {
+                    seam(
+                        &format!("s{i}"),
+                        r(0, [0.49992, 0.50008]),
+                        r(i, [0.49992, 0.50008]),
+                        vec![],
+                    )
+                })
+                .collect();
+            let g3 = t3.compile().expect("H02a 3-layer companion must compile");
+            assert!(
+                !g3.extra_seam_exclusions.is_empty(),
+                "H02a 3-layer companion straddling s=0.5 must emit transitive exclusions"
+            );
+            assert!(audit_report(&t3).unwrap().valid);
+        }
+
+        // H02b: Single partner mesh-vertex propagation (P8 width=0.0128, nx=2, allow_ease=false).
+        {
+            let mut t = base(9, 1);
+            t.panels[8].pattern.width = 0.0128;
+            t.panels[8].pattern.nx = 2;
+            t.seams = (1..8)
+                .map(|i| {
+                    let mut s = seam(
+                        &format!("s{i}"),
+                        r(0, [0.4, 0.40016]),
+                        r(i, [0.4, 0.40016]),
+                        vec![],
+                    );
+                    s.allow_ease = false;
+                    s
+                })
+                .collect();
+            let mut s8 = seam(
+                "s8",
+                r(0, [0.4, 0.40016]),
+                r(8, [0.499375, 0.500625]),
+                vec![],
+            );
+            s8.allow_ease = false;
+            t.seams.push(s8);
+            assert_refused_over_cap("H02b(partner_mesh_vertex)", &t, &all_seams);
+        }
+
+        // H02c: 10-layer-to-9-layer continuous 16 um stretch split by zipper slider or tear.
+        let chain_seams = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"];
+        for with_notch in [true, false] {
+            for use_tear in [false, true] {
+                let mut t = base(10, 1);
+                t.seams = (1..=9)
+                    .map(|i| {
+                        seam(
+                            &format!("s{i}"),
+                            r(i - 1, [0.4, 0.40016]),
+                            r(i, [0.4, 0.40016]),
+                            if with_notch && i == 1 {
+                                vec![[0.5, 0.5]]
+                            } else {
+                                vec![]
+                            },
+                        )
+                    })
+                    .collect();
+                if use_tear {
+                    t.seam_tears.insert("s9".into(), vec![[0.45, 0.55]]);
+                } else {
+                    t.seam_zippers.insert(
+                        "s9".into(),
+                        SeamZipper {
+                            closed: 0.5,
+                            width_m: 0.01,
+                        },
+                    );
+                }
+                assert_refused_over_cap(
+                    &format!("H02c(notch={with_notch},tear={use_tear})"),
+                    &t,
+                    &chain_seams,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fix2_h03_abutting_sub_seams_on_ninth_layer_refused() {
+        let mut t = base(11, 1);
+        t.seams = (1..=7)
+            .map(|i| {
+                seam(
+                    &format!("s{i}"),
+                    r(0, [0.40000, 0.40024]),
+                    r(i, [0.40000, 0.40024]),
+                    vec![],
+                )
+            })
+            .collect();
+        t.seams.push(seam(
+            "s8a",
+            r(0, [0.40000, 0.40008]),
+            r(8, [0.40000, 0.40008]),
+            vec![],
+        ));
+        t.seams.push(seam(
+            "s8b",
+            r(0, [0.40008, 0.40016]),
+            r(9, [0.40008, 0.40016]),
+            vec![],
+        ));
+        t.seams.push(seam(
+            "s8c",
+            r(0, [0.40016, 0.40024]),
+            r(10, [0.40016, 0.40024]),
+            vec![],
+        ));
+        assert_refused_over_cap(
+            "H03(abutting_9th_layer)",
+            &t,
+            &[
+                "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8a", "s8b", "s8c",
+            ],
+        );
+    }
+
+    #[test]
+    fn fix2_h04_transitive_multihop_nine_layer_chains_trees_mn_refused() {
+        let all_seams = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+
+        // H04a: 8-hop path P0-P1-...-P8 over 16 um, reversed sides, single notch on s4.
+        {
+            let mut t = base(9, 1);
+            t.seams = (1..=8)
+                .map(|i| {
+                    let mut s = seam(
+                        &format!("s{i}"),
+                        r_rev(i - 1, [0.4, 0.40016], i % 2 == 1),
+                        r_rev(i, [0.4, 0.40016], i % 3 == 0),
+                        if i == 4 { vec![[0.5, 0.5]] } else { vec![] },
+                    );
+                    s.reverse_b = i % 2 == 0;
+                    s
+                })
+                .collect();
+            assert_refused_over_cap("H04a(8hop_chain)", &t, &all_seams);
+        }
+
+        // H04b: 9-panel binary tree over 100 um with 11 notches on s1.
+        {
+            let mut t = base(9, 1);
+            let edges = [
+                (0, 1),
+                (0, 2),
+                (1, 3),
+                (1, 4),
+                (2, 5),
+                (2, 6),
+                (3, 7),
+                (3, 8),
+            ];
+            let notches11: Vec<[f64; 2]> = (1..12).map(|j| [j as f64 / 12.0; 2]).collect();
+            t.seams = edges
+                .iter()
+                .enumerate()
+                .map(|(k, &(u, v))| {
+                    let mut s = seam(
+                        &format!("s{}", k + 1),
+                        r(u, [0.4, 0.401]),
+                        r(v, [0.4, 0.401]),
+                        if k == 0 { notches11.clone() } else { vec![] },
+                    );
+                    s.reverse_b = k % 2 == 1;
+                    s
+                })
+                .collect();
+            assert_refused_over_cap("H04b(binary_tree)", &t, &all_seams);
+        }
+
+        // H04c: 9-layer chain over 16 um chopped at 8 um solely by an M:N b_tail joint.
+        {
+            let mut t = base(10, 1);
+            t.seams = (1..=7)
+                .map(|i| {
+                    let mut s = seam(
+                        &format!("s{i}"),
+                        r(i - 1, [0.4, 0.40016]),
+                        r(i, [0.4, 0.40016]),
+                        vec![],
+                    );
+                    s.allow_ease = false;
+                    s
+                })
+                .collect();
+            let mut s8 = seam("s8", r(7, [0.4, 0.40016]), r(8, [0.4, 0.40008]), vec![]);
+            s8.b_tail = vec![r(9, [0.40008, 0.40016])];
+            s8.allow_ease = false;
+            t.seams.push(s8);
+            assert_refused_over_cap("H04c(mn_b_tail_joint)", &t, &all_seams);
+        }
+    }
+
+    #[test]
+    fn fix2_h05_control_guards_eight_layers_sliver_and_inactive_ninth() {
+        // H05a: 8-layer star with and without [0.5, 0.5] notches must compile bit-identically.
+        {
+            let build = |with_notch: bool| {
+                let mut t = base(8, 1);
+                t.seams = (1..8)
+                    .map(|i| {
+                        seam(
+                            &format!("s{i}"),
+                            r(0, [0.4, 0.40016]),
+                            r(i, [0.4, 0.40016]),
+                            if with_notch { vec![[0.5, 0.5]] } else { vec![] },
+                        )
+                    })
+                    .collect();
+                t
+            };
+            let t_plain = build(false);
+            let t_notched = build(true);
+            let g_plain = t_plain.compile().expect("H05a plain 8-layer must compile");
+            let g_notched = t_notched
+                .compile()
+                .expect("H05a notched 8-layer must compile");
+            assert_eq!(g_plain.extra_seam_exclusions.len(), 84);
+            assert_eq!(
+                g_plain.contact_exclusions().collect::<Vec<_>>(),
+                g_notched.contact_exclusions().collect::<Vec<_>>()
+            );
+            assert!(g_notched.seams.iter().all(|s| s.weld_pairs().is_empty()));
+            let aud = audit_report(&t_notched).unwrap();
+            assert!(aud.valid && aud.warnings.is_empty());
+        }
+
+        // H05b: Genuine standalone 6 um (<= 10 um) 9-layer transition sliver flanked by 5-layer stretches.
+        {
+            let mut t = base(9, 1);
+            for i in 1..=4 {
+                t.seams.push(seam(
+                    &format!("s{i}"),
+                    r(0, [0.0, 0.50003]),
+                    r(i, [0.0, 0.50003]),
+                    vec![],
+                ));
+            }
+            for i in 5..=8 {
+                t.seams.push(seam(
+                    &format!("s{i}"),
+                    r(0, [0.49997, 1.0]),
+                    r(i, [0.49997, 1.0]),
+                    vec![],
+                ));
+            }
+            t.compile()
+                .expect("H05b standalone 6 um 9-layer sliver must still compile");
+            assert!(audit_report(&t).unwrap().valid);
+        }
+
+        // H05c: Inactive 9th layer compiles, warns in audit, fails on reactivation.
+        {
+            let mut t = base(9, 1);
+            t.seams = (1..9)
+                .map(|i| seam(&format!("s{i}"), r(0, [0.0, 1.0]), r(i, [0.0, 1.0]), vec![]))
+                .collect();
+            t.inactive_seams.insert("s8".into());
+            t.compile().expect("H05c inactive 9th layer must compile");
+            let aud = audit_report(&t).unwrap();
+            assert!(aud.valid);
+            assert!(
+                aud.warnings
+                    .iter()
+                    .any(|w| w.code == "inactive_overlapping_ownership" && w.message.contains("s8")),
+                "H05c audit must warn on inactive s8, got {:?}",
+                aud.warnings
+            );
+            assert!(
+                authoring::apply(
+                    &t,
+                    Command::SetSeamsActive {
+                        seams: vec!["s8".into()],
+                        active: true,
+                    }
+                )
+                .is_err(),
+                "H05c reactivating s8 must be refused"
+            );
+        }
+    }
+}
