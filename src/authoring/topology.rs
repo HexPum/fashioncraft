@@ -1621,16 +1621,13 @@ pub(super) fn unfold(
     Ok(())
 }
 
-/// Refuse to reshape an internal line that a seam sews.
+/// Refuse to reshape an internal line that a seam sews (on `panel` or its linked mirror partner).
 pub(super) fn line_unsewn(
     template: &GarmentTemplate,
     panel: &str,
     line: &str,
 ) -> Result<(), String> {
-    if template.seams.iter().any(|s| {
-        s.references()
-            .any(|r| r.panel == panel && r.edge.as_deref() == Some(line))
-    }) {
+    if super::seam_uses(template, panel, line) {
         return Err("This line is sewn; delete its seam before changing it".into());
     }
     Ok(())

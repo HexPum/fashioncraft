@@ -6074,3 +6074,680 @@ mod track_a_fix3 {
         }
     }
 }
+
+mod join_fix1_b2 {
+    use fashioncraft::{
+        authoring::{self, Command, History},
+        garment::{
+            domain::{Hole, InternalLine},
+            meshing::MeshingSettings,
+            pins::{DeactivatedPanel, MaterialPinTarget, topology_fingerprint},
+            seam::{BoundaryRef, DEFAULT_SEAM_STIFFNESS, SeamSpec, Side, audit},
+            shapes::{self, MirrorAxis, Primitive},
+            template::{GarmentTemplate, Panel, Placement, SeamZipper},
+        },
+        model::Pattern,
+    };
+    use glam::{DVec2, DVec3};
+
+    #[derive(Clone, Copy)]
+    enum InactiveMode {
+        InactiveSeam,
+        DeactivatedPartner,
+        ZipperZero,
+    }
+
+    impl InactiveMode {
+        const ALL: [Self; 3] = [
+            Self::InactiveSeam,
+            Self::DeactivatedPartner,
+            Self::ZipperZero,
+        ];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::InactiveSeam => "inactive_seams",
+                Self::DeactivatedPartner => "deactivated_panels(sewing:true)",
+                Self::ZipperZero => "zipper(0.0)",
+            }
+        }
+
+        fn apply(self, t: &mut GarmentTemplate, seam_id: &str, partner_panel: &str) {
+            match self {
+                Self::InactiveSeam => {
+                    t.inactive_seams.insert(seam_id.into());
+                }
+                Self::DeactivatedPartner => {
+                    let mut clean = t.clone();
+                    clean.seams.clear();
+                    clean.inactive_seams.clear();
+                    clean.seam_zippers.clear();
+                    clean.deactivated_panels.clear();
+                    let g0 = clean.compile().unwrap();
+                    let pr = g0.panels.iter().find(|p| p.id == partner_panel).unwrap();
+                    let targets = pr
+                        .vertices
+                        .clone()
+                        .map(|v| MaterialPinTarget {
+                            panel: partner_panel.into(),
+                            uv: g0.mesh.uv[v],
+                            world: g0.initial_state.x[v],
+                        })
+                        .collect();
+                    t.deactivated_panels.push(DeactivatedPanel {
+                        panel: partner_panel.into(),
+                        topology: topology_fingerprint(&g0, partner_panel).unwrap(),
+                        targets,
+                        sewing: true,
+                    });
+                }
+                Self::ZipperZero => {
+                    t.seam_zippers.insert(
+                        seam_id.into(),
+                        SeamZipper {
+                            closed: 0.0,
+                            width_m: 0.012,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn v2_square(id: &str, origin: DVec2, w: f64, h: f64, fabric: &str) -> Panel {
+        let ms = MeshingSettings {
+            target_edge_m: 0.05,
+            ..Default::default()
+        };
+        Panel {
+            id: id.into(),
+            name: id.into(),
+            pattern: Pattern {
+                width: w,
+                height: h,
+                nx: 1,
+                ny: 1,
+            },
+            polygon: Some(
+                shapes::primitive(Primitive::Rectangle, DVec2::new(w, h), 90.0, ms).unwrap(),
+            ),
+            fabric: fabric.into(),
+            grain_degrees: 90.0,
+            placement: Placement {
+                translation: DVec3::new(origin.x, 1.2, 0.35 + origin.y),
+                ..Default::default()
+            },
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+            layout_2d: Some(origin),
+            layout_rotation_degrees: 0.0,
+        }
+    }
+
+    fn base_two_panel() -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        let fabric = t.fabrics[0].id.clone();
+        t.panels = vec![
+            v2_square("P0", DVec2::new(0.0, 0.0), 0.20, 0.20, &fabric),
+            v2_square("B", DVec2::new(0.40, 0.0), 0.20, 0.20, &fabric),
+        ];
+        t.seams.clear();
+        t.inactive_seams.clear();
+        t.deactivated_panels.clear();
+        t.seam_zippers.clear();
+        t.seam_tears.clear();
+        t.seam_folds.clear();
+        t.seam_strengths.clear();
+        t
+    }
+
+    fn add_linked_twin(t: &GarmentTemplate, panel: &str) -> (GarmentTemplate, String) {
+        let ed = authoring::apply(
+            t,
+            Command::LinkedMirror {
+                panel: panel.into(),
+                axis: MirrorAxis::X,
+            },
+        )
+        .unwrap();
+        let twin = ed.selected.clone().unwrap();
+        (ed.template, twin)
+    }
+
+    fn attach_live_seam(
+        t: &mut GarmentTemplate,
+        seam_id: &str,
+        target_panel: &str,
+        target_edge: &str,
+        mode: InactiveMode,
+    ) {
+        t.seams.push(SeamSpec {
+            id: seam_id.into(),
+            a: BoundaryRef {
+                panel: "P0".into(),
+                side: Side::Right,
+                edge: Some("edge_1".into()),
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            b: BoundaryRef {
+                panel: target_panel.into(),
+                side: Side::Left,
+                edge: Some(target_edge.into()),
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease: true,
+        });
+        mode.apply(t, seam_id, "P0");
+        assert!(t.compile().is_ok(), "fixture must compile cleanly");
+        let aud = audit::report(t).unwrap();
+        assert!(aud.valid, "fixture must audit valid");
+        assert!(
+            aud.warnings.is_empty(),
+            "fixture must have 0 warnings before command, got {:?}",
+            aud.warnings
+        );
+    }
+
+    fn assert_refused_atomically(
+        t: &GarmentTemplate,
+        cmd: Command,
+        label: &str,
+        expected_substr: Option<&str>,
+    ) {
+        let before_json = serde_json::to_string(t).unwrap();
+        let mut current = t.clone();
+        let mut hist = History::default();
+        let res = authoring::apply(&current, cmd);
+        let err = match res {
+            Ok(ed) => {
+                hist.record(current);
+                current = ed.template;
+                panic!(
+                    "{label}: command must be refused rather than committing a dangling live seam (seams={:?}, audit={:?})",
+                    current.seams,
+                    audit::report(&current)
+                );
+            }
+            Err(e) => e,
+        };
+        if let Some(sub) = expected_substr {
+            assert!(
+                err.contains(sub),
+                "{label}: error '{err}' should mention '{sub}'"
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&current).unwrap(),
+            before_json,
+            "{label}: template must be 100% byte-identical after refusal"
+        );
+        assert!(
+            !hist.can_undo() && !hist.can_redo(),
+            "{label}: History must remain untouched after refusal"
+        );
+        let aud = audit::report(&current).unwrap();
+        assert!(aud.valid && aud.warnings.is_empty());
+    }
+
+    #[test]
+    fn b2_shape_refuses_dropping_sewn_interior_line_or_hole_including_linked_twin() {
+        for mode in InactiveMode::ALL {
+            for linked in [false, true] {
+                // 1. Dropping an internal line sewn on B (or on LinkedMirror twin).
+                {
+                    let mut t = base_two_panel();
+                    t.panels[1]
+                        .polygon
+                        .as_mut()
+                        .unwrap()
+                        .lines
+                        .push(InternalLine {
+                            id: "line_1".into(),
+                            points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                            tangents: vec![DVec2::ZERO; 2],
+                            closed: false,
+                            group: None,
+                        });
+                    let target_panel = if linked {
+                        let (t2, twin) = add_linked_twin(&t, "B");
+                        t = t2;
+                        twin
+                    } else {
+                        "B".into()
+                    };
+                    attach_live_seam(&mut t, "s_line", &target_panel, "line_1", mode);
+                    let mut dropped = t.panels[1].polygon.clone().unwrap();
+                    dropped.lines.clear();
+                    assert_refused_atomically(
+                        &t,
+                        Command::Shape {
+                            panel: "B".into(),
+                            polygon: dropped,
+                        },
+                        &format!("Shape drop line ({}, linked={linked})", mode.name()),
+                        Some("line_1"),
+                    );
+                }
+
+                // 2. Dropping a hole sewn on B (or on LinkedMirror twin).
+                {
+                    let mut t = base_two_panel();
+                    t.panels[1].polygon.as_mut().unwrap().holes.push(Hole {
+                        points: vec![
+                            DVec2::new(0.06, 0.06),
+                            DVec2::new(0.06, 0.14),
+                            DVec2::new(0.14, 0.14),
+                            DVec2::new(0.14, 0.06),
+                        ],
+                        edges: vec!["h1".into(), "h2".into(), "h3".into(), "h4".into()],
+                    });
+                    let target_panel = if linked {
+                        let (t2, twin) = add_linked_twin(&t, "B");
+                        t = t2;
+                        twin
+                    } else {
+                        "B".into()
+                    };
+                    attach_live_seam(&mut t, "s_hole", &target_panel, "h2", mode);
+                    let mut dropped = t.panels[1].polygon.clone().unwrap();
+                    dropped.holes.clear();
+                    assert_refused_atomically(
+                        &t,
+                        Command::Shape {
+                            panel: "B".into(),
+                            polygon: dropped,
+                        },
+                        &format!("Shape drop hole ({}, linked={linked})", mode.name()),
+                        Some("h2"),
+                    );
+                }
+            }
+        }
+
+        // Positive control: dropping an UNSEWN internal line via Command::Shape still succeeds.
+        let mut t = base_two_panel();
+        t.panels[1]
+            .polygon
+            .as_mut()
+            .unwrap()
+            .lines
+            .push(InternalLine {
+                id: "line_free".into(),
+                points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+        let (t, _) = add_linked_twin(&t, "B");
+        let mut dropped = t.panels[1].polygon.clone().unwrap();
+        dropped.lines.clear();
+        let ed = authoring::apply(
+            &t,
+            Command::Shape {
+                panel: "B".into(),
+                polygon: dropped,
+            },
+        )
+        .unwrap();
+        assert!(
+            ed.template.panels[1]
+                .polygon
+                .as_ref()
+                .unwrap()
+                .lines
+                .is_empty()
+        );
+        assert!(
+            ed.template.panels[2]
+                .polygon
+                .as_ref()
+                .unwrap()
+                .lines
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn b2_linked_mirror_guards_protect_live_inactive_seams_across_all_commands() {
+        for mode in InactiveMode::ALL {
+            let mname = mode.name();
+
+            // 1. RemoveLine on B while twin carries !is_active seam on line_1.
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "line_1".into(),
+                        points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                        tangents: vec![DVec2::ZERO; 2],
+                        closed: false,
+                        group: None,
+                    });
+                let (mut t, twin) = add_linked_twin(&t, "B");
+                attach_live_seam(&mut t, "s_twin", &twin, "line_1", mode);
+                assert_refused_atomically(
+                    &t,
+                    Command::RemoveLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                    },
+                    &format!("RemoveLine ({mname})"),
+                    None,
+                );
+            }
+
+            // 2. ConvertToHole on B while twin carries !is_active seam on shape_1.
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "shape_1".into(),
+                        points: vec![
+                            DVec2::new(0.06, 0.06),
+                            DVec2::new(0.14, 0.06),
+                            DVec2::new(0.14, 0.14),
+                            DVec2::new(0.06, 0.14),
+                        ],
+                        tangents: vec![DVec2::ZERO; 4],
+                        closed: true,
+                        group: None,
+                    });
+                let (mut t, twin) = add_linked_twin(&t, "B");
+                attach_live_seam(&mut t, "s_twin", &twin, "shape_1", mode);
+                assert_refused_atomically(
+                    &t,
+                    Command::ConvertToHole {
+                        panel: "B".into(),
+                        line: "shape_1".into(),
+                    },
+                    &format!("ConvertToHole ({mname})"),
+                    None,
+                );
+            }
+
+            // 3. ConvertToInternalShape on B while twin carries !is_active seam on hole edge h2.
+            {
+                let mut t = base_two_panel();
+                t.panels[1].polygon.as_mut().unwrap().holes.push(Hole {
+                    points: vec![
+                        DVec2::new(0.06, 0.06),
+                        DVec2::new(0.06, 0.14),
+                        DVec2::new(0.14, 0.14),
+                        DVec2::new(0.14, 0.06),
+                    ],
+                    edges: vec!["h1".into(), "h2".into(), "h3".into(), "h4".into()],
+                });
+                let (mut t, twin) = add_linked_twin(&t, "B");
+                attach_live_seam(&mut t, "s_twin", &twin, "h2", mode);
+                assert_refused_atomically(
+                    &t,
+                    Command::ConvertToInternalShape {
+                        panel: "B".into(),
+                        hole: 0,
+                    },
+                    &format!("ConvertToInternalShape ({mname})"),
+                    None,
+                );
+            }
+
+            // 4. SplitLine, TrimLine, ExtendLine on B while twin carries !is_active seam on line_1.
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "line_1".into(),
+                        points: vec![
+                            DVec2::new(0.04, 0.10),
+                            DVec2::new(0.10, 0.10),
+                            DVec2::new(0.16, 0.10),
+                        ],
+                        tangents: vec![DVec2::ZERO; 3],
+                        closed: false,
+                        group: None,
+                    });
+                let (mut t, twin) = add_linked_twin(&t, "B");
+                attach_live_seam(&mut t, "s_twin", &twin, "line_1", mode);
+                assert_refused_atomically(
+                    &t,
+                    Command::SplitLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        point: 1,
+                    },
+                    &format!("SplitLine ({mname})"),
+                    None,
+                );
+                assert_refused_atomically(
+                    &t,
+                    Command::TrimLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        segment: 0,
+                    },
+                    &format!("TrimLine ({mname})"),
+                    None,
+                );
+                assert_refused_atomically(
+                    &t,
+                    Command::ExtendLine {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        at_start: true,
+                    },
+                    &format!("ExtendLine ({mname})"),
+                    None,
+                );
+            }
+
+            // 5. CleanUpPoints on B while twin carries !is_active seam on the collinear split edge.
+            {
+                let t0 = base_two_panel();
+                let split = authoring::apply(
+                    &t0,
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                )
+                .unwrap();
+                let new_edge = split.template.panels[1]
+                    .polygon
+                    .as_ref()
+                    .unwrap()
+                    .edges
+                    .iter()
+                    .find(|e| e.starts_with("edge_1_"))
+                    .unwrap()
+                    .clone();
+                let (mut t, twin) = add_linked_twin(&split.template, "B");
+                attach_live_seam(&mut t, "s_twin", &twin, &new_edge, mode);
+                assert_refused_atomically(
+                    &t,
+                    Command::CleanUpPoints {
+                        panels: vec!["B".into()],
+                        overlap_m: 1e-4,
+                        straight_degrees: Some(1.0),
+                    },
+                    &format!("CleanUpPoints ({mname})"),
+                    None,
+                );
+            }
+
+            // 6. OptimizeCurvePoints on B while twin carries !is_active seam on a smooth curved outer edge.
+            {
+                let t0 = base_two_panel();
+                // Bend edge_1 gently and split it so its midpoint is a smooth removable curve vertex.
+                let mut poly = t0.panels[1].polygon.clone().unwrap();
+                let a = poly.points[0];
+                let b = poly.points[1];
+                poly.curves.insert(
+                    "edge_1".into(),
+                    [
+                        a + (b - a) / 3.0 + DVec2::new(0.0, -0.02),
+                        a + (b - a) * (2.0 / 3.0) + DVec2::new(0.0, -0.02),
+                    ],
+                );
+                let mut t1 = authoring::apply(
+                    &t0,
+                    Command::Shape {
+                        panel: "B".into(),
+                        polygon: poly,
+                    },
+                )
+                .unwrap()
+                .template;
+                let half_len =
+                    authoring::edge_length(t1.panels[1].polygon.as_ref().unwrap(), "edge_1")
+                        .unwrap()
+                        * 0.5;
+                t1 = authoring::apply(
+                    &t1,
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: half_len,
+                    },
+                )
+                .unwrap()
+                .template;
+                let new_edge = t1.panels[1]
+                    .polygon
+                    .as_ref()
+                    .unwrap()
+                    .edges
+                    .iter()
+                    .find(|e| e.starts_with("edge_1_"))
+                    .unwrap()
+                    .clone();
+                let (mut t, twin) = add_linked_twin(&t1, "B");
+                attach_live_seam(&mut t, "s_twin", &twin, &new_edge, mode);
+                assert_refused_atomically(
+                    &t,
+                    Command::OptimizeCurvePoints {
+                        panels: vec!["B".into()],
+                        ratio: 0.0,
+                    },
+                    &format!("OptimizeCurvePoints outer edge ({mname})"),
+                    None,
+                );
+            }
+
+            // 7. OptimizeCurvePoints on B while twin carries !is_active seam on a curved internal line.
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "curve_line".into(),
+                        points: vec![
+                            DVec2::new(0.03, 0.10),
+                            DVec2::new(0.10, 0.12),
+                            DVec2::new(0.17, 0.10),
+                        ],
+                        tangents: vec![
+                            DVec2::new(0.02, 0.01),
+                            DVec2::new(0.02, 0.0),
+                            DVec2::new(0.02, -0.01),
+                        ],
+                        closed: false,
+                        group: None,
+                    });
+                let (mut t, twin) = add_linked_twin(&t, "B");
+                attach_live_seam(&mut t, "s_twin", &twin, "curve_line", mode);
+                assert_refused_atomically(
+                    &t,
+                    Command::OptimizeCurvePoints {
+                        panels: vec!["B".into()],
+                        ratio: 0.0,
+                    },
+                    &format!("OptimizeCurvePoints internal line ({mname})"),
+                    None,
+                );
+            }
+
+            // 8. ReplaceOutline on unlinked B with !is_active seam on old outer edge or shape,
+            //    and on linked B (refused by mirror_links guard).
+            {
+                let mut t = base_two_panel();
+                t.panels[1]
+                    .polygon
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .push(InternalLine {
+                        id: "shape_1".into(),
+                        points: vec![
+                            DVec2::new(0.04, 0.04),
+                            DVec2::new(0.16, 0.04),
+                            DVec2::new(0.16, 0.16),
+                            DVec2::new(0.04, 0.16),
+                        ],
+                        tangents: vec![DVec2::ZERO; 4],
+                        closed: true,
+                        group: None,
+                    });
+                // 8a. Unlinked B with !is_active seam on old outline edge_1.
+                let mut t_edge = t.clone();
+                attach_live_seam(&mut t_edge, "s_out", "B", "edge_1", mode);
+                assert_refused_atomically(
+                    &t_edge,
+                    Command::ReplaceOutline {
+                        panel: "B".into(),
+                        line: "shape_1".into(),
+                    },
+                    &format!("ReplaceOutline unlinked outer edge ({mname})"),
+                    None,
+                );
+                // 8b. Unlinked B with !is_active seam on shape_1.
+                let mut t_shape = t.clone();
+                attach_live_seam(&mut t_shape, "s_shape", "B", "shape_1", mode);
+                assert_refused_atomically(
+                    &t_shape,
+                    Command::ReplaceOutline {
+                        panel: "B".into(),
+                        line: "shape_1".into(),
+                    },
+                    &format!("ReplaceOutline unlinked shape ({mname})"),
+                    None,
+                );
+                // 8c. Linked B with !is_active seam on twin.
+                let (mut t_linked, twin) = add_linked_twin(&t, "B");
+                attach_live_seam(&mut t_linked, "s_twin", &twin, "edge_1", mode);
+                assert_refused_atomically(
+                    &t_linked,
+                    Command::ReplaceOutline {
+                        panel: "B".into(),
+                        line: "shape_1".into(),
+                    },
+                    &format!("ReplaceOutline linked ({mname})"),
+                    None,
+                );
+            }
+        }
+    }
+}

@@ -2783,10 +2783,11 @@ fn moved_notch(
         .map(|(_, e, new)| (e.clone(), *new))
 }
 
-fn seam_uses(template: &GarmentTemplate, panel: &str, edge: &str) -> bool {
+pub(super) fn seam_uses(template: &GarmentTemplate, panel: &str, edge: &str) -> bool {
+    let panels = panel_and_mirror_partners(template, panel);
     template.seams.iter().any(|seam| {
         seam.references()
-            .any(|r| r.panel == panel && r.edge.as_deref() == Some(edge))
+            .any(|r| panels.iter().any(|p| p == &r.panel) && r.edge.as_deref() == Some(edge))
     })
 }
 
@@ -3232,10 +3233,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             selected = Some(panel);
         }
         Command::RemoveLine { panel, line } => {
-            if template.seams.iter().any(|s| {
-                s.references()
-                    .any(|r| r.panel == panel && r.edge.as_ref() == Some(&line))
-            }) {
+            if seam_uses(&template, &panel, &line) {
                 return Err("Remove the seam before deleting its internal line".into());
             }
             let p = template
@@ -3298,10 +3296,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             selected = Some(panel);
         }
         Command::ConvertToHole { panel, line } => {
-            if template.seams.iter().any(|s| {
-                s.references()
-                    .any(|r| r.panel == panel && r.edge.as_ref() == Some(&line))
-            }) {
+            if seam_uses(&template, &panel, &line) {
                 return Err("Remove the seam on this shape before cutting it out".into());
             }
             let index = panel_index(&template, &panel)?;
@@ -3329,10 +3324,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 .ok_or("Hole not found")?
                 .edges
                 .clone();
-            if template.seams.iter().any(|s| {
-                s.references()
-                    .any(|r| r.panel == panel && r.edge.as_ref().is_some_and(|e| edges.contains(e)))
-            }) {
+            if edges.iter().any(|e| seam_uses(&template, &panel, e)) {
                 return Err("Remove the seams on this hole before filling it".into());
             }
             let poly = template.panels[index].polygon.as_mut().unwrap();
@@ -5029,8 +5021,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 .position(|p| p.id == panel)
                 .ok_or("Panel not found")?;
             let origin = layout(&template, index);
-            let p = &mut template.panels[index];
-            let old = p
+            let old = template.panels[index]
                 .polygon
                 .clone()
                 .ok_or("Convert the rectangular pattern before editing")?;
@@ -5054,6 +5045,15 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     }
                 }
             }
+            if let Some(edge) = removed_interior
+                .iter()
+                .find(|e| seam_uses(&template, &panel, e))
+            {
+                return Err(format!(
+                    "Remove the seam on boundary {edge} before deleting it"
+                ));
+            }
+            let p = &mut template.panels[index];
             let n = old.points.len();
             let mut changed_edges = std::collections::BTreeSet::new();
             for i in 0..n {
