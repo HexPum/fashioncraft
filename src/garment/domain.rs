@@ -365,7 +365,10 @@ pub(crate) fn validate_and_arrange_raw(
             simple(&points, false)?;
         }
         if outer.len() < 3 {
-            return Err("The internal line must stay inside the fabric".into());
+            return Err(format!(
+                "The internal line must stay inside the fabric ('{}')",
+                line.id
+            ));
         }
         line_samples.push(points);
     }
@@ -511,7 +514,10 @@ pub fn validate(poly: &PolygonPattern, outer: &[DVec2]) -> Result<(), String> {
             } else {
                 simple(&points, false)?;
             }
-            return Err("The internal line must stay inside the fabric".into());
+            return Err(format!(
+                "The internal line must stay inside the fabric ('{}')",
+                line.id
+            ));
         }
         return Ok(());
     }

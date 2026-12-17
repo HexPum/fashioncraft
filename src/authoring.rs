@@ -2414,6 +2414,40 @@ fn reattach_edited_edges(
     Ok(())
 }
 
+/// Scale a panel in material coordinates, normalize its bounds, and re-attach any internal-line
+/// points that touched curved outer edges before scaling (by boundary identity + material
+/// arclength). Panels without curved edges and lines not touching curved edges stay bit-identical.
+fn scale_panel_and_normalize(panel: &mut Panel, pivot: DVec2, scale: DVec2) -> Result<(), String> {
+    let curved_att = match panel.polygon.as_ref() {
+        Some(poly) if !poly.curves.is_empty() && !poly.lines.is_empty() => {
+            shapes::capture_edge_attachments(poly, |e| poly.curves.contains_key(e), false)?
+        }
+        _ => Vec::new(),
+    };
+    arrange2d::scale_panel_material(panel, pivot, scale)?;
+    normalize(panel);
+    if !curved_att.is_empty()
+        && let Some(poly) = panel.polygon.as_mut()
+    {
+        if (scale.x - scale.y).abs() <= 1e-12 {
+            reattach_edited_edges(poly, &curved_att, |_, _| false)?;
+        } else {
+            let moved_lines = shapes::reattach_edge_attachments_projected(poly, &curved_att)?;
+            if !moved_lines.is_empty()
+                && let Err(e) = poly.validate_for_build()
+            {
+                let names = moved_lines
+                    .iter()
+                    .map(|n| format!("'{n}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!("Boundary edit breaks internal line {names}: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remap_anchors(
     panel: &mut Panel,
     indices: &[usize],
@@ -3243,10 +3277,9 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let index = panel_index(&template, &panel)?;
             let p = &mut template.panels[index];
             let pivot = DVec2::new(p.pattern.width, p.pattern.height) * 0.5;
-            arrange2d::scale_panel_material(p, pivot, scale)?;
             // `normalize` moves the board origin by the new bounds' corner, so the piece stays
-            // centred where it was.
-            normalize(p);
+            // centred where it was; touching ends on curved edges re-attach after re-flattening.
+            scale_panel_and_normalize(p, pivot, scale)?;
             selected = Some(panel);
         }
         Command::RunScript { template: new } => {
@@ -3277,8 +3310,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 let index = panel_index(&template, panel)?;
                 let p = &mut template.panels[index];
                 let pivot = DVec2::new(p.pattern.width, p.pattern.height) * 0.5;
-                arrange2d::scale_panel_material(p, pivot, *scale)?;
-                normalize(p);
+                scale_panel_and_normalize(p, pivot, *scale)?;
             }
             for seam in &mut template.seams {
                 if seam
@@ -5394,7 +5426,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             };
             let whole = len_in + len_out;
             let f = len_in / whole;
-            let remove_att = if curve_in.is_some() || curve_out.is_some() {
+            let incident_att: Vec<shapes::EdgeTouchAttachment> = if !before.lines.is_empty() {
                 shapes::capture_edge_attachments(&before, |e| e == incoming || e == outgoing, true)?
                     .into_iter()
                     .filter_map(|mut att| {
@@ -5418,6 +5450,11 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                         Some(att)
                     })
                     .collect()
+            } else {
+                Vec::new()
+            };
+            let remove_att = if joined.is_some() {
+                incident_att.clone()
             } else {
                 Vec::new()
             };
@@ -5469,6 +5506,48 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 && let Some(polygon) = p.polygon.as_mut()
             {
                 reattach_edited_edges(polygon, &remove_att, |_, _| false)?;
+            } else if joined.is_none()
+                && !incident_att.is_empty()
+                && let Some(polygon) = p.polygon.as_ref()
+            {
+                // Removing a genuine corner moves the outline: if a touching line stayed inside
+                // a newly expanded reflex corner, refuse clearly naming the line instead of
+                // silently detaching it.
+                let outer = polygon.outer_points()?;
+                let mut detached: std::collections::BTreeSet<&str> =
+                    std::collections::BTreeSet::new();
+                for att in &incident_att {
+                    if let Some(line) = polygon.lines.iter().find(|l| l.id == att.line_id)
+                        && let Some(&pt) = line.points.get(att.point_idx)
+                    {
+                        let dist = (0..outer.len())
+                            .map(|k| {
+                                let (p0, p1) = (outer[k], outer[(k + 1) % outer.len()]);
+                                let ab = p1 - p0;
+                                let len2 = ab.length_squared();
+                                let t = if len2 > 0.0 {
+                                    ((pt - p0).dot(ab) / len2).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                pt.distance(p0 + ab * t)
+                            })
+                            .fold(f64::INFINITY, f64::min);
+                        if dist > 1e-9 {
+                            detached.insert(&att.line_id);
+                        }
+                    }
+                }
+                if !detached.is_empty() {
+                    let names = detached
+                        .into_iter()
+                        .map(|n| format!("'{n}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!(
+                        "Boundary edit breaks internal line {names}: removing this point detaches it from the outline"
+                    ));
+                }
             }
             if p.cutting.fold_edge.as_deref() == Some(outgoing.as_str()) {
                 p.cutting.fold_edge = Some(incoming.clone());

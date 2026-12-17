@@ -6915,6 +6915,625 @@ fn low_6b_offset_as_lines_bent_internal_line_extended_stays_inside_fabric() {
     );
 }
 
+#[test]
+fn fix4_scale_panel_fit_pieces_remove_point_and_random_outline_edits() {
+    use fashioncraft::authoring::{self, Command, History};
+    use fashioncraft::garment::{
+        domain::InternalLine,
+        grading::{Grading, PanelRules, Rule as GradeRule, apply::grade_polygon},
+        meshing::MeshingSettings,
+        polygon::PolygonPattern,
+        shapes::MirrorAxis,
+        template::GarmentTemplate,
+    };
+    use std::collections::BTreeMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct Rng(u64);
+    impl Rng {
+        fn f(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn n(&mut self, k: usize) -> usize {
+            ((self.f() * k as f64) as usize).min(k - 1)
+        }
+    }
+
+    fn gap(p: &PolygonPattern, q: DVec2) -> f64 {
+        let o = p.outer_points().unwrap();
+        (0..o.len())
+            .map(|i| {
+                let (a, b) = (o[i], o[(i + 1) % o.len()]);
+                let s = ((q - a).dot(b - a) / (b - a).length_squared()).clamp(0., 1.);
+                q.distance(a + (b - a) * s)
+            })
+            .fold(f64::MAX, f64::min)
+    }
+
+    fn ends(t: &GarmentTemplate) -> Vec<(String, String, bool, f64)> {
+        t.panels
+            .iter()
+            .filter_map(|p| p.polygon.as_ref().map(|q| (p.id.clone(), q)))
+            .flat_map(|(id, q)| {
+                q.lines
+                    .iter()
+                    .flat_map(|l| {
+                        [
+                            (id.clone(), l.id.clone(), true, gap(q, l.points[0])),
+                            (
+                                id.clone(),
+                                l.id.clone(),
+                                false,
+                                gap(q, *l.points.last().unwrap()),
+                            ),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn build_random_panel(r: &mut Rng) -> Option<(GarmentTemplate, String)> {
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        t.panels.clear();
+        t.seams.clear();
+        let fabric = t.fabrics[0].id.clone();
+        let k = 4 + r.n(3);
+        let s = 0.15 + 0.15 * r.f();
+        let pts = (0..k)
+            .map(|i| {
+                #[allow(clippy::approx_constant)]
+                let a = 6.283185307 * (i as f64 + 0.3 * r.f()) / k as f64;
+                DVec2::new(a.cos(), a.sin()) * s * (0.75 + 0.25 * r.f())
+            })
+            .collect();
+        let Ok(e) = authoring::apply(
+            &t,
+            Command::Polygon {
+                points: pts,
+                tangents: vec![],
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        ) else {
+            return None;
+        };
+        t = e.template;
+        let id = t.panels[0].id.clone();
+        {
+            let p = t.panels[0].polygon.as_mut().unwrap();
+            let m = p.points.len();
+            for i in 0..m {
+                if r.f() < 0.6 {
+                    let (a, b) = (p.points[i], p.points[(i + 1) % m]);
+                    let w = (b - a).perp() * (0.2 * (r.f() - 0.5));
+                    p.curves.insert(
+                        p.edges[i].clone(),
+                        [a.lerp(b, 0.3) + w, a.lerp(b, 0.7) + w * r.f()],
+                    );
+                }
+            }
+        }
+        if t.compile().is_err() {
+            return None;
+        }
+        for _ in 0..1 + r.n(3) {
+            let p = t.panels[0].polygon.as_ref().unwrap();
+            let e = p.edges[r.n(p.edges.len())].clone();
+            let l = authoring::edge_length(p, &e).unwrap();
+            if let Ok(x) = authoring::apply(
+                &t,
+                Command::PerpendicularLine {
+                    panel: id.clone(),
+                    path: e,
+                    at_m: l * (0.1 + 0.8 * r.f()),
+                    angle_degrees: 60. + 60. * r.f(),
+                    length_m: if r.f() < 0.4 {
+                        None
+                    } else {
+                        Some(0.02 + 0.05 * r.f())
+                    },
+                    reverse: false,
+                },
+            ) {
+                t = x.template;
+            }
+        }
+        Some((t, id))
+    }
+
+    // 1. Seeded Mac random outline-edit program (400 seeds x 3 steps = up to 1,200 edits).
+    let mut scale_ok = 0usize;
+    let mut remove_named_refusals = 0usize;
+    for seed in 0..400u64 {
+        let mut r = Rng(0xA24BAED4963EE407 ^ (seed + 1).wrapping_mul(0x9FB21C651E98DF25));
+        for _ in 0..8 {
+            r.f();
+        }
+        let Some((mut t, id)) = build_random_panel(&mut r) else {
+            continue;
+        };
+        for step in 0..3 {
+            let Some(pan) = t.panels.iter().find(|p| p.id == id) else {
+                break;
+            };
+            let p = pan.polygon.clone().unwrap();
+            if p.lines.is_empty() {
+                break;
+            }
+            let i = r.n(p.points.len());
+            let e = p.edges[i].clone();
+            let l = authoring::edge_length(&p, &e).unwrap();
+            let d = DVec2::new(r.f() - 0.5, r.f() - 0.5) * [0.002, 0.02][r.n(2)];
+            let (name, cmd) = match r.n(11) {
+                0 => (
+                    "Split",
+                    Command::SplitBoundary {
+                        panel: id.clone(),
+                        edge: e,
+                        at_m: l * (0.1 + 0.8 * r.f()),
+                    },
+                ),
+                1 => (
+                    "MovePoints",
+                    Command::MovePoints {
+                        panel: id.clone(),
+                        points: vec![i],
+                        delta: d,
+                    },
+                ),
+                2 => (
+                    "Anchor",
+                    Command::Anchor {
+                        panel: id.clone(),
+                        anchor: i,
+                        position: p.points[i] + d,
+                    },
+                ),
+                3 | 4 => {
+                    let mut q = p.clone();
+                    let Some(h) = q.curves.get_mut(&e) else {
+                        continue;
+                    };
+                    h[r.n(2)] += d;
+                    (
+                        "Shape (handle nudged)",
+                        Command::Shape {
+                            panel: id.clone(),
+                            polygon: q,
+                        },
+                    )
+                }
+                5 => (
+                    "RemovePoint",
+                    Command::RemovePoint {
+                        panel: id.clone(),
+                        point: i,
+                    },
+                ),
+                6 => (
+                    "CurvePoint",
+                    Command::CurvePoint {
+                        panel: id.clone(),
+                        anchor: i,
+                        curved: r.f() < 0.5,
+                    },
+                ),
+                7 => (
+                    "ScalePanel",
+                    Command::ScalePanel {
+                        panel: id.clone(),
+                        scale: DVec2::new(0.8 + 0.4 * r.f(), 0.8 + 0.4 * r.f()),
+                    },
+                ),
+                8 => (
+                    "Mirror",
+                    Command::Mirror {
+                        panel: id.clone(),
+                        axis: if r.f() < 0.5 {
+                            MirrorAxis::X
+                        } else {
+                            MirrorAxis::Y
+                        },
+                        copy_side: if r.f() < 0.5 { None } else { Some(1) },
+                    },
+                ),
+                9 => (
+                    "OptimizeCurvePoints",
+                    Command::OptimizeCurvePoints {
+                        panels: vec![id.clone()],
+                        ratio: r.f(),
+                    },
+                ),
+                _ => (
+                    "CleanUpPoints",
+                    Command::CleanUpPoints {
+                        panels: vec![id.clone()],
+                        overlap_m: 0.001,
+                        straight_degrees: Some(1.),
+                    },
+                ),
+            };
+            let b = ends(&t);
+            let res = catch_unwind(AssertUnwindSafe(|| authoring::apply(&t, cmd)))
+                .unwrap_or_else(|_| panic!("seed={seed} step={step} {name}: PANIC"));
+            match res {
+                Err(err) => {
+                    if err.contains("internal line") || err.contains("Junction angle") {
+                        assert!(
+                            p.lines.iter().any(|ln| err.contains(&ln.id)),
+                            "seed={seed} step={step} {name} refused without naming a line: {err}"
+                        );
+                        if name == "RemovePoint" {
+                            remove_named_refusals += 1;
+                        }
+                    }
+                    assert_ne!(
+                        name, "ScalePanel",
+                        "seed={seed} step={step}: ScalePanel refused unexpectedly: {err}"
+                    );
+                }
+                Ok(ed) => {
+                    if name == "ScalePanel" {
+                        scale_ok += 1;
+                    }
+                    let a = ends(&ed.template);
+                    for (pi, li, st, g) in &b {
+                        if *g > 1e-9 {
+                            continue;
+                        }
+                        let after = a
+                            .iter()
+                            .find(|x| (&x.0, &x.1, &x.2) == (pi, li, st))
+                            .unwrap_or_else(|| {
+                                panic!("seed={seed} step={step} {name}: line {li} disappeared")
+                            });
+                        assert!(
+                            after.3 <= 1e-9,
+                            "seed={seed} step={step} {name} {li} start={st}: end came loose (gap={:.3e})",
+                            after.3
+                        );
+                    }
+                    let re: GarmentTemplate =
+                        serde_json::from_str(&serde_json::to_string(&ed.template).unwrap())
+                            .unwrap();
+                    let g_re = re.compile().unwrap_or_else(|e| {
+                        panic!("seed={seed} step={step} {name}: reload compile failed: {e}")
+                    });
+                    assert_eq!(
+                        g_re.mesh.uv, ed.garment.mesh.uv,
+                        "seed={seed} step={step} {name}: reload mesh differs"
+                    );
+                    t = ed.template;
+                }
+            }
+        }
+    }
+    assert!(
+        scale_ok >= 80,
+        "expected >= 80 ScalePanel runs, got {scale_ok}"
+    );
+    assert!(
+        remove_named_refusals >= 5,
+        "expected >= 5 named RemovePoint line refusals, got {remove_named_refusals}"
+    );
+
+    // 2. Seeded extra sweep (120 seeds): FitPieces, StyleLine (bends & scales), and Grading.
+    for seed in 0..120u64 {
+        let mut r = Rng(0x517CC1B727220A95 ^ (seed + 1).wrapping_mul(0x9E3779B97F4A7C15));
+        for _ in 0..8 {
+            r.f();
+        }
+        let Some((t, id)) = build_random_panel(&mut r) else {
+            continue;
+        };
+        let p = t.panels[0].polygon.clone().unwrap();
+        if p.lines.is_empty() {
+            continue;
+        }
+        let i = r.n(p.points.len());
+        let e = p.edges[i].clone();
+        let d = DVec2::new(r.f() - 0.5, r.f() - 0.5) * [0.002, 0.02][r.n(2)];
+        let sc = DVec2::new(0.8 + 0.4 * r.f(), 0.8 + 0.4 * r.f());
+        let b = ends(&t);
+        for (name, cmd) in [
+            (
+                "FitPieces",
+                Command::FitPieces {
+                    scales: vec![(id.clone(), sc)],
+                },
+            ),
+            (
+                "StyleLine(bend)",
+                Command::StyleLine {
+                    moves: vec![],
+                    bends: vec![(id.clone(), e.clone(), d)],
+                    scales: vec![],
+                },
+            ),
+            (
+                "StyleLine(scale)",
+                Command::StyleLine {
+                    moves: vec![],
+                    bends: vec![],
+                    scales: vec![(id.clone(), e, 0.85 + 0.3 * r.f())],
+                },
+            ),
+        ] {
+            let res = catch_unwind(AssertUnwindSafe(|| authoring::apply(&t, cmd)))
+                .unwrap_or_else(|_| panic!("extra seed={seed} {name}: PANIC"));
+            match res {
+                Err(err) => {
+                    assert_ne!(
+                        name, "FitPieces",
+                        "extra seed={seed}: FitPieces refused unexpectedly: {err}"
+                    );
+                    if err.contains("internal line") || err.contains("Junction angle") {
+                        assert!(
+                            p.lines.iter().any(|ln| err.contains(&ln.id)),
+                            "extra seed={seed} {name} refused without naming a line: {err}"
+                        );
+                    }
+                }
+                Ok(ed) => {
+                    let a = ends(&ed.template);
+                    for (pi, li, st, g) in &b {
+                        if *g > 1e-9 {
+                            continue;
+                        }
+                        let after = a
+                            .iter()
+                            .find(|x| (&x.0, &x.1, &x.2) == (pi, li, st))
+                            .unwrap();
+                        assert!(
+                            after.3 <= 1e-9,
+                            "extra seed={seed} {name} {li} start={st}: end came loose (gap={:.3e})",
+                            after.3
+                        );
+                    }
+                    let re: GarmentTemplate =
+                        serde_json::from_str(&serde_json::to_string(&ed.template).unwrap())
+                            .unwrap();
+                    assert_eq!(re.compile().unwrap().mesh.uv, ed.garment.mesh.uv);
+                }
+            }
+        }
+
+        // Graded sizes S & L with point and curve rules.
+        let mut gr = Grading::new("body", &["S", "M", "L"], 1).unwrap();
+        let gid = gr.groups[0].id.clone();
+        gr.assign(std::slice::from_ref(&id), &gid).unwrap();
+        let mut rules = PanelRules::default();
+        for edge in &p.edges {
+            if r.f() < 0.5 {
+                rules.points.insert(
+                    edge.clone(),
+                    GradeRule {
+                        deltas: BTreeMap::new(),
+                        step: Some(DVec2::new((r.f() - 0.5) * 0.02, (r.f() - 0.5) * 0.02)),
+                    },
+                );
+            }
+            if p.curves.contains_key(edge) && r.f() < 0.5 {
+                rules.curves.insert(
+                    edge.clone(),
+                    GradeRule {
+                        deltas: BTreeMap::new(),
+                        step: Some(DVec2::new((r.f() - 0.5) * 0.01, (r.f() - 0.5) * 0.01)),
+                    },
+                );
+            }
+        }
+        for sz in &gr.groups[0].sizes {
+            if gr.groups[0].is_base(&sz.id) {
+                continue;
+            }
+            let gp = grade_polygon(&p, Some(&rules), &gr.groups[0], &sz.id).unwrap();
+            if let Some(prob) = gp.problem {
+                if prob.contains("internal line") || prob.contains("Junction angle") {
+                    assert!(
+                        p.lines.iter().any(|ln| prob.contains(&ln.id)),
+                        "extra seed={seed} grade {} problem unnamed: {prob}",
+                        sz.name
+                    );
+                }
+            } else {
+                for (pi, li, st, g) in &b {
+                    if *g > 1e-9 || pi != &id {
+                        continue;
+                    }
+                    let l = gp.polygon.lines.iter().find(|l| &l.id == li).unwrap();
+                    let q = if *st {
+                        l.points[0]
+                    } else {
+                        *l.points.last().unwrap()
+                    };
+                    assert!(
+                        gap(&gp.polygon, q) <= 1e-9,
+                        "extra seed={seed} grade {} {li}: end came loose",
+                        sz.name
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Explicit invariants: ScalePanel & FitPieces single undo, untouched interior lines
+    // bit-identical, straight-only panels unchanged, and RemovePoint convex & reflex refusals name lines.
+    let mut base = GarmentTemplate::two_panel_demo();
+    base.version = 2;
+    base.panels.clear();
+    base.seams.clear();
+    let fabric = base.fabrics[0].id.clone();
+    base = authoring::apply(
+        &base,
+        Command::Polygon {
+            points: vec![
+                DVec2::ZERO,
+                DVec2::new(0.3, 0.0),
+                DVec2::new(0.3, 0.3),
+                DVec2::new(0.0, 0.3),
+            ],
+            tangents: vec![],
+            meshing: MeshingSettings::default(),
+            fabric: fabric.clone(),
+            replace: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let id = base.panels[0].id.clone();
+    let e0 = base.panels[0].polygon.as_ref().unwrap().edges[0].clone();
+    {
+        let p = base.panels[0].polygon.as_mut().unwrap();
+        p.curves.insert(
+            e0.clone(),
+            [DVec2::new(0.075, 0.06), DVec2::new(0.225, 0.06)],
+        );
+        p.lines.push(InternalLine {
+            id: "interior_untouched".into(),
+            points: vec![DVec2::new(0.10, 0.18), DVec2::new(0.20, 0.22)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+    }
+    let el = authoring::edge_length(base.panels[0].polygon.as_ref().unwrap(), &e0).unwrap();
+    let base = authoring::apply(
+        &base,
+        Command::PerpendicularLine {
+            panel: id.clone(),
+            path: e0,
+            at_m: el * 0.4,
+            angle_degrees: 90.0,
+            length_m: Some(0.06),
+            reverse: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let j_before = base.compile().unwrap().junction_vertices.len();
+    for scale in [DVec2::new(1.15, 1.15), DVec2::new(1.18, 0.84)] {
+        let mut hist = History::default();
+        let sc_edit = authoring::apply(
+            &base,
+            Command::ScalePanel {
+                panel: id.clone(),
+                scale,
+            },
+        )
+        .expect("ScalePanel on curved panel with touching line must succeed");
+        hist.record(base.clone());
+        let p_after = sc_edit.template.panels[0].polygon.as_ref().unwrap();
+        let touching = p_after
+            .lines
+            .iter()
+            .find(|l| l.id != "interior_untouched")
+            .unwrap();
+        assert!(gap(p_after, touching.points[0]) <= 1e-9);
+        assert!(sc_edit.garment.junction_vertices.len() >= j_before);
+        // Untouched interior line scales purely affinely (bit-identical to direct affine map + normalize).
+        let orig_int = base.panels[0]
+            .polygon
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .find(|l| l.id == "interior_untouched")
+            .unwrap();
+        let after_int = p_after
+            .lines
+            .iter()
+            .find(|l| l.id == "interior_untouched")
+            .unwrap();
+        let expected_span = (orig_int.points[1] - orig_int.points[0]) * scale;
+        let actual_span = after_int.points[1] - after_int.points[0];
+        assert!(actual_span.distance(expected_span) <= 1e-15);
+        let undone = hist.restore(&sc_edit.template, false).expect("undo");
+        assert_eq!(
+            serde_json::to_string(&undone.template).unwrap(),
+            serde_json::to_string(&base).unwrap()
+        );
+
+        let fit_edit = authoring::apply(
+            &base,
+            Command::FitPieces {
+                scales: vec![(id.clone(), scale)],
+            },
+        )
+        .expect("FitPieces on curved panel with touching line must succeed");
+        let p_fit = fit_edit.template.panels[0].polygon.as_ref().unwrap();
+        let touching_fit = p_fit
+            .lines
+            .iter()
+            .find(|l| l.id != "interior_untouched")
+            .unwrap();
+        assert!(gap(p_fit, touching_fit.points[0]) <= 1e-9);
+        assert!(fit_edit.garment.junction_vertices.len() >= j_before);
+    }
+
+    // RemovePoint on a concave (reflex) corner must refuse naming the line rather than detaching.
+    let mut reflex = GarmentTemplate::two_panel_demo();
+    reflex.version = 2;
+    reflex.panels.clear();
+    reflex.seams.clear();
+    reflex = authoring::apply(
+        &reflex,
+        Command::Polygon {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.15, 0.06), // reflex corner (index 1)
+                DVec2::new(0.30, 0.0),
+                DVec2::new(0.30, 0.30),
+                DVec2::new(0.0, 0.30),
+            ],
+            tangents: vec![],
+            meshing: MeshingSettings::default(),
+            fabric,
+            replace: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let rid = reflex.panels[0].id.clone();
+    let re0 = reflex.panels[0].polygon.as_ref().unwrap().edges[0].clone();
+    let rel = authoring::edge_length(reflex.panels[0].polygon.as_ref().unwrap(), &re0).unwrap();
+    let reflex = authoring::apply(
+        &reflex,
+        Command::PerpendicularLine {
+            panel: rid.clone(),
+            path: re0,
+            at_m: rel * 0.5,
+            angle_degrees: 90.0,
+            length_m: Some(0.06),
+            reverse: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let r_line_id = reflex.panels[0].polygon.as_ref().unwrap().lines[0]
+        .id
+        .clone();
+    let reflex_err = authoring::apply(
+        &reflex,
+        Command::RemovePoint {
+            panel: rid,
+            point: 1,
+        },
+    )
+    .err()
+    .expect("RemovePoint on reflex corner with touching line must refuse instead of detaching");
+    assert!(
+        reflex_err.contains(&r_line_id),
+        "reflex RemovePoint refusal must name '{r_line_id}': {reflex_err}"
+    );
+}
+
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;
 

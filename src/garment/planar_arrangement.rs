@@ -981,6 +981,7 @@ impl PlanarArrangement {
 
         // Condition 2 & 3: Outer/Hole atomic edges bound material on exactly 1 side;
         // Line atomic edges have >= 1 incident material face.
+        let mut outside_lines: BTreeSet<&str> = BTreeSet::new();
         for e in &self.edges {
             let mat_count = edge_mat_faces.get(&(e.u, e.v)).map_or(0, Vec::len);
             let has_outer = e.provenance.iter().any(|p| p.source == SourceId::Outer);
@@ -1000,8 +1001,22 @@ impl PlanarArrangement {
                 return Err("Boundary edge does not bound material on exactly one side".into());
             }
             if has_line && mat_count == 0 {
-                return Err("The internal line must stay inside the fabric".into());
+                for &p in &e.provenance {
+                    if matches!(p.source, SourceId::Line(_)) {
+                        outside_lines.insert(self.semantic_name(p));
+                    }
+                }
             }
+        }
+        if !outside_lines.is_empty() {
+            let names = outside_lines
+                .into_iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "The internal line must stay inside the fabric ({names})"
+            ));
         }
 
         if mat_faces.is_empty() {

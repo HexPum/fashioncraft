@@ -294,6 +294,51 @@ pub(crate) fn reattach_edge_attachments(
     Ok(touched_lines.into_iter().collect())
 }
 
+/// Re-attach recorded internal-line points onto their post-edit outer edges by projecting each
+/// already-transformed point onto the same named edge's re-flattened polyline and snapping it to
+/// the resulting material arclength (preserving exact affine-scaled position under anisotropic
+/// scaling where arclength fraction changes).
+pub(crate) fn reattach_edge_attachments_projected(
+    poly: &mut PolygonPattern,
+    attachments: &[EdgeTouchAttachment],
+) -> Result<Vec<String>, String> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cache: BTreeMap<String, Vec<DVec2>> = BTreeMap::new();
+    let mut touched_lines: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for att in attachments {
+        let pts = if let Some(cached) = cache.get(&att.edge) {
+            cached
+        } else {
+            let flat = edge_polyline_by_name(poly, &att.edge)?;
+            cache.entry(att.edge.clone()).or_insert(flat)
+        };
+        if let Some(line) = poly.lines.iter_mut().find(|l| l.id == att.line_id)
+            && att.point_idx < line.points.len()
+        {
+            let (_, along, total) = project_onto_polyline(pts, line.points[att.point_idx]);
+            let frac = if total > 0.0 {
+                (along / total).clamp(0.0, 1.0)
+            } else {
+                att.fraction
+            };
+            line.points[att.point_idx] = outer_arclength_point(pts, frac);
+            touched_lines.insert(att.line_id.clone());
+        }
+    }
+    for line_id in &touched_lines {
+        if let Some(line) = poly.lines.iter().find(|l| &l.id == line_id)
+            && let Err(e) = line.samples()
+        {
+            return Err(format!(
+                "Boundary edit breaks internal line '{line_id}': {e}"
+            ));
+        }
+    }
+    Ok(touched_lines.into_iter().collect())
+}
+
 /// Reflect material geometry, restoring contour winding without renaming edges.
 /// Internal path parameter directions remain unchanged; contour directions reverse.
 pub fn mirror(poly: &mut PolygonPattern, axis: MirrorAxis, size: DVec2) {
