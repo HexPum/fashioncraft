@@ -967,13 +967,134 @@ pub struct CompiledLine {
     pub stiffness: f64,
 }
 
-/// The triangle holding the boundary edge (a, b), and its third vertex.
-fn edge_triangle(mesh: &crate::model::Mesh, a: usize, b: usize) -> Option<(usize, usize)> {
-    mesh.triangles.iter().enumerate().find_map(|(i, t)| {
-        let v = t.vertices;
-        (v.contains(&a) && v.contains(&b))
-            .then(|| (i, *v.iter().find(|x| **x != a && **x != b).unwrap()))
-    })
+/// Minimum relative wing altitude `|(k - p) × (q - p)| / (|k - p| · |q - p|)` (`sin α`)
+/// required for a seam-fold hinge wing `(p, q, k)` in initial 3D and (when same-panel) rest 2D.
+/// Sits 10+ orders of magnitude above floating-point collinearity noise (~1e-16..5.7e-14 on
+/// rotated lines) and well below legitimate mesh triangles, while keeping `energy::bending`
+/// gradients and local 3×3 Hessians well-conditioned in f64 even at maximum fold strength (1000).
+const MIN_SEAM_FOLD_WING_SIN: f64 = 1e-3;
+
+/// All triangles holding the edge `(a, b)`, each paired with its third vertex, in mesh order.
+fn edge_triangles(mesh: &crate::model::Mesh, a: usize, b: usize) -> Vec<(usize, usize)> {
+    mesh.triangles
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let v = t.vertices;
+            if v.contains(&a) && v.contains(&b) {
+                v.into_iter().find(|&x| x != a && x != b).map(|c| (i, c))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Relative sine of the angle of wing `(p, q, k)` if it is strictly non-flat in initial 3D
+/// and (when all three vertices belong to the same panel) in rest 2D UV coordinates.
+fn seam_fold_wing_sin(
+    mesh: &crate::model::Mesh,
+    x: &[DVec3],
+    vertex_panel: &[usize],
+    p: usize,
+    q: usize,
+    k: usize,
+) -> Option<f64> {
+    if p == q || k == p || k == q {
+        return None;
+    }
+    let e3 = x[q] - x[p];
+    let r3 = x[k] - x[p];
+    let e3_len = e3.length();
+    let r3_len = r3.length();
+    if !e3_len.is_finite() || !r3_len.is_finite() || e3_len <= 1e-12 || r3_len <= 1e-12 {
+        return None;
+    }
+    let denom3 = r3_len.max(1e-12) * e3_len;
+    let cross3 = r3.cross(e3).length();
+    if !cross3.is_finite() || cross3 <= MIN_SEAM_FOLD_WING_SIN * denom3 {
+        return None;
+    }
+    let mut min_sin = cross3 / denom3;
+    if vertex_panel[p] == vertex_panel[q] && vertex_panel[p] == vertex_panel[k] {
+        let e2 = mesh.uv[q] - mesh.uv[p];
+        let r2 = mesh.uv[k] - mesh.uv[p];
+        let e2_len = e2.length();
+        let r2_len = r2.length();
+        if !e2_len.is_finite() || !r2_len.is_finite() || e2_len <= 1e-12 || r2_len <= 1e-12 {
+            return None;
+        }
+        let denom2 = r2_len.max(1e-12) * e2_len;
+        let cross2 = r2.perp_dot(e2).abs();
+        if !cross2.is_finite() || cross2 <= MIN_SEAM_FOLD_WING_SIN * denom2 {
+            return None;
+        }
+        min_sin = min_sin.min(cross2 / denom2);
+    }
+    Some(min_sin)
+}
+
+/// Select the incident triangles `(ta, tb)` and oriented hinge vertices `[p, q, c, d]` for a
+/// seam-fold edge pair `(a0, a1)` / `(b0, b1)`.
+///
+/// Preserves the first mesh-order pair `(tas[0], tbs[0])` bit-identically whenever both wings
+/// are already non-flat. If the default pair has a flat wing (e.g. on a two-sided internal line
+/// at a crossing), searches the remaining incident triangle pairs — preferring consistent
+/// opposite seam winding (`winds(ta, a0, a1) != winds(tb, b0, b1)`) so front normals agree in
+/// `energy::bending` — and drops the hinge only when no valid pair exists.
+fn select_seam_fold_hinge(
+    mesh: &crate::model::Mesh,
+    x: &[DVec3],
+    vertex_panel: &[usize],
+    a0: usize,
+    a1: usize,
+    b0: usize,
+    b1: usize,
+) -> Option<(usize, usize, [usize; 4])> {
+    let tas = edge_triangles(mesh, a0, a1);
+    let tbs = edge_triangles(mesh, b0, b1);
+    let (Some(&(ta0, c0)), Some(&(tb0, d0))) = (tas.first(), tbs.first()) else {
+        return None;
+    };
+    let check_pair =
+        |(ta, c): (usize, usize), (_tb, d): (usize, usize)| -> Option<([usize; 4], f64)> {
+            let (p, q) = if winds(&mesh.triangles[ta].vertices, a0, a1) {
+                (a0, a1)
+            } else {
+                (a1, a0)
+            };
+            let sc = seam_fold_wing_sin(mesh, x, vertex_panel, p, q, c)?;
+            let sd = seam_fold_wing_sin(mesh, x, vertex_panel, p, q, d)?;
+            Some(([p, q, c, d], sc.min(sd)))
+        };
+    if let Some((verts, _)) = check_pair((ta0, c0), (tb0, d0)) {
+        return Some((ta0, tb0, verts));
+    }
+    let mut best: Option<(bool, bool, f64, usize, usize, [usize; 4])> = None;
+    for (ia, &(ta, c)) in tas.iter().enumerate() {
+        let wa = winds(&mesh.triangles[ta].vertices, a0, a1);
+        for (ib, &(tb, d)) in tbs.iter().enumerate() {
+            if ia == 0 && ib == 0 {
+                continue;
+            }
+            let Some((verts, min_sin)) = check_pair((ta, c), (tb, d)) else {
+                continue;
+            };
+            let opposite_winding = wa != winds(&mesh.triangles[tb].vertices, b0, b1);
+            let keep_ta = ia == 0;
+            let better = match best {
+                None => true,
+                Some((b_opp, b_keep, b_sin, _, _, _)) => {
+                    (opposite_winding, keep_ta) > (b_opp, b_keep)
+                        || ((opposite_winding, keep_ta) == (b_opp, b_keep) && min_sin > b_sin)
+                }
+            };
+            if better {
+                best = Some((opposite_winding, keep_ta, min_sin, ta, tb, verts));
+            }
+        }
+    }
+    best.map(|(_, _, _, ta, tb, verts)| (ta, tb, verts))
 }
 
 /// Whether `vertices`, in winding order, run from `a` to `b`.
@@ -2121,25 +2242,17 @@ impl GarmentTemplate {
                 let t = 0.5 * (w[0] + w[1]);
                 let [(a0, _), (a1, _)] = a.point(t);
                 let [(b0, _), (b1, _)] = b.point(t);
-                let (Some((ta, c)), Some((tb, d))) = (
-                    edge_triangle(&out.mesh, a0, a1),
-                    edge_triangle(&out.mesh, b0, b1),
+                let Some((ta, tb, [p, q, c, d])) = select_seam_fold_hinge(
+                    &out.mesh,
+                    &out.initial_state.x,
+                    &out.vertex_material,
+                    a0,
+                    a1,
+                    b0,
+                    b1,
                 ) else {
                     continue;
                 };
-                // The edge in the winding order of its own triangle, so the first normal is
-                // that face's own.
-                let (p, q) = if winds(&out.mesh.triangles[ta].vertices, a0, a1) {
-                    (a0, a1)
-                } else {
-                    (a1, a0)
-                };
-                // Omit seam-fold hinges whose third or fourth vertex lies on the hinge edge
-                // itself (a zero-length side at acute outline corners or internal-line crossings,
-                // which produces NaN bending forces). Preserve non-zero-side `c == d` hinges.
-                if p == q || c == p || c == q || d == p || d == q {
-                    continue;
-                }
                 let e = out.mesh.uv[q] - out.mesh.uv[p];
                 let areas = out.mesh.triangles[ta].area + out.mesh.triangles[tb].area;
                 seam_hinges.push(crate::model::Hinge {
