@@ -152,10 +152,6 @@ fn format_edge_names(a: &str, b: Option<&str>) -> String {
 /// Exact historical outer-contour simplicity check matching `PolygonPattern::validate_for_build`:
 /// finite points, at least 3 vertices, every edge `>= 1 µm`, and no non-adjacent self-intersection
 /// at `eps = 1e-12 m` (no adjacent double-back rejection on the outer contour).
-pub(crate) fn simple_outline(points: &[DVec2]) -> Result<(), String> {
-    simple_outline_named(points, &[])
-}
-
 pub(crate) fn simple_outline_named(points: &[DVec2], edge_names: &[String]) -> Result<(), String> {
     if points.len() < 3 || points.iter().any(|p| !p.is_finite()) {
         return Err("Polygon outline requires at least 3 finite points".into());

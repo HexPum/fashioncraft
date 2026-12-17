@@ -649,7 +649,7 @@ fn final2_m1_new_dxf_aama_convert_returns_pair_budget_error_directly_without_dro
         ..Piece::default()
     };
 
-    let err = template::convert(&piece).err().expect(
+    let err = template::convert(&piece).expect_err(
         "DXF-AAMA convert must return Err directly on candidate segment-pair budget overflow",
     );
     assert!(
@@ -660,5 +660,219 @@ fn final2_m1_new_dxf_aama_convert_returns_pair_budget_error_directly_without_dro
         template::last_convert_mesh_builds(),
         1,
         "DXF-AAMA convert must fail on the first build without entering isolate_internal_lines"
+    );
+}
+
+#[test]
+fn final2_l1_new_unquoted_validate_errors_do_not_blame_clean_touched_lines() {
+    use fashioncraft::garment::{
+        domain::Hole,
+        markings::{Notch, NotchKind},
+    };
+
+    // 1. Hole left outside panel while 'T_right' re-attaches cleanly.
+    {
+        let mut t = poly_template(vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.40, 0.0),
+            DVec2::new(0.40, 0.30),
+            DVec2::new(0.0, 0.30),
+        ]);
+        let poly = t.panels[0].polygon.as_mut().unwrap();
+        poly.lines.push(InternalLine {
+            id: "T_right".into(),
+            points: vec![DVec2::new(0.25, 0.25), DVec2::new(0.40, 0.25)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        poly.holes.push(Hole {
+            points: vec![
+                DVec2::new(0.30, 0.02),
+                DVec2::new(0.30, 0.07),
+                DVec2::new(0.35, 0.07),
+                DVec2::new(0.35, 0.02),
+            ],
+            edges: vec!["h0".into(), "h1".into(), "h2".into(), "h3".into()],
+        });
+        let panel = t.panels[0].id.clone();
+        let err = authoring::apply(
+            &t,
+            Command::Anchor {
+                panel,
+                anchor: 1,
+                position: DVec2::new(0.15, 0.0),
+            },
+        )
+        .err()
+        .expect("moving anchor 1 past hole must be refused");
+        assert!(
+            err.contains("Hole lies outside the panel"),
+            "expected hole error, got: {err}"
+        );
+        assert!(
+            !err.contains("'T_right'"),
+            "L-1-new: must NOT blame cleanly re-attached 'T_right', got: {err}"
+        );
+    }
+
+    // 2. Polygon flipped inside out (negative signed area) while 'T_hyp' touches hypotenuse.
+    {
+        let mut t = poly_template(vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.40, 0.0),
+            DVec2::new(0.0, 0.30),
+        ]);
+        let poly = t.panels[0].polygon.as_mut().unwrap();
+        poly.lines.push(InternalLine {
+            id: "T_hyp".into(),
+            points: vec![DVec2::new(0.05, 0.05), DVec2::new(0.20, 0.15)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        let panel = t.panels[0].id.clone();
+        let err = authoring::apply(
+            &t,
+            Command::Anchor {
+                panel,
+                anchor: 1,
+                position: DVec2::new(-0.20, 0.0),
+            },
+        )
+        .err()
+        .expect("flipping triangle inside out must be refused");
+        assert!(
+            err.contains("Polygon must have positive signed area in (u,v)"),
+            "expected positive-area error, got: {err}"
+        );
+        assert!(
+            !err.contains("'T_hyp'"),
+            "L-1-new: must NOT blame cleanly re-attached 'T_hyp', got: {err}"
+        );
+    }
+
+    // 3. Unquoted edge name in validate_markings() V-notch refusal while 'T_right' is clean.
+    {
+        let mut t = poly_template(vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.40, 0.0),
+            DVec2::new(0.40, 0.30),
+            DVec2::new(0.0, 0.30),
+        ]);
+        let right_edge = t.panels[0].polygon.as_ref().unwrap().edges[1].clone();
+        let poly = t.panels[0].polygon.as_mut().unwrap();
+        poly.lines.push(InternalLine {
+            id: "T_right".into(),
+            points: vec![DVec2::new(0.25, 0.15), DVec2::new(0.40, 0.15)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        poly.notches.insert(
+            right_edge.clone(),
+            vec![Notch::new(0.05, 0.008, NotchKind::V)],
+        );
+        let panel = t.panels[0].id.clone();
+        let err = authoring::apply(
+            &t,
+            Command::Anchor {
+                panel,
+                anchor: 2,
+                position: DVec2::new(0.40, 0.04),
+            },
+        )
+        .err()
+        .expect("shortening edge past V-notch span must be refused");
+        assert!(
+            err.contains(&format!("Notch on {right_edge}:")),
+            "expected notch refusal, got: {err}"
+        );
+        assert!(
+            !err.contains("'T_right'"),
+            "L-1-new: must NOT blame cleanly re-attached 'T_right', got: {err}"
+        );
+    }
+
+    // 4. Preserve L-2 substring trap ('l1' clean vs 'l10' broken) and dual failure ('l1' broken).
+    {
+        let mut t = poly_template(vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.40, 0.0),
+            DVec2::new(0.40, 0.30),
+            DVec2::new(0.0, 0.30),
+        ]);
+        let poly = t.panels[0].polygon.as_mut().unwrap();
+        poly.lines.push(InternalLine {
+            id: "l1".into(),
+            points: vec![DVec2::new(0.25, 0.15), DVec2::new(0.40, 0.15)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        poly.lines.push(InternalLine {
+            id: "l10".into(),
+            points: vec![DVec2::new(0.10, 1e-6), DVec2::new(0.30, 1e-6)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        let panel = t.panels[0].id.clone();
+        let err_sub = authoring::apply(
+            &t,
+            Command::Anchor {
+                panel: panel.clone(),
+                anchor: 1,
+                position: DVec2::new(0.43, 0.01),
+            },
+        )
+        .err()
+        .expect("l10 left outside must fail");
+        assert!(
+            err_sub.contains("'l10'") && !err_sub.contains("'l1'"),
+            "got: {err_sub}"
+        );
+
+        // Now move 'l1' also near bottom so lifting corner 1 breaks BOTH 'l1' and 'l10'.
+        t.panels[0].polygon.as_mut().unwrap().lines[0].points =
+            vec![DVec2::new(0.25, 0.002), DVec2::new(0.40, 0.002)];
+        let err_dual = authoring::apply(
+            &t,
+            Command::Anchor {
+                panel,
+                anchor: 1,
+                position: DVec2::new(0.40, 0.02),
+            },
+        )
+        .err()
+        .expect("dual failure must fail");
+        assert!(
+            err_dual.contains("Boundary edit breaks internal line 'l1'")
+                && err_dual.contains("'l1'")
+                && err_dual.contains("'l10'"),
+            "dual failure must still blame broken touched line 'l1', got: {err_dual}"
+        );
+    }
+}
+
+#[test]
+fn final2_l2_new_planar_arrangement_build_names_self_intersecting_outer_edges() {
+    use fashioncraft::garment::planar_arrangement::PlanarArrangement;
+
+    let outer = vec![
+        DVec2::new(0.0, 0.0),
+        DVec2::new(0.3, 0.3),
+        DVec2::new(0.3, 0.0),
+        DVec2::new(0.0, 0.3),
+    ];
+    let names: Vec<String> = ["e0", "e1", "e2", "e3"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let err = PlanarArrangement::build(&outer, &names, &[], &[], &MeshingSettings::default())
+        .expect_err("direct PlanarArrangement::build on bowtie outer must be refused");
+    assert!(
+        err.contains("Self-intersecting polygon") && err.contains("'e0'") && err.contains("'e2'"),
+        "L-2-new: direct PlanarArrangement::build must name ('e0', 'e2'), got: {err}"
     );
 }

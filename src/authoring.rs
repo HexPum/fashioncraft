@@ -2444,30 +2444,11 @@ fn validate_panel_lines_named(
                 .join(", ");
             return Err(format!("Boundary edit breaks internal line {names}: {e}"));
         }
-        // If `validate_for_build` already names another internal line or boundary edge (and not
-        // any of `touched_lines`), return it directly instead of blaming a cleanly re-attached line.
-        let names_other_feature = after
-            .lines
-            .iter()
-            .any(|l| !touched_lines.contains(&l.id) && e.contains(&format!("'{}'", l.id)))
-            || after
-                .edges
-                .iter()
-                .any(|edge| e.contains(&format!("'{edge}'")))
-            || after
-                .holes
-                .iter()
-                .flat_map(|h| &h.edges)
-                .any(|edge| e.contains(&format!("'{edge}'")));
-        if names_other_feature {
-            return Err(e);
-        }
-        let names = touched_lines
-            .iter()
-            .map(|n| format!("'{n}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(format!("Boundary edit breaks internal line {names}: {e}"));
+        // If `validate_for_build` does not name any of `touched_lines`, return `e` directly
+        // rather than blaming cleanly re-attached internal lines for unrelated outline, hole,
+        // notch, budget, or other-line failures (per-line `samples()` and `domain::simple`
+        // failures were already caught above with `line.id`).
+        return Err(e);
     }
     Ok(())
 }

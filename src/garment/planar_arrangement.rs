@@ -513,7 +513,7 @@ impl PlanarArrangement {
         if outer.iter().any(|p| !p.is_finite()) {
             return Err("Coordinate must be finite".into());
         }
-        domain::simple_outline(outer)?;
+        domain::simple_outline_named(outer, outer_segment_names)?;
         if domain::area(outer) <= 1e-8 {
             return Err("Polygon must have positive signed area in (u,v)".into());
         }
