@@ -6536,7 +6536,8 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                                 || poly.holes.iter().any(|h| h.edges.iter().any(|e| e == edge))
                         }
                         (Some(_), None) => false,
-                        (None, _) => true,
+                        (None, None) => true,
+                        (None, Some(_)) => false,
                     }
                 });
                 if !refs_exist {
