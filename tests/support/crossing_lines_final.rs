@@ -299,30 +299,41 @@ fn final_item3_candidate_pair_cap_refuses_dense_bundle_and_keeps_grids_ok() {
             .collect();
         let grid = EdgeGrid::new(&segs, 2.0 * EPS_SNAP_M);
         let unbounded = grid.candidate_pairs(&segs, EPS_SNAP_M);
-        assert_eq!(unbounded.len(), 190);
+        // Segments span 0..19 µm while pad = EPS_SNAP_M = 10 µm, so only pairs within pad
+        // (strictly fewer than all 190 pairs in the same cell) are emitted after B-2 AABB filtering.
+        let expected = (0..segs.len())
+            .flat_map(|i| ((i + 1)..segs.len()).map(move |j| (i, j)))
+            .filter(|&(i, j)| (segs[j].0.y - segs[i].0.y) <= EPS_SNAP_M)
+            .count();
+        assert!(expected > 100 && expected < 190, "expected={expected}");
+        assert_eq!(unbounded.len(), expected);
         let at_cap = grid
-            .try_candidate_pairs(&segs, EPS_SNAP_M, 190)
+            .try_candidate_pairs(&segs, EPS_SNAP_M, expected)
             .expect("exact cap must succeed");
         assert_eq!(at_cap, unbounded);
         let under_cap = grid
-            .try_candidate_pairs(&segs, EPS_SNAP_M, 189)
+            .try_candidate_pairs(&segs, EPS_SNAP_M, expected - 1)
             .expect_err("cap - 1 must refuse during collection");
-        assert!(under_cap.contains("candidate segment-pair budget exceeded (189)"));
+        assert!(under_cap.contains(&format!(
+            "candidate segment-pair budget exceeded ({})",
+            expected - 1
+        )));
     }
 
     // 1. Pathological dense overlapping bundles: 150 simple 30-segment zigzags (4,500 segments,
-    //    well under MAX_PANEL_SAMPLES = 32,768) packed into a 7.5 mm y-band so all segments share
-    //    the same EdgeGrid row (~10.1M candidate pairs > MAX_CANDIDATE_SEGMENT_PAIRS = 4,000,000).
+    //    well under MAX_PANEL_SAMPLES = 32,768) packed into a 6 µm y-band (< EPS_SNAP_M = 10 µm)
+    //    so all 4,500 segments genuinely have overlapping padded AABBs (~10.1M real candidate
+    //    pairs > MAX_CANDIDATE_SEGMENT_PAIRS = 4,000,000).
     //    Test both strictly interior (caught in domain::validate_and_arrange_raw) and
     //    boundary-touching (caught directly in PlanarArrangement::build Step 3).
     for (label, x_left) in [("interior", 0.10), ("boundary_touching", 0.0)] {
         let mut dense = make_rect(1.0, 1.0, MeshingSettings::default());
         for i in 0..150 {
-            let base_y = 0.40 + (i as f64) * 5.0e-5;
+            let base_y = 0.40 + (i as f64) * 2.0e-8;
             let mut pts = Vec::with_capacity(31);
             for k in 0..=30 {
                 let x = if k % 2 == 0 { x_left } else { 0.90 };
-                let y = base_y + (k as f64) * 1.5e-5;
+                let y = base_y + (k as f64) * 1.0e-7;
                 pts.push(DVec2::new(x, y));
             }
             dense.lines.push(InternalLine {

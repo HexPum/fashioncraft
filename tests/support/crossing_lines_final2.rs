@@ -368,3 +368,238 @@ fn final2_b1_wing_just_above_tolerance_stays_finite_and_bounded_in_vbd() {
         "wing just above threshold must not impart a violent artificial kick: max_disp={max_disp:.4} m"
     );
 }
+
+#[test]
+fn final2_b2_symmetric_aabb_pair_filter_disjoint_zigzags_herringbone_and_wide_order_invariance() {
+    use fashioncraft::{
+        garment::{
+            planar_arrangement::{EPS_SNAP_M, EdgeGrid, MAX_CANDIDATE_SEGMENT_PAIRS},
+            polygon::PolygonPattern,
+        },
+        model::Material,
+    };
+    use std::collections::BTreeMap;
+
+    // 0. Direct EdgeGrid::try_candidate_pairs order & endpoint-reversal symmetry test,
+    //    including a pair inside `pad` and a 1-ULP boundary pair `0.2 + EPS_SNAP_M`.
+    {
+        let segs_fwd = vec![
+            (DVec2::new(0.0, 0.0), DVec2::new(1.0, 0.0)),
+            (DVec2::new(0.0, 0.5), DVec2::new(1.0, 0.5)),
+            (DVec2::new(0.1, 0.2), DVec2::new(0.12, 0.2)),
+            (
+                DVec2::new(0.1, 0.2 + 0.5 * EPS_SNAP_M),
+                DVec2::new(0.12, 0.2 + 0.5 * EPS_SNAP_M),
+            ),
+            (DVec2::new(0.3, 0.2), DVec2::new(0.32, 0.2)),
+            (
+                DVec2::new(0.3, 0.2 + EPS_SNAP_M),
+                DVec2::new(0.32, 0.2 + EPS_SNAP_M),
+            ),
+        ];
+        let segs_rev: Vec<(DVec2, DVec2)> = segs_fwd.iter().rev().map(|&(a, b)| (b, a)).collect();
+        let g_fwd = EdgeGrid::new(&segs_fwd, 2.0 * EPS_SNAP_M);
+        let g_rev = EdgeGrid::new(&segs_rev, 2.0 * EPS_SNAP_M);
+        let p_fwd = g_fwd
+            .try_candidate_pairs(&segs_fwd, EPS_SNAP_M, MAX_CANDIDATE_SEGMENT_PAIRS)
+            .unwrap();
+        let p_rev = g_rev
+            .try_candidate_pairs(&segs_rev, EPS_SNAP_M, MAX_CANDIDATE_SEGMENT_PAIRS)
+            .unwrap();
+        assert_eq!(
+            p_fwd.len(),
+            p_rev.len(),
+            "EdgeGrid::try_candidate_pairs count must be invariant under segment/endpoint reversal"
+        );
+        // Only the two segments separated by 0.5 * EPS_SNAP_M overlap within exact pad.
+        assert_eq!(p_fwd, vec![(2, 3)]);
+    }
+
+    // 1. Owner's `casos-lineas-separadas.rs`: 200, 400, 480 separate 6-leg zigzag lines,
+    //    both forward and reversed line order.
+    let k = 6usize;
+    for n in [200usize, 400, 480] {
+        let t = poly_template(vec![
+            DVec2::ZERO,
+            DVec2::new(1.0, 0.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(0.0, 1.0),
+        ]);
+        let leg = 0.93 / k as f64;
+        let mut p = t.panels[0].polygon.clone().unwrap();
+        for i in 0..n {
+            let y = 0.02 + i as f64 * (0.96 - leg) / n as f64;
+            let points: Vec<DVec2> = (0..=k)
+                .map(|j| {
+                    DVec2::new(
+                        0.03 + j as f64 * leg,
+                        y + if j % 2 == 1 { leg } else { 0.0 },
+                    )
+                })
+                .collect();
+            p.lines.push(InternalLine {
+                id: format!("l{i}"),
+                tangents: vec![DVec2::ZERO; points.len()],
+                points,
+                closed: false,
+                group: None,
+            });
+        }
+        p.validate_geometry()
+            .unwrap_or_else(|e| panic!("{n} disjoint zigzag lines (fwd) failed: {e}"));
+        let mut p_rev = p.clone();
+        p_rev.lines.reverse();
+        p_rev
+            .validate_geometry()
+            .unwrap_or_else(|e| panic!("{n} disjoint zigzag lines (rev) failed: {e}"));
+    }
+
+    // 2. Carbon B-2 reproducer: 220 wide horizontal lines + 38 501-point short polylines
+    //    in both line orders — validate_geometry, build, and compile must all succeed with
+    //    identical candidate pair counts.
+    {
+        let meshing = MeshingSettings {
+            target_edge_m: 0.50,
+            anisotropy: 4.0,
+            axis_degrees: 0.0,
+            min_angle_degrees: 15.0,
+            max_vertices: 100_000,
+            ..MeshingSettings::default()
+        };
+        let mut p_long_first = PolygonPattern {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(80.0, 0.0),
+                DVec2::new(80.0, 80.0),
+                DVec2::new(0.0, 80.0),
+            ],
+            edges: vec!["bottom".into(), "right".into(), "top".into(), "left".into()],
+            subdivisions: 0,
+            meshing: Some(meshing),
+            curves: BTreeMap::new(),
+            holes: vec![],
+            lines: vec![],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+        for i in 0..220 {
+            let y = 41.5 + 0.165 * i as f64;
+            p_long_first.lines.push(InternalLine {
+                id: format!("long_{i:03}"),
+                points: vec![DVec2::new(2.0, y), DVec2::new(58.0, y)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+        }
+        for i in 0..38 {
+            let y = 2.0 + 0.98 * i as f64;
+            let pts: Vec<DVec2> = (0..=500)
+                .map(|k| DVec2::new(2.0 + 0.15 * k as f64, y))
+                .collect();
+            p_long_first.lines.push(InternalLine {
+                id: format!("short_{i:02}"),
+                tangents: vec![DVec2::ZERO; pts.len()],
+                points: pts,
+                closed: false,
+                group: None,
+            });
+        }
+        let mut p_short_first = p_long_first.clone();
+        p_short_first.lines.reverse();
+
+        // Check equal EdgeGrid candidate pair count directly on the raw line segments.
+        let collect_segs = |poly: &PolygonPattern| -> Vec<(DVec2, DVec2)> {
+            poly.lines
+                .iter()
+                .flat_map(|l| l.points.windows(2).map(|w| (w[0], w[1])))
+                .collect()
+        };
+        let segs_lf = collect_segs(&p_long_first);
+        let segs_sf = collect_segs(&p_short_first);
+        let pairs_lf = EdgeGrid::new(&segs_lf, 2.0 * EPS_SNAP_M)
+            .try_candidate_pairs(&segs_lf, EPS_SNAP_M, MAX_CANDIDATE_SEGMENT_PAIRS)
+            .expect("long-first pair count must stay under budget");
+        let pairs_sf = EdgeGrid::new(&segs_sf, 2.0 * EPS_SNAP_M)
+            .try_candidate_pairs(&segs_sf, EPS_SNAP_M, MAX_CANDIDATE_SEGMENT_PAIRS)
+            .expect("short-first pair count must stay under budget");
+        assert_eq!(
+            pairs_lf.len(),
+            pairs_sf.len(),
+            "wide+short pair counts must match in both line orders"
+        );
+
+        let mat = Material::default();
+        for (label, poly) in [("long_first", p_long_first), ("short_first", p_short_first)] {
+            poly.validate_geometry()
+                .unwrap_or_else(|e| panic!("B-2 {label} validate_geometry failed: {e}"));
+            let built = poly
+                .build(&mat)
+                .unwrap_or_else(|e| panic!("B-2 {label} build failed: {e}"));
+            assert!(built.mesh.uv.len() > 19_000);
+            let mut t = GarmentTemplate::two_panel_demo();
+            t.version = 2;
+            t.seams.clear();
+            t.panels.truncate(1);
+            t.panels[0].pins.clear();
+            t.panels[0].pattern.width = 80.0;
+            t.panels[0].pattern.height = 80.0;
+            t.panels[0].polygon = Some(poly);
+            t.compile()
+                .unwrap_or_else(|e| panic!("B-2 {label} compile failed: {e}"));
+        }
+    }
+
+    // 3. Carbon B-2 480-line 45° herringbone quilting case (2.0 x 1.5 m, 0 crossings).
+    {
+        let mut hb = PolygonPattern {
+            points: vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(2.0, 0.0),
+                DVec2::new(2.0, 1.5),
+                DVec2::new(0.0, 1.5),
+            ],
+            edges: vec!["bottom".into(), "right".into(), "top".into(), "left".into()],
+            subdivisions: 0,
+            meshing: Some(MeshingSettings {
+                target_edge_m: 0.10,
+                max_vertices: 80_000,
+                ..MeshingSettings::default()
+            }),
+            curves: BTreeMap::new(),
+            holes: vec![],
+            lines: vec![],
+            target_lengths: BTreeMap::new(),
+            seam_allowances: BTreeMap::new(),
+            notches: BTreeMap::new(),
+            corner_treatments: BTreeMap::new(),
+        };
+        for i in 0..480 {
+            let y0 = 0.05 + 0.0022 * i as f64;
+            let pts: Vec<DVec2> = (0..=6)
+                .map(|j| {
+                    DVec2::new(
+                        0.05 + 0.30 * j as f64,
+                        y0 + if j % 2 == 1 { 0.30 } else { 0.0 },
+                    )
+                })
+                .collect();
+            hb.lines.push(InternalLine {
+                id: format!("hb_{i:03}"),
+                tangents: vec![DVec2::ZERO; pts.len()],
+                points: pts,
+                closed: false,
+                group: None,
+            });
+        }
+        hb.validate_geometry()
+            .expect("480-line 45° herringbone quilting must pass validate_geometry");
+        let mut hb_rev = hb.clone();
+        hb_rev.lines.reverse();
+        hb_rev
+            .validate_geometry()
+            .expect("480-line 45° herringbone quilting (reversed) must pass validate_geometry");
+    }
+}

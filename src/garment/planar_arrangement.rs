@@ -405,11 +405,30 @@ impl EdgeGrid {
         let mut buf = Vec::new();
         let pad_v = DVec2::splat(pad);
         for (i, &(a, b)) in segments.iter().enumerate() {
-            let lo = a.min(b) - pad_v;
-            let hi = a.max(b) + pad_v;
-            self.query_aabb(lo, hi, &mut buf);
+            let i_lo = a.min(b);
+            let i_hi = a.max(b);
+            // Widen the coarse grid query by 1 ULP so `query_aabb` is guaranteed to cover every
+            // segment `j` passing the exact symmetric padded-AABB test below.
+            let q_lo = DVec2::new(
+                (i_lo.x - pad_v.x).next_down(),
+                (i_lo.y - pad_v.y).next_down(),
+            );
+            let q_hi = DVec2::new((i_hi.x + pad_v.x).next_up(), (i_hi.y + pad_v.y).next_up());
+            self.query_aabb(q_lo, q_hi, &mut buf);
             for &j in &buf {
                 if j > i {
+                    let (c, d) = segments[j];
+                    let j_lo = c.min(d);
+                    let j_hi = c.max(d);
+                    // Symmetric padded-AABB overlap test: bit-for-bit invariant under `(i, j)`
+                    // swap and endpoint reversal, and conservative for every pair within `pad`.
+                    if i_lo.x - j_hi.x > pad
+                        || j_lo.x - i_hi.x > pad
+                        || i_lo.y - j_hi.y > pad
+                        || j_lo.y - i_hi.y > pad
+                    {
+                        continue;
+                    }
                     if pairs.len() >= max_pairs {
                         return Err(format!(
                             "Planar arrangement candidate segment-pair budget exceeded ({max_pairs})"
