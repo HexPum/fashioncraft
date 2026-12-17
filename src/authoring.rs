@@ -3519,7 +3519,11 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     for points in
                         lines2d::offset_lines(polygon, name, count, distance_m, reverse, extend)?
                     {
-                        lines.push(lines2d::line_from_polyline(fresh("offset"), &points)?);
+                        lines.push(lines2d::line_from_polyline_inside(
+                            polygon,
+                            fresh("offset"),
+                            &points,
+                        )?);
                     }
                 }
                 None => {
@@ -4996,11 +5000,12 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             edge,
             at_m,
         } => {
-            if !at_m.is_finite() || at_m <= 0. {
+            if !at_m.is_finite() || at_m < 0. {
                 return Err("Insert position must be a positive finite length".into());
             }
             topology::line_unsewn(&template, &panel, &line)?;
-            let pre_split_extended_end = {
+            const CORNER_SNAP_M: f64 = 2e-6;
+            let (pre_split_extended_end, existing_corner) = {
                 let p = template
                     .panels
                     .iter()
@@ -5018,16 +5023,56 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 if l.closed {
                     return Err("A closed shape has no ends to extend".into());
                 }
-                crate::garment::lines2d::extended_end(polygon, &line, at_start)?
+                let end = crate::garment::lines2d::extended_end(polygon, &line, at_start)?;
+                let existing = if let Some(edge_idx) = polygon.edges.iter().position(|e| e == &edge)
+                    && let Ok(current) = edge_length(polygon, &edge)
+                {
+                    let n = polygon.points.len();
+                    let next_idx = (edge_idx + 1) % n;
+                    let tol = 2.0 * crate::garment::curves::FLATNESS_M;
+                    if at_m <= CORNER_SNAP_M && end.distance(polygon.points[edge_idx]) <= tol {
+                        Some(edge_idx)
+                    } else if (current - at_m).abs() <= CORNER_SNAP_M
+                        && end.distance(polygon.points[next_idx]) <= tol
+                    {
+                        Some(next_idx)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (end, existing)
             };
-            let index = apply_split_boundary(
-                source,
-                &mut template,
-                &panel,
-                &edge,
-                at_m,
-                Some((&line, at_start, pre_split_extended_end)),
-            )?;
+            let index = if let Some(corner_index) = existing_corner {
+                let polygon = template
+                    .panels
+                    .iter_mut()
+                    .find(|p| p.id == panel)
+                    .ok_or("Panel not found")?
+                    .polygon
+                    .as_mut()
+                    .ok_or("This panel has no editable contour")?;
+                let corner = polygon.points[corner_index];
+                let l = polygon
+                    .lines
+                    .iter_mut()
+                    .find(|l| l.id == line)
+                    .ok_or("Internal line not found")?;
+                let k = if at_start { 0 } else { l.points.len() - 1 };
+                l.points[k] = corner;
+                l.samples()?;
+                corner_index
+            } else {
+                apply_split_boundary(
+                    source,
+                    &mut template,
+                    &panel,
+                    &edge,
+                    at_m,
+                    Some((&line, at_start, pre_split_extended_end)),
+                )?
+            };
             selected = Some(panel);
             new_point = Some(index);
         }

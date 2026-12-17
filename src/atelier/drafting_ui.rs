@@ -1018,4 +1018,38 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn drafting_cut_and_extend_toward_existing_corner_succeeds() {
+        let mut t = concave_top_panel();
+        let panel_id = t.panels[0].id.clone();
+        {
+            let poly = t.panels[0].polygon.as_mut().unwrap();
+            let c0 = poly.points[0];
+            poly.lines.push(InternalLine {
+                id: "L_corner".into(),
+                points: vec![c0 + DVec2::new(0.04, 0.04), c0 + DVec2::new(0.14, 0.14)],
+                tangents: vec![DVec2::ZERO; 2],
+                closed: false,
+                group: None,
+            });
+        }
+        let poly = t.panels[0].polygon.as_ref().unwrap();
+        let (at_start, edge, at_m) = resolve_cut_and_extend_target(poly, "L_corner").unwrap();
+        let applied = authoring::apply(
+            &t,
+            Command::CutAndExtend {
+                panel: panel_id,
+                line: "L_corner".into(),
+                at_start,
+                edge,
+                at_m,
+            },
+        )
+        .expect("CutAndExtend toward an existing corner must succeed cleanly");
+        let after = applied.template.panels[0].polygon.as_ref().unwrap();
+        assert_eq!(after.edges.len(), poly.edges.len());
+        let l = after.lines.iter().find(|l| l.id == "L_corner").unwrap();
+        assert_eq!(l.points[0], after.points[0]);
+    }
 }

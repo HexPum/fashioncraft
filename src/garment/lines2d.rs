@@ -445,7 +445,16 @@ pub fn line_from_polyline(id: String, points: &[DVec2]) -> Result<InternalLine, 
             }
             let (a, p, b) = (points[i - 1], points[i], points[i + 1]);
             if (p - a).angle_to(b - p).abs().to_degrees() < SMOOTH_TURN_DEGREES {
-                (b - a) / 6.
+                let mut t = (b - a) / 6.;
+                // Keep each handle within one third of the shorter adjacent chord so strongly
+                // uneven spacing (such as an extended offset line meeting the outline) cannot
+                // shoot backwards past an endpoint and bow outside the fabric.
+                let max_len = (p - a).length().min((b - p).length()) / 3.;
+                let len = t.length();
+                if len > max_len && len > 0. {
+                    t *= max_len / len;
+                }
+                t
             } else {
                 DVec2::ZERO
             }
@@ -458,6 +467,72 @@ pub fn line_from_polyline(id: String, points: &[DVec2]) -> Result<InternalLine, 
         closed: false,
         group: None,
     })
+}
+
+/// Like [`line_from_polyline`], ensuring cubic smoothing never bows any span outside `polygon`'s
+/// material (falling back to straight chords on any span whose smoothed curve would leave the
+/// fabric or cross a hole rim).
+pub fn line_from_polyline_inside(
+    polygon: &PolygonPattern,
+    id: String,
+    points: &[DVec2],
+) -> Result<InternalLine, String> {
+    let mut line = line_from_polyline(id, points)?;
+    let boundary = boundary_obstacles(polygon)?;
+    let spans = line.points.len().saturating_sub(1);
+    loop {
+        let mut changed = false;
+        for i in 0..spans {
+            if line.tangents[i] == DVec2::ZERO && line.tangents[i + 1] == DVec2::ZERO {
+                continue;
+            }
+            let p0 = line.points[i];
+            let p3 = line.points[i + 1];
+            let c1 = p0 + line.tangents[i];
+            let c2 = p3 - line.tangents[i + 1];
+            let samples = super::curves::flatten([p0, c1, c2, p3], super::curves::FLATNESS_M)?;
+            let mut leaves_material = false;
+            for q in &samples[1..samples.len().saturating_sub(1)] {
+                if dist_to_obstacles(*q, &boundary) <= 1e-9 || !on_material(polygon, *q)? {
+                    leaves_material = true;
+                    break;
+                }
+            }
+            if !leaves_material {
+                for (si, w) in samples.windows(2).enumerate() {
+                    let mid = (w[0] + w[1]) * 0.5;
+                    if dist_to_obstacles(mid, &boundary) <= 1e-9 || !on_material(polygon, mid)? {
+                        leaves_material = true;
+                        break;
+                    }
+                    let allow_start = i == 0 && si == 0;
+                    let allow_end = i + 1 == spans && si + 2 == samples.len();
+                    for [c, d] in &boundary {
+                        if let Some(t) = crossing(w[0], w[1], *c, *d) {
+                            let at_allowed_start = allow_start && t <= 1e-9;
+                            let at_allowed_end = allow_end && t >= 1.0 - 1e-9;
+                            if !at_allowed_start && !at_allowed_end {
+                                leaves_material = true;
+                                break;
+                            }
+                        }
+                    }
+                    if leaves_material {
+                        break;
+                    }
+                }
+            }
+            if leaves_material {
+                line.tangents[i] = DVec2::ZERO;
+                line.tangents[i + 1] = DVec2::ZERO;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(line)
 }
 
 /// A closed internal shape through a ring (see [`shapes2d`]).

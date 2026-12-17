@@ -6648,6 +6648,273 @@ fn fix3_curved_edge_split_1152_cases_and_other_commands_keep_touching_lines() {
     }
 }
 
+#[test]
+fn low_6a_cut_and_extend_toward_existing_corner_extends_cleanly() {
+    use fashioncraft::authoring::{self, Command, History};
+    use fashioncraft::garment::domain::InternalLine;
+    use fashioncraft::garment::meshing::MeshingSettings;
+    use fashioncraft::garment::template::GarmentTemplate;
+
+    let mut base = GarmentTemplate::two_panel_demo();
+    base.version = 2;
+    base.panels.clear();
+    base.seams.clear();
+    let fabric = base.fabrics[0].id.clone();
+    base = authoring::apply(
+        &base,
+        Command::Polygon {
+            points: vec![
+                DVec2::ZERO,
+                DVec2::new(0.3, 0.0),
+                DVec2::new(0.3, 0.3),
+                DVec2::new(0.0, 0.3),
+            ],
+            tangents: vec![],
+            meshing: MeshingSettings::default(),
+            fabric,
+            replace: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let id = base.panels[0].id.clone();
+    let e0 = base.panels[0].polygon.as_ref().unwrap().edges[0].clone();
+    let el = authoring::edge_length(base.panels[0].polygon.as_ref().unwrap(), &e0).unwrap();
+
+    // Line aimed straight at corner 0 (0, 0), and another aimed straight at corner 1 (0.3, 0),
+    // plus a third aimed at the middle of e0 for negative-guard checks.
+    {
+        let p = base.panels[0].polygon.as_mut().unwrap();
+        p.lines.push(InternalLine {
+            id: "to_c0".into(),
+            points: vec![DVec2::new(0.05, 0.05), DVec2::new(0.15, 0.15)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        p.lines.push(InternalLine {
+            id: "to_c1".into(),
+            points: vec![DVec2::new(0.25, 0.05), DVec2::new(0.15, 0.15)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+        p.lines.push(InternalLine {
+            id: "to_mid".into(),
+            points: vec![DVec2::new(0.15, 0.05), DVec2::new(0.15, 0.15)],
+            tangents: vec![DVec2::ZERO; 2],
+            closed: false,
+            group: None,
+        });
+    }
+
+    // Start-corner cases: exact 0.0 and sub-micron 5e-7 (previously "Insert position..." / "Zero-length polygon edge").
+    for at_m in [0.0, 5e-7] {
+        let mut hist = History::default();
+        let res = authoring::apply(
+            &base,
+            Command::CutAndExtend {
+                panel: id.clone(),
+                line: "to_c0".into(),
+                at_start: true,
+                edge: e0.clone(),
+                at_m,
+            },
+        )
+        .unwrap_or_else(|e| panic!("CutAndExtend at start corner at_m={at_m} failed: {e}"));
+        hist.record(base.clone());
+        let poly = res.template.panels[0].polygon.as_ref().unwrap();
+        assert_eq!(poly.edges.len(), 4, "must not split an existing corner");
+        assert_eq!(res.new_point, Some(0));
+        let l = poly.lines.iter().find(|l| l.id == "to_c0").unwrap();
+        assert_eq!(l.points[0], poly.points[0]);
+        let undone = hist.restore(&res.template, false).expect("undo");
+        assert_eq!(
+            serde_json::to_string(&undone.template).unwrap(),
+            serde_json::to_string(&base).unwrap()
+        );
+    }
+
+    // End-corner cases: exact edge length and edge_len - 5e-7.
+    for at_m in [el, el - 5e-7] {
+        let res = authoring::apply(
+            &base,
+            Command::CutAndExtend {
+                panel: id.clone(),
+                line: "to_c1".into(),
+                at_start: true,
+                edge: e0.clone(),
+                at_m,
+            },
+        )
+        .unwrap_or_else(|e| panic!("CutAndExtend at end corner at_m={at_m} failed: {e}"));
+        let poly = res.template.panels[0].polygon.as_ref().unwrap();
+        assert_eq!(poly.edges.len(), 4, "must not split an existing corner");
+        assert_eq!(res.new_point, Some(1));
+        let l = poly.lines.iter().find(|l| l.id == "to_c1").unwrap();
+        assert_eq!(l.points[0], poly.points[1]);
+    }
+
+    // Bogus at_m=0.0 when the line aims at the middle of the edge is still refused clearly.
+    let err_zero = authoring::apply(
+        &base,
+        Command::CutAndExtend {
+            panel: id.clone(),
+            line: "to_mid".into(),
+            at_start: true,
+            edge: e0.clone(),
+            at_m: 0.0,
+        },
+    )
+    .err()
+    .expect("at_m=0.0 must fail when line aims at mid-edge");
+    assert_eq!(err_zero, "Insert position must be a positive finite length");
+
+    // Negative at_m is always refused.
+    let err_neg = authoring::apply(
+        &base,
+        Command::CutAndExtend {
+            panel: id,
+            line: "to_c0".into(),
+            at_start: true,
+            edge: e0,
+            at_m: -0.01,
+        },
+    )
+    .err()
+    .expect("negative at_m must fail");
+    assert_eq!(err_neg, "Insert position must be a positive finite length");
+}
+
+#[test]
+fn low_6b_offset_as_lines_bent_internal_line_extended_stays_inside_fabric() {
+    use fashioncraft::authoring::{self, Command};
+    use fashioncraft::garment::domain::InternalLine;
+    use fashioncraft::garment::meshing::MeshingSettings;
+    use fashioncraft::garment::polygon::PolygonPattern;
+    use fashioncraft::garment::template::GarmentTemplate;
+
+    let raw = r#"{"points": [[0.3628538534639764, 0.2516883133847315], [0.21491309181471221, 0.4528760114129374], [0.009495393045844014, 0.32733243301936], [0.0, 0.18911709902980037], [0.12221901170417761, 0.0], [0.2670807539420974, 0.08639311553033949]], "edges": ["edge_1", "edge_2", "edge_3", "edge_4", "edge_5", "edge_6"], "lines": [{"id": "s0", "points": [[0.08266452858663186, 0.311668976607816], [0.046091639376188306, 0.2815785071764469], [0.00476311406562111, 0.25844918441391557]], "tangents": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]}, {"id": "s1", "points": [[0.088576087675383, 0.05205779449931619], [0.1170387700495709, 0.10368838261392245], [0.1395302146613158, 0.13545130972454542]], "tangents": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]}]}"#;
+    let mut val: serde_json::Value = serde_json::from_str(raw).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .insert("subdivisions".into(), serde_json::json!(0));
+    let poly: PolygonPattern = serde_json::from_value(val).unwrap();
+    let mut t = GarmentTemplate::two_panel_demo();
+    t.version = 2;
+    t.panels.clear();
+    t.seams.clear();
+    let fabric = t.fabrics[0].id.clone();
+    t = authoring::apply(
+        &t,
+        Command::Polygon {
+            points: poly.points.clone(),
+            tangents: vec![],
+            meshing: MeshingSettings::default(),
+            fabric,
+            replace: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let pid = t.panels[0].id.clone();
+    t.panels[0].polygon = Some(poly);
+
+    for (reverse, extend) in [(false, true), (true, true), (false, false), (true, false)] {
+        let res = authoring::apply(
+            &t,
+            Command::OffsetAsLines {
+                panel: pid.clone(),
+                path: Some("s1".into()),
+                count: 2,
+                distance_m: 0.010,
+                reverse,
+                extend,
+            },
+        )
+        .unwrap_or_else(|e| {
+            panic!("OffsetAsLines on s1 (reverse={reverse}, extend={extend}) failed: {e}")
+        });
+        let p = res.template.panels[0].polygon.as_ref().unwrap();
+        assert_eq!(p.lines.len(), 4, "2 original + 2 offset copies");
+        let x: Vec<glam::DVec3> = res
+            .garment
+            .mesh
+            .uv
+            .iter()
+            .map(|u| glam::DVec3::new(u.x, u.y, 0.0))
+            .collect();
+        let tris: Vec<[usize; 3]> = res
+            .garment
+            .mesh
+            .triangles
+            .iter()
+            .map(|t| t.vertices)
+            .collect();
+        OgcWorld::new(&x, tris, x.len(), std::iter::empty::<[usize; 2]>()).unwrap_or_else(|e| {
+            panic!("OGC failed on OffsetAsLines reverse={reverse} extend={extend}: {e}")
+        });
+    }
+
+    // Also test a shallow grazing approach against a straight boundary where even a 1/3-clamped
+    // spline handle would bow across the outline; line_from_polyline_inside must fall back cleanly.
+    let mut grazing = GarmentTemplate::two_panel_demo();
+    grazing.version = 2;
+    grazing.panels.clear();
+    grazing.seams.clear();
+    let fabric = grazing.fabrics[0].id.clone();
+    grazing = authoring::apply(
+        &grazing,
+        Command::Polygon {
+            points: vec![
+                DVec2::ZERO,
+                DVec2::new(0.4, 0.0),
+                DVec2::new(0.4, 0.3),
+                DVec2::new(0.0, 0.3),
+            ],
+            tangents: vec![],
+            meshing: MeshingSettings::default(),
+            fabric,
+            replace: false,
+        },
+    )
+    .unwrap()
+    .template;
+    let gid = grazing.panels[0].id.clone();
+    grazing.panels[0]
+        .polygon
+        .as_mut()
+        .unwrap()
+        .lines
+        .push(InternalLine {
+            id: "graze".into(),
+            points: vec![
+                DVec2::new(0.02, 0.0105),
+                DVec2::new(0.07, 0.013),
+                DVec2::new(0.28, 0.055),
+            ],
+            tangents: vec![DVec2::ZERO; 3],
+            closed: false,
+            group: None,
+        });
+    let res = authoring::apply(
+        &grazing,
+        Command::OffsetAsLines {
+            panel: gid,
+            path: Some("graze".into()),
+            count: 1,
+            distance_m: 0.008,
+            reverse: true,
+            extend: true,
+        },
+    )
+    .expect("grazing bent offset line with extend=true must stay inside fabric");
+    assert_eq!(
+        res.template.panels[0].polygon.as_ref().unwrap().lines.len(),
+        2
+    );
+}
+
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;
 
