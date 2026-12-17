@@ -7713,3 +7713,6 @@ mod step3;
 
 #[path = "support/crossing_lines_step4.rs"]
 mod step4;
+
+#[path = "support/crossing_lines_fix5.rs"]
+mod fix5;

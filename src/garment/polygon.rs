@@ -103,6 +103,7 @@ fn intersects(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
 pub(crate) struct ValidatedOutline {
     points: Vec<DVec2>,
     segments: Vec<String>,
+    owner_names: Vec<String>,
     owners: Vec<usize>,
     domain: super::domain::ValidatedDomain,
 }
@@ -259,6 +260,7 @@ impl PolygonPattern {
         Ok(ValidatedOutline {
             points,
             segments,
+            owner_names,
             owners,
             domain,
         })
@@ -323,16 +325,21 @@ impl PolygonPattern {
         let ValidatedOutline {
             points,
             segments,
+            owner_names,
             owners,
             domain,
         } = self.validate_for_build()?;
         let settings = self.meshing_settings();
         let (contour, used_ogc_fallback) = if self.holes.is_empty() && self.lines.is_empty() {
-            (meshing::triangulate(&points, &segments, &settings)?, false)
+            (
+                meshing::triangulate_boundary_only(&points, &segments, &owner_names, &settings)?,
+                false,
+            )
         } else {
             meshing::triangulate_validated_with_ogc_fallback(
                 &points,
                 &segments,
+                &owner_names,
                 &self.holes,
                 &self.lines,
                 &settings,

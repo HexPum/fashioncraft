@@ -423,7 +423,30 @@ pub fn triangulate(
     names: &[String],
     settings: &MeshingSettings,
 ) -> Result<TriangulatedContour, String> {
-    triangulate_domain_legacy(points, names, &[], &[], settings)
+    triangulate_boundary_only(points, names, names, settings)
+}
+
+/// Boundary-only triangulation (`holes.is_empty() && lines.is_empty()`), preserving bit-identical
+/// legacy meshing for every valid panel and falling back to `PlanarArrangement` only if legacy
+/// constraint insertion or refinement fails and the arrangement produces a valid mesh.
+pub(crate) fn triangulate_boundary_only(
+    points: &[DVec2],
+    names: &[String],
+    outer_semantic_names: &[String],
+    settings: &MeshingSettings,
+) -> Result<TriangulatedContour, String> {
+    match triangulate_domain_legacy_inner(points, names, outer_semantic_names, &[], &[], settings) {
+        Ok(contour) => Ok(contour),
+        Err(legacy_err) => {
+            let arranged =
+                PlanarArrangement::build(points, outer_semantic_names, &[], &[], settings)
+                    .and_then(|arr| triangulate_arrangement(names, &arr, settings));
+            match arranged {
+                Ok(arr_mesh) => Ok(arr_mesh),
+                Err(_) => Err(legacy_err),
+            }
+        }
+    }
 }
 
 /// Internal constraints do not delimit material. With holes/lines, refine the
@@ -438,7 +461,7 @@ pub fn triangulate_domain(
 ) -> Result<TriangulatedContour, String> {
     let domain =
         super::domain::validate_and_arrange_raw(points, names, names, holes, lines, settings)?;
-    triangulate_validated(points, names, holes, lines, settings, domain)
+    triangulate_validated(points, names, names, holes, lines, settings, domain)
 }
 
 fn collect_degenerate_material_vertices(
@@ -516,13 +539,23 @@ pub(crate) fn format_degenerate_triangle_error<'a>(
 pub(crate) fn triangulate_validated(
     points: &[DVec2],
     names: &[String],
+    outer_semantic_names: &[String],
     holes: &[super::domain::Hole],
     lines: &[super::domain::InternalLine],
     settings: &MeshingSettings,
     validated: ValidatedDomain,
 ) -> Result<TriangulatedContour, String> {
-    triangulate_validated_with_ogc_fallback(points, names, holes, lines, settings, validated, true)
-        .map(|(contour, _)| contour)
+    triangulate_validated_with_ogc_fallback(
+        points,
+        names,
+        outer_semantic_names,
+        holes,
+        lines,
+        settings,
+        validated,
+        true,
+    )
+    .map(|(contour, _)| contour)
 }
 
 /// Triangulate a validated domain, returning `(contour, used_ogc_arrangement_rescue)`.
@@ -530,9 +563,11 @@ pub(crate) fn triangulate_validated(
 /// `used_ogc_arrangement_rescue` is `true` iff `validated` was `LegacyDisjointWithFallback`,
 /// the legacy mesh compiled (`area > 1e-14`), OGC refused it, `allow_ogc_arrangement_rescue` was
 /// `true`, and the arrangement succeeded and replaced the legacy mesh.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn triangulate_validated_with_ogc_fallback(
     points: &[DVec2],
     names: &[String],
+    outer_semantic_names: &[String],
     holes: &[super::domain::Hole],
     lines: &[super::domain::InternalLine],
     settings: &MeshingSettings,
@@ -541,7 +576,30 @@ pub(crate) fn triangulate_validated_with_ogc_fallback(
 ) -> Result<(TriangulatedContour, bool), String> {
     match validated {
         ValidatedDomain::LegacyDisjoint => {
-            let mesh = triangulate_domain_legacy(points, names, holes, lines, settings)?;
+            let mesh = match triangulate_domain_legacy_inner(
+                points,
+                names,
+                outer_semantic_names,
+                holes,
+                lines,
+                settings,
+            ) {
+                Ok(mesh) => mesh,
+                Err(legacy_err) => {
+                    let arranged = PlanarArrangement::build(
+                        points,
+                        outer_semantic_names,
+                        holes,
+                        lines,
+                        settings,
+                    )
+                    .and_then(|arr| triangulate_arrangement(names, &arr, settings));
+                    return match arranged {
+                        Ok(arr_mesh) => Ok((arr_mesh, false)),
+                        Err(_) => Err(legacy_err),
+                    };
+                }
+            };
             if let Some((verts, tri)) = collect_degenerate_material_vertices(&mesh, false) {
                 return Err(format_degenerate_triangle_error(
                     &verts,
@@ -557,7 +615,14 @@ pub(crate) fn triangulate_validated_with_ogc_fallback(
         }
         ValidatedDomain::LegacyDisjointWithFallback {
             outer_segment_names,
-        } => match triangulate_domain_legacy(points, names, holes, lines, settings) {
+        } => match triangulate_domain_legacy_inner(
+            points,
+            names,
+            &outer_segment_names,
+            holes,
+            lines,
+            settings,
+        ) {
             Ok(legacy_mesh) if !has_legacy_degenerate_triangle(&legacy_mesh) => {
                 if !has_ogc_degenerate_triangle(&legacy_mesh) || !allow_ogc_arrangement_rescue {
                     // 1. Legacy mesh accepted by OGC (or garment-level legacy retry): keep unchanged.
@@ -1924,10 +1989,49 @@ pub(crate) fn triangulate_domain_legacy(
     lines: &[super::domain::InternalLine],
     settings: &MeshingSettings,
 ) -> Result<TriangulatedContour, String> {
+    triangulate_domain_legacy_inner(points, names, names, holes, lines, settings)
+}
+
+fn point_to_seg_dist(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 <= 1e-30 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn segs_cross_or_touch(a: DVec2, b: DVec2, c: DVec2, d: DVec2, tol: f64) -> bool {
+    if point_to_seg_dist(a, c, d) <= tol
+        || point_to_seg_dist(b, c, d) <= tol
+        || point_to_seg_dist(c, a, b) <= tol
+        || point_to_seg_dist(d, a, b) <= tol
+    {
+        return true;
+    }
+    let cross = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
+    let c1 = cross(a, b, c);
+    let c2 = cross(a, b, d);
+    let c3 = cross(c, d, a);
+    let c4 = cross(c, d, b);
+    ((c1 > 0.0 && c2 < 0.0) || (c1 < 0.0 && c2 > 0.0))
+        && ((c3 > 0.0 && c4 < 0.0) || (c3 < 0.0 && c4 > 0.0))
+}
+
+fn triangulate_domain_legacy_inner(
+    points: &[DVec2],
+    names: &[String],
+    outer_semantic_names: &[String],
+    holes: &[super::domain::Hole],
+    lines: &[super::domain::InternalLine],
+    settings: &MeshingSettings,
+) -> Result<TriangulatedContour, String> {
     settings.validate()?;
     let metric: Vec<_> = points.iter().map(|p| settings.to_metric(*p)).collect();
     let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
     let mut handles = vec![];
+    let mut handle_owner = vec![];
     for i in 0..points.len() {
         let a = metric[i];
         let b = metric[(i + 1) % points.len()];
@@ -1941,10 +2045,80 @@ pub(crate) fn triangulate_domain_legacy(
                 cdt.insert(Point2::new(p.x, p.y))
                     .map_err(|e| e.to_string())?,
             );
+            handle_owner.push(i);
         }
     }
     for i in 0..handles.len() {
-        cdt.add_constraint(handles[i], handles[(i + 1) % handles.len()]);
+        let u = handles[i];
+        let v = handles[(i + 1) % handles.len()];
+        if u == v || !cdt.can_add_constraint(u, v) {
+            let name_of = |idx: usize| -> &str {
+                outer_semantic_names
+                    .get(idx)
+                    .or_else(|| names.get(idx))
+                    .map(String::as_str)
+                    .unwrap_or("")
+            };
+            let mut conflicting: BTreeSet<&str> = BTreeSet::new();
+            let curr = name_of(handle_owner[i]);
+            if !curr.is_empty() {
+                conflicting.insert(curr);
+            }
+            let pu = cdt.vertex(u).position();
+            let pv = cdt.vertex(v).position();
+            let du = DVec2::new(pu.x, pu.y);
+            let dv = DVec2::new(pv.x, pv.y);
+            for k in 0..i {
+                let hk0 = handles[k];
+                let hk1 = handles[(k + 1) % handles.len()];
+                let pk0 = cdt.vertex(hk0).position();
+                let pk1 = cdt.vertex(hk1).position();
+                let a = DVec2::new(pk0.x, pk0.y);
+                let b = DVec2::new(pk1.x, pk1.y);
+                let shares = u == hk0 || u == hk1 || v == hk0 || v == hk1;
+                let hits = if shares {
+                    let other_uv = if u == hk0 || u == hk1 { dv } else { du };
+                    let other_k = if hk0 == u || hk0 == v { b } else { a };
+                    point_to_seg_dist(other_uv, a, b) <= 1e-6
+                        || point_to_seg_dist(other_k, du, dv) <= 1e-6
+                } else {
+                    segs_cross_or_touch(du, dv, a, b, 1e-6)
+                };
+                if hits {
+                    let kn = name_of(handle_owner[k]);
+                    if !kn.is_empty() {
+                        conflicting.insert(kn);
+                    }
+                }
+            }
+            // Also check any outer vertex (such as a reflex corner) lying inside (u, v).
+            for (k, &h) in handles.iter().enumerate() {
+                if h == u || h == v {
+                    continue;
+                }
+                let ph = cdt.vertex(h).position();
+                if point_to_seg_dist(DVec2::new(ph.x, ph.y), du, dv) <= 1e-6 {
+                    let prev_idx = (k + handles.len() - 1) % handles.len();
+                    for idx in [handle_owner[prev_idx], handle_owner[k]] {
+                        let kn = name_of(idx);
+                        if !kn.is_empty() {
+                            conflicting.insert(kn);
+                        }
+                    }
+                }
+            }
+            let list = conflicting
+                .into_iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(if list.is_empty() {
+                "Intersecting or degenerate outer contour constraints".into()
+            } else {
+                format!("Intersecting or degenerate outer contour constraints ({list})")
+            });
+        }
+        cdt.add_constraint(u, v);
     }
     let mut paths: Vec<(String, Vec<DVec2>)> = vec![];
     for hole in holes {
@@ -1958,7 +2132,7 @@ pub(crate) fn triangulate_domain_legacy(
     for line in lines {
         paths.push((line.id.clone(), line.samples()?));
     }
-    for (_, path) in &paths {
+    for (path_name, path) in &paths {
         for pair in path.windows(2) {
             let a = settings.to_metric(pair[0]);
             let b = settings.to_metric(pair[1]);
@@ -1980,7 +2154,9 @@ pub(crate) fn triangulate_domain_legacy(
                     .map_err(|e| e.to_string())?;
                 if let Some(prev) = previous {
                     if prev == next || !cdt.can_add_constraint(prev, next) {
-                        return Err("Intersecting or degenerate material constraints".into());
+                        return Err(format!(
+                            "Intersecting or degenerate material constraints ('{path_name}')"
+                        ));
                     }
                     cdt.add_constraint(prev, next);
                 }
