@@ -584,6 +584,18 @@ pub struct ArchivedPieces {
     /// those pieces are still there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seams: Vec<super::seam::SeamSpec>,
+    /// Per-seam settings for archived crossing seams (`seams`), restored under each seam's
+    /// restored id when its partner pieces are still on the board.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seam_folds: BTreeMap<String, SeamFold>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seam_zippers: BTreeMap<String, SeamZipper>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seam_tears: BTreeMap<String, Vec<[f64; 2]>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seam_strengths: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inactive_seams: BTreeSet<String>,
     /// Middle of the board area they occupied, metres.
     pub center: DVec2,
     pub pieces: crate::authoring::clipboard::PatternClipboard,

@@ -214,11 +214,14 @@ fn crossing(r: &BoundaryRef, t: f64) -> Option<f64> {
 
 /// Split every seam whose single-segment side crosses a cut, so each piece of seam lies on
 /// one side of each cut. Seams with tails or interior correspondences there are refused.
+/// Returns the `Rewritten` record of `(parent, child)` cut pairs so callers can carry per-seam
+/// metadata via `sewn_edit::carry_seam_data`.
 fn split_crossing_seams(
     seams: &mut Vec<SeamSpec>,
     panel: &str,
     cuts: &[(&str, f64)],
-) -> Result<(), String> {
+) -> Result<crate::garment::seam::rewrite::Rewritten, String> {
+    let mut done = crate::garment::seam::rewrite::Rewritten::default();
     for _ in 0..64 {
         let mut split = None;
         'find: for (k, seam) in seams.iter().enumerate() {
@@ -252,7 +255,7 @@ fn split_crossing_seams(
             }
         }
         let Some((k, s)) = split else {
-            return Ok(());
+            return Ok(done);
         };
         let seam = seams[k].clone();
         if !seam.a_tail.is_empty() || !seam.b_tail.is_empty() || !seam.notches.is_empty() {
@@ -276,6 +279,7 @@ fn split_crossing_seams(
         second.id = unused_id("seam", seams.iter().map(|s| s.id.clone()));
         second.a = sub_range(&seam.a, s, 1.);
         second.b = b_part(s, 1.);
+        done.cut.push((seam.id.clone(), second.id.clone()));
         seams[k] = first;
         seams.push(second);
     }
@@ -450,8 +454,10 @@ fn split_along(
     let mut in_b: BTreeSet<String> = b_edges.iter().cloned().collect();
     in_b.extend(b_holes.iter().flat_map(|h| h.edges.iter().cloned()));
 
-    // Seams: split those crossing the cut, then move every reference to its piece and part.
-    split_crossing_seams(&mut template.seams, panel, &[(&ei, ti), (&ej, tj)])?;
+    // Seams: split those crossing the cut, carry per-seam settings (refusing crossing tears
+    // or zippers via `sewn_edit::carry_seam_data`), then move every reference to its piece/part.
+    let done = split_crossing_seams(&mut template.seams, panel, &[(&ei, ti), (&ej, tj)])?;
+    super::sewn_edit::carry_seam_data(template, &done)?;
     let move_ref = |r: &mut BoundaryRef| {
         if r.panel != panel {
             return;

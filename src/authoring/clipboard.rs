@@ -89,6 +89,9 @@ impl PatternClipboard {
         let kept: BTreeSet<String> = template.seams.iter().map(|s| s.id.clone()).collect();
         template.seam_folds.retain(|id, _| kept.contains(id));
         template.seam_zippers.retain(|id, _| kept.contains(id));
+        template.seam_tears.retain(|id, _| kept.contains(id));
+        template.seam_strengths.retain(|id, _| kept.contains(id));
+        template.inactive_seams.retain(|id| kept.contains(id));
         template.panel_wraps.retain(|id, _| ids.contains(id));
         template.locked_panels.retain(|id| ids.contains(id));
         template
@@ -306,8 +309,9 @@ impl PatternClipboard {
     /// The pieces' and seams' own settings go with them, under their new ids: a sleeve's wrap
     /// around the arm (without it a pasted set-in sleeve starts flat and its armpit corner
     /// never closes), layers, pressure, shrink, strengthening, flipped faces, locks, elastics
-    /// and tapes, line folds, tacks, seam folds and zippers. Holds (pins, frozen, deactivated
-    /// or solidified pieces) stay behind: they belong to the drape the pieces came from.
+    /// and tapes, line folds, tacks, seam folds, zippers, tears, breaking strengths and active
+    /// state. Holds (pins, frozen, deactivated or solidified pieces) stay behind: they belong
+    /// to the drape the pieces came from.
     fn carry_settings(
         &self,
         target: &mut GarmentTemplate,
@@ -378,6 +382,21 @@ impl PatternClipboard {
         for (id, zipper) in &source.seam_zippers {
             if let Some(new) = seams.get(id) {
                 target.seam_zippers.insert(new.clone(), zipper.clone());
+            }
+        }
+        for (id, tears) in &source.seam_tears {
+            if let Some(new) = seams.get(id) {
+                target.seam_tears.insert(new.clone(), tears.clone());
+            }
+        }
+        for (id, &strength) in &source.seam_strengths {
+            if let Some(new) = seams.get(id) {
+                target.seam_strengths.insert(new.clone(), strength);
+            }
+        }
+        for id in &source.inactive_seams {
+            if let Some(new) = seams.get(id) {
+                target.inactive_seams.insert(new.clone());
             }
         }
     }

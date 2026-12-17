@@ -5686,13 +5686,45 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 .filter(|p| ids.contains(&p.id))
                 .map(|p| p.name.clone())
                 .collect();
-            let crossing = template
+            let crossing: Vec<SeamSpec> = template
                 .seams
                 .iter()
                 .filter(|s| {
                     s.references().any(|r| ids.contains(&r.panel))
                         && s.references().any(|r| !ids.contains(&r.panel))
                 })
+                .cloned()
+                .collect();
+            let crossing_ids: std::collections::BTreeSet<&str> =
+                crossing.iter().map(|s| s.id.as_str()).collect();
+            let seam_folds = template
+                .seam_folds
+                .iter()
+                .filter(|(id, _)| crossing_ids.contains(id.as_str()))
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect();
+            let seam_zippers = template
+                .seam_zippers
+                .iter()
+                .filter(|(id, _)| crossing_ids.contains(id.as_str()))
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect();
+            let seam_tears = template
+                .seam_tears
+                .iter()
+                .filter(|(id, _)| crossing_ids.contains(id.as_str()))
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect();
+            let seam_strengths = template
+                .seam_strengths
+                .iter()
+                .filter(|(id, _)| crossing_ids.contains(id.as_str()))
+                .map(|(id, &v)| (id.clone(), v))
+                .collect();
+            let inactive_seams = template
+                .inactive_seams
+                .iter()
+                .filter(|id| crossing_ids.contains(id.as_str()))
                 .cloned()
                 .collect();
             let id = unused_id("archive", template.archive.iter().map(|a| a.id.clone()));
@@ -5707,6 +5739,11 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     ids: ordered,
                     names,
                     seams: crossing,
+                    seam_folds,
+                    seam_zippers,
+                    seam_tears,
+                    seam_strengths,
+                    inactive_seams,
                     center,
                     pieces,
                 });
@@ -5774,9 +5811,10 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let created = entry.pieces.restore(&mut template, entry.center)?;
             let renamed: std::collections::BTreeMap<&String, &String> =
                 entry.ids.iter().zip(&created).collect();
-            // Sew the pieces back to the ones still on the board.
-            for seam in entry.seams {
-                let mut seam = seam;
+            // Sew the pieces back to the ones still on the board, restoring archived per-seam
+            // settings under each seam's restored id (or dropping them if the partner is gone).
+            for mut seam in entry.seams {
+                let original_id = seam.id.clone();
                 for r in seam.references_mut() {
                     if let Some(new) = renamed.get(&r.panel) {
                         r.panel = (*new).clone();
@@ -5789,7 +5827,31 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     if template.seams.iter().any(|s| s.id == seam.id) {
                         seam.id = unused_id("seam", template.seams.iter().map(|s| s.id.clone()));
                     }
+                    let restored_id = seam.id.clone();
                     template.seams.push(seam);
+                    if let Some(fold) = entry.seam_folds.get(&original_id) {
+                        template
+                            .seam_folds
+                            .insert(restored_id.clone(), fold.clone());
+                    }
+                    if let Some(zipper) = entry.seam_zippers.get(&original_id) {
+                        template
+                            .seam_zippers
+                            .insert(restored_id.clone(), zipper.clone());
+                    }
+                    if let Some(tears) = entry.seam_tears.get(&original_id) {
+                        template
+                            .seam_tears
+                            .insert(restored_id.clone(), tears.clone());
+                    }
+                    if let Some(&strength) = entry.seam_strengths.get(&original_id) {
+                        template
+                            .seam_strengths
+                            .insert(restored_id.clone(), strength);
+                    }
+                    if entry.inactive_seams.contains(&original_id) {
+                        template.inactive_seams.insert(restored_id);
+                    }
                 }
             }
             selected = created.first().cloned();
