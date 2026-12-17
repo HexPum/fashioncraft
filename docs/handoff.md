@@ -1,5 +1,19 @@
 # Repository handoff
 
+## v0.2.9 Track A + Track B join and correction round (`t3/v029-joined`) — 17 December 2026
+
+Joined Track A (`t3/v029-trackA-fix` at `02df0a4`) and Track B (`t3/v029-crossing-lines` at `2732e37`) via a true 2-parent merge (`3509004`), added join parity/hostile coverage (`7c3fb2b`, `09cb749`), and closed all review findings (`B-1`, `B-2`, `L-1`) from `review-v029-joined-carbon.md` without rebasing or moving either source branch, while keeping `src/garment/curves.rs` unchanged (`0` diff lines from merge-base `cba3e23`) and `0` new non-test `.unwrap()`/`.expect()`/`panic!()`/`catch_unwind`:
+
+- **Track A + Track B join & `tests/joined_ab_hostile.rs` (`JH01`–`JH14`):**
+  - Resolved all 5 `src/authoring.rs` conflicts (`CleanUpPoints`, `OptimizeCurvePoints`, `Shape`, `SplitBoundary`/`apply_split_boundary`), `src/garment/seam/audit.rs` (`OwnedAuditSeam` preserving `until` and `torn`), and `docs/handoff.md`.
+  - Added `prune_archived_boundaries` on `Command::CutAndExtend` (`src/authoring.rs`, `tests/authoring.rs`, `docs/documents-and-sewing.md`) so extending an internal line (both split-boundary and existing-corner paths) prunes invalidated archived crossing seams on the changed boundaries.
+  - Added `tests/joined_ab_hostile.rs` (`JH01`–`JH14`) exercising cross-track curved touch re-attachment + archived-seam pruning across `LinkedMirror` pairs, continuous 8-layer caps across crossing `junction_vertices`, multi-layer `SeamFold` hinges across crossings + split tears + CPU VBD, dual caps (`4,000,000` planar arrangement pairs × `4,096` co-refinement cuts), and compile/audit parity.
+- **Unified `seam::audit::report(&t)?.valid == t.compile().is_ok()` parity on `!is_active` seams (`src/garment/seam/audit.rs`, `docs/sewing-audit.md`, `tests/sewing_audit.rs` — `B-1`):**
+  - On suppressed (`inactive_seams`, `deactivated_panels` with `sewing: true`) and fully open (`SeamZipper` with `closed <= 1e-9`) seams, `audit::report` keeps `valid == true` (matching `GarmentTemplate::compile().is_ok()`) and emits one deduplicated non-fatal warning per seam: `inactive_invalid_correspondence` when correspondence would fail if reactivated/closed, and `inactive_invalid_reference` when any segment has an `invalid_reference` or `invalid_chain` error (while keeping per-segment diagnostic details populated, and keeping `too_many_segments` (`>= 128` tail segments) and v1 named edges fatal even when inactive, matching `template.compile()`).
+- **`Command::Shape` & `LinkedMirror` live `!is_active` seam guards (`src/authoring.rs`, `src/authoring/topology.rs`, `tests/authoring.rs` — `B-2`):**
+  - `Command::Shape` now rejects dropping any internal line or hole edge referenced by a live seam (active, inactive, deactivated-piece, or open-zipper) on `panel` or any `LinkedMirror` partner before mutating.
+  - Expanded `seam_uses` across `panel_and_mirror_partners` and wired `Command::RemoveLine`, `Command::ConvertToHole`, `Command::ConvertToInternalShape`, `Command::CleanUpPoints`, `Command::OptimizeCurvePoints`, `suggested_curve_ratio`, and `topology::line_unsewn` (`SplitLine`, `TrimLine`, `ExtendLine`, `CutAndExtend`) through it so synchronized `LinkedMirror` edits never commit dangling live `!is_active` seams on the mirror twin (alongside `ReplaceOutline`'s existing live-seam and mirror-link guards).
+
 ## v0.2.9 Track A fix 3 (`fix3`): exhaustive archived-seam partner audit (`M-1`), `L-1` cut-limit audit isolation, and known-limit docs (`t3/v029-trackA-fix`) — 17 December 2026
 
 Closed `M-1`, `L-1`, and the `L-2`/`L-3` documentation items from `review-v029-trackA-fix2-carbon.md` on `t3/v029-trackA-fix` on top of `d0cfdbd` (one commit per item, with pre-fix failing tests verified on each parent commit; CPU-only verification):
