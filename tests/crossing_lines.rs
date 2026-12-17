@@ -5893,6 +5893,761 @@ fn m1_three_feature_near_coincidence_converges_order_and_direction_independently
     }
 }
 
+#[test]
+fn fix3_curved_edge_split_1152_cases_and_other_commands_keep_touching_lines() {
+    use fashioncraft::authoring::{self, Command, History, SpreadSide};
+    use fashioncraft::garment::curves::FLATNESS_M;
+    use fashioncraft::garment::grading::{
+        Grading, PanelRules, Rule as GradeRule, apply::grade_polygon,
+    };
+    use fashioncraft::garment::seam::{BoundaryRef, SeamSpec};
+    use fashioncraft::garment::shapes::MirrorAxis;
+    use fashioncraft::garment::template::GarmentTemplate;
+
+    let dist_to_outline = |p: &PolygonPattern, q: DVec2| -> f64 {
+        let o = p.outer_points().expect("outer_points");
+        (0..o.len())
+            .map(|i| {
+                let (a, b) = (o[i], o[(i + 1) % o.len()]);
+                let d = b - a;
+                let s = ((q - a).dot(d) / d.length_squared().max(1e-30)).clamp(0., 1.);
+                q.distance(a + d * s)
+            })
+            .fold(f64::MAX, f64::min)
+    };
+
+    let arclength_on_edges = |p: &PolygonPattern, edge_names: &[&str], q: DVec2| -> f64 {
+        let mut acc = 0.0;
+        let mut best_d = f64::MAX;
+        let mut best_s = 0.0;
+        for &en in edge_names {
+            let idx = p.edges.iter().position(|e| e == en).expect("edge");
+            let pts = p.edge_points(idx).expect("edge_points");
+            for pair in pts.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let d = b - a;
+                let len = d.length();
+                if len > 0.0 {
+                    let s = ((q - a).dot(d) / (len * len)).clamp(0., 1.);
+                    let dist = q.distance(a + d * s);
+                    if dist < best_d {
+                        best_d = dist;
+                        best_s = acc + s * len;
+                    }
+                    acc += len;
+                }
+            }
+        }
+        best_s
+    };
+
+    // 1. Exact Mac 1,152-split sweep: 0 refused, all still touching within 1e-9 m at the same
+    //    arclength within FLATNESS_M, preserving junction_vertices.
+    let mut split_count = 0usize;
+    let mut worst_dist = 0.0_f64;
+    let mut worst_arc_err = 0.0_f64;
+    for depth in [0.01, 0.03, 0.06, 0.09] {
+        let mut base = GarmentTemplate::two_panel_demo();
+        base.version = 2;
+        base.panels.clear();
+        base.seams.clear();
+        let fabric = base.fabrics[0].id.clone();
+        let pts = vec![
+            DVec2::ZERO,
+            DVec2::new(0.3, 0.),
+            DVec2::new(0.3, 0.3),
+            DVec2::new(0., 0.3),
+        ];
+        base = authoring::apply(
+            &base,
+            Command::Polygon {
+                points: pts,
+                tangents: vec![],
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        )
+        .expect("polygon")
+        .template;
+        let id = base.panels[0].id.clone();
+        let e = {
+            let p = base.panels[0].polygon.as_mut().unwrap();
+            let e = p.edges[0].clone();
+            let (a, b) = (p.points[0], p.points[1]);
+            let inw = (p.points[2] - b).normalize();
+            p.curves.insert(
+                e.clone(),
+                [a.lerp(b, 0.25) + inw * depth, a.lerp(b, 0.75) + inw * depth],
+            );
+            e
+        };
+        let el = authoring::edge_length(base.panels[0].polygon.as_ref().unwrap(), &e).unwrap();
+
+        for pos in 1..20 {
+            let expected_s = el * pos as f64 / 20.0;
+            let Ok(t1) = authoring::apply(
+                &base,
+                Command::PerpendicularLine {
+                    panel: id.clone(),
+                    path: e.clone(),
+                    at_m: expected_s,
+                    angle_degrees: 90.0,
+                    length_m: Some(0.08),
+                    reverse: false,
+                },
+            ) else {
+                continue;
+            };
+            let j1 = t1.garment.junction_vertices.len();
+
+            for cut in 1..20 {
+                if pos == cut {
+                    continue;
+                }
+                split_count += 1;
+                let res = authoring::apply(
+                    &t1.template,
+                    Command::SplitBoundary {
+                        panel: id.clone(),
+                        edge: e.clone(),
+                        at_m: el * cut as f64 / 20.0,
+                    },
+                )
+                .unwrap_or_else(|err| {
+                    panic!("split refused at depth={depth} pos={pos} cut={cut}: {err}")
+                });
+                let poly = res.template.panels[0].polygon.as_ref().unwrap();
+                let q = poly.lines[0].points[0];
+                let d = dist_to_outline(poly, q);
+                worst_dist = worst_dist.max(d);
+                assert!(
+                    d < 1e-9,
+                    "depth={depth} pos={pos} cut={cut}: line detached by {d:e} m"
+                );
+                let second_edge = &poly.edges[1];
+                let new_s = arclength_on_edges(poly, &[e.as_str(), second_edge.as_str()], q);
+                let arc_err = (new_s - expected_s).abs();
+                worst_arc_err = worst_arc_err.max(arc_err);
+                assert!(
+                    arc_err <= FLATNESS_M,
+                    "depth={depth} pos={pos} cut={cut}: arclength shifted by {arc_err:e} m"
+                );
+                assert!(
+                    res.garment.junction_vertices.len() >= j1,
+                    "depth={depth} pos={pos} cut={cut}: junction lost ({j1} -> {})",
+                    res.garment.junction_vertices.len()
+                );
+            }
+        }
+    }
+    assert_eq!(split_count, 1152);
+    assert!(worst_dist < 1e-9);
+    assert!(worst_arc_err <= FLATNESS_M);
+
+    // Helper: single 0.30 x 0.30 m curved-bottom panel with depth = 0.06 m on edge 0.
+    let make_curved_panel = |depth: f64| -> (GarmentTemplate, String, String) {
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        t.panels.clear();
+        t.seams.clear();
+        let fabric = t.fabrics[0].id.clone();
+        t = authoring::apply(
+            &t,
+            Command::Polygon {
+                points: vec![
+                    DVec2::ZERO,
+                    DVec2::new(0.30, 0.0),
+                    DVec2::new(0.30, 0.30),
+                    DVec2::new(0.0, 0.30),
+                ],
+                tangents: vec![],
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        )
+        .unwrap()
+        .template;
+        let id = t.panels[0].id.clone();
+        let e = {
+            let p = t.panels[0].polygon.as_mut().unwrap();
+            let e = p.edges[0].clone();
+            let (a, b) = (p.points[0], p.points[1]);
+            let inw = (p.points[2] - b).normalize();
+            p.curves.insert(
+                e.clone(),
+                [a.lerp(b, 0.25) + inw * depth, a.lerp(b, 0.75) + inw * depth],
+            );
+            e
+        };
+        (t, id, e)
+    };
+
+    // 2. Both halves + untouched interior line + sewn handle nudge + grading + single undo step.
+    {
+        let (mut t, id, e) = make_curved_panel(0.06);
+        let el = authoring::edge_length(t.panels[0].polygon.as_ref().unwrap(), &e).unwrap();
+        // Add lines on left half (25%), right half (75%), and an interior untouched line.
+        t = authoring::apply(
+            &t,
+            Command::PerpendicularLine {
+                panel: id.clone(),
+                path: e.clone(),
+                at_m: el * 0.25,
+                angle_degrees: 90.0,
+                length_m: Some(0.06),
+                reverse: false,
+            },
+        )
+        .unwrap()
+        .template;
+        t = authoring::apply(
+            &t,
+            Command::PerpendicularLine {
+                panel: id.clone(),
+                path: e.clone(),
+                at_m: el * 0.75,
+                angle_degrees: 90.0,
+                length_m: Some(0.06),
+                reverse: false,
+            },
+        )
+        .unwrap()
+        .template;
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: id.clone(),
+                points: vec![DVec2::new(0.10, 0.20), DVec2::new(0.20, 0.20)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        let interior_pts_before = t.panels[0].polygon.as_ref().unwrap().lines[2]
+            .points
+            .clone();
+
+        // Add a second panel sewn to curved edge `e` so `match_split_length` nudges a handle!
+        let fabric = t.fabrics[0].id.clone();
+        t = authoring::apply(
+            &t,
+            Command::Polygon {
+                points: vec![
+                    DVec2::ZERO,
+                    DVec2::new(el, 0.0),
+                    DVec2::new(el, 0.20),
+                    DVec2::new(0.0, 0.20),
+                ],
+                tangents: vec![],
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        )
+        .unwrap()
+        .template;
+        let p2_id = t.panels[1].id.clone();
+        let p2_e0 = t.panels[1].polygon.as_ref().unwrap().edges[0].clone();
+        t.seams.push(SeamSpec {
+            id: "sew_curved".into(),
+            a: BoundaryRef {
+                panel: id.clone(),
+                edge: Some(e.clone()),
+                side: fashioncraft::garment::seam::Side::Top,
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            b: BoundaryRef {
+                panel: p2_id.clone(),
+                edge: Some(p2_e0),
+                side: fashioncraft::garment::seam::Side::Top,
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: fashioncraft::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            allow_ease: false,
+        });
+
+        // Attach grading (S/M/L) with both point rule and curve-bump rule on the curved edge.
+        let mut gr = Grading::new("body", &["S", "M", "L"], 1).unwrap();
+        let group_id = gr.groups[0].id.clone();
+        gr.assign(std::slice::from_ref(&id), &group_id).unwrap();
+        let mut rules = PanelRules::default();
+        let e1 = t.panels[0].polygon.as_ref().unwrap().edges[1].clone();
+        rules.points.insert(
+            e1,
+            GradeRule {
+                deltas: BTreeMap::new(),
+                step: Some(DVec2::new(0.02, 0.0)),
+            },
+        );
+        rules.curves.insert(
+            e.clone(),
+            GradeRule {
+                deltas: BTreeMap::new(),
+                step: Some(DVec2::new(0.0, 0.01)),
+            },
+        );
+        gr.panels.insert(id.clone(), rules);
+        t.grading = Some(gr);
+
+        // Execute split in a single History transaction and check undo.
+        let mut hist = History::default();
+        let edit = authoring::apply(
+            &t,
+            Command::SplitBoundary {
+                panel: id.clone(),
+                edge: e.clone(),
+                at_m: el * 0.50,
+            },
+        )
+        .expect("sewn graded curved split must succeed");
+        hist.record(t.clone());
+        let poly = edit.template.panels[0].polygon.as_ref().unwrap();
+        assert!(dist_to_outline(poly, poly.lines[0].points[0]) < 1e-9);
+        assert!(dist_to_outline(poly, poly.lines[1].points[0]) < 1e-9);
+        // Untouched interior line must not move bit-for-bit.
+        assert_eq!(poly.lines[2].points, interior_pts_before);
+        // Graded sizes S, M, L must all compile with both lines still touching.
+        let gr_after = edit.template.grading.as_ref().unwrap();
+        let grp_after = &gr_after.groups[0];
+        let rules_after = gr_after.panels.get(&id);
+        for sz in &grp_after.sizes {
+            let gp = grade_polygon(poly, rules_after, grp_after, &sz.id)
+                .unwrap_or_else(|err| panic!("grade {}: {err}", sz.name));
+            assert!(
+                gp.problem.is_none(),
+                "grade {} problem: {:?}",
+                sz.name,
+                gp.problem
+            );
+            assert!(dist_to_outline(&gp.polygon, gp.polygon.lines[0].points[0]) < 1e-9);
+            assert!(dist_to_outline(&gp.polygon, gp.polygon.lines[1].points[0]) < 1e-9);
+            gp.polygon
+                .build(&Material::default())
+                .unwrap_or_else(|err| panic!("build {}: {err}", sz.name));
+        }
+        // Single undo restores pre-split template bit-identically.
+        let undone = hist.restore(&edit.template, false).expect("undo");
+        assert_eq!(
+            serde_json::to_string(&undone.template).unwrap(),
+            serde_json::to_string(&t).unwrap()
+        );
+
+        // Also test CutAndExtend extending a second line onto `e` while existing line stays attached.
+        let (mut tc, idc, ec) = make_curved_panel(0.06);
+        let elc = authoring::edge_length(tc.panels[0].polygon.as_ref().unwrap(), &ec).unwrap();
+        tc = authoring::apply(
+            &tc,
+            Command::PerpendicularLine {
+                panel: idc.clone(),
+                path: ec.clone(),
+                at_m: elc * 0.25,
+                angle_degrees: 90.0,
+                length_m: Some(0.06),
+                reverse: false,
+            },
+        )
+        .unwrap()
+        .template;
+        tc = authoring::apply(
+            &tc,
+            Command::InternalLine {
+                panel: idc.clone(),
+                points: vec![DVec2::new(0.20, 0.14), DVec2::new(0.20, 0.22)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        let l2_id = tc.panels[0].polygon.as_ref().unwrap().lines[1].id.clone();
+        let ext_pt = fashioncraft::garment::lines2d::extended_end(
+            tc.panels[0].polygon.as_ref().unwrap(),
+            &l2_id,
+            true,
+        )
+        .unwrap();
+        let cut_s = arclength_on_edges(
+            tc.panels[0].polygon.as_ref().unwrap(),
+            &[ec.as_str()],
+            ext_pt,
+        );
+        let ce = authoring::apply(
+            &tc,
+            Command::CutAndExtend {
+                panel: idc.clone(),
+                line: l2_id,
+                at_start: true,
+                edge: ec.clone(),
+                at_m: cut_s,
+            },
+        )
+        .expect("CutAndExtend keeps other lines on curved edge attached");
+        let pce = ce.template.panels[0].polygon.as_ref().unwrap();
+        assert!(dist_to_outline(pce, pce.lines[0].points[0]) < 1e-9);
+        assert!(dist_to_outline(pce, pce.lines[1].points[0]) < 1e-9);
+
+        // RemovePoint rejoining the split curved edge keeps touching lines attached.
+        let rem = authoring::apply(
+            &ce.template,
+            Command::RemovePoint {
+                panel: idc.clone(),
+                point: 1,
+            },
+        )
+        .expect("RemovePoint rejoins curved edge keeping lines attached");
+        let prem = rem.template.panels[0].polygon.as_ref().unwrap();
+        assert!(dist_to_outline(prem, prem.lines[0].points[0]) < 1e-9);
+        assert!(dist_to_outline(prem, prem.lines[1].points[0]) < 1e-9);
+    }
+
+    // 3. Audited commands: Unfold, MergeAlongSeam, Mirror, LinkedMirror, TrimLine, CutAndSew, SlashSpread.
+    {
+        // Unfold across straight left edge `e3` with curved bottom edge `e0` + touching line.
+        let (mut t, id, e) = make_curved_panel(0.06);
+        let el = authoring::edge_length(t.panels[0].polygon.as_ref().unwrap(), &e).unwrap();
+        t = authoring::apply(
+            &t,
+            Command::PerpendicularLine {
+                panel: id.clone(),
+                path: e.clone(),
+                at_m: el * 0.40,
+                angle_degrees: 90.0,
+                length_m: Some(0.06),
+                reverse: false,
+            },
+        )
+        .unwrap()
+        .template;
+        let straight_e3 = t.panels[0].polygon.as_ref().unwrap().edges[3].clone();
+        let unf = authoring::apply(
+            &t,
+            Command::Unfold {
+                panel: id.clone(),
+                edge: straight_e3,
+            },
+        )
+        .expect("Unfold with curved edge + touching line");
+        let pu = unf.template.panels[0].polygon.as_ref().unwrap();
+        assert_eq!(pu.lines.len(), 2);
+        assert!(dist_to_outline(pu, pu.lines[0].points[0]) < 1e-9);
+        assert!(dist_to_outline(pu, pu.lines[1].points[0]) < 1e-9);
+
+        // Mirror (unlinked) and LinkedMirror on curved edge + touching line.
+        let mir = authoring::apply(
+            &t,
+            Command::Mirror {
+                panel: id.clone(),
+                axis: MirrorAxis::X,
+                copy_side: Some(1),
+            },
+        )
+        .expect("Mirror with curved edge + touching line");
+        assert!(
+            dist_to_outline(
+                mir.template.panels[1].polygon.as_ref().unwrap(),
+                mir.template.panels[1].polygon.as_ref().unwrap().lines[0].points[0]
+            ) < 1e-9
+        );
+
+        let lmir = authoring::apply(
+            &t,
+            Command::LinkedMirror {
+                panel: id.clone(),
+                axis: MirrorAxis::Y,
+            },
+        )
+        .expect("LinkedMirror with curved edge + touching line");
+        assert!(
+            dist_to_outline(
+                lmir.template.panels[1].polygon.as_ref().unwrap(),
+                lmir.template.panels[1].polygon.as_ref().unwrap().lines[0].points[0]
+            ) < 1e-9
+        );
+
+        // MergeAlongSeam where piece B has a curved edge with touching line (rotated 90 deg!).
+        let mut tm = t.clone();
+        let fabric = tm.fabrics[0].id.clone();
+        tm = authoring::apply(
+            &tm,
+            Command::Polygon {
+                points: vec![
+                    DVec2::ZERO,
+                    DVec2::new(0.30, 0.0),
+                    DVec2::new(0.30, 0.30),
+                    DVec2::new(0.0, 0.30),
+                ],
+                tangents: vec![],
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        )
+        .unwrap()
+        .template;
+        let b_id = tm.panels[1].id.clone();
+        let a_e1 = tm.panels[0].polygon.as_ref().unwrap().edges[1].clone();
+        let b_e3 = tm.panels[1].polygon.as_ref().unwrap().edges[3].clone();
+        tm.seams.push(SeamSpec {
+            id: "merge_seam".into(),
+            a: BoundaryRef {
+                panel: id.clone(),
+                edge: Some(a_e1),
+                side: fashioncraft::garment::seam::Side::Top,
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            b: BoundaryRef {
+                panel: b_id,
+                edge: Some(b_e3),
+                side: fashioncraft::garment::seam::Side::Top,
+                range: [0.0, 1.0],
+                reversed: false,
+            },
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: true,
+            notches: vec![],
+            stiffness: fashioncraft::garment::seam::DEFAULT_SEAM_STIFFNESS,
+            allow_ease: false,
+        });
+        let merged = authoring::apply(
+            &tm,
+            Command::MergeAlongSeam {
+                seam: "merge_seam".into(),
+            },
+        )
+        .expect("MergeAlongSeam with curved edge + touching line");
+        let pm = merged.template.panels[0].polygon.as_ref().unwrap();
+        assert!(dist_to_outline(pm, pm.lines[0].points[0]) < 1e-9);
+
+        // TrimLine on a 3-point line touching a curved edge (outline is never re-flattened).
+        let (mut tt, idt, et) = make_curved_panel(0.06);
+        let p_on_curve = fashioncraft::garment::curves::arclength_point(
+            &tt.panels[0]
+                .polygon
+                .as_ref()
+                .unwrap()
+                .edge_points(0)
+                .unwrap(),
+            0.4,
+        );
+        tt = authoring::apply(
+            &tt,
+            Command::InternalLine {
+                panel: idt.clone(),
+                points: vec![p_on_curve, DVec2::new(0.12, 0.14), DVec2::new(0.18, 0.20)],
+                tangents: vec![DVec2::ZERO; 3],
+            },
+        )
+        .unwrap()
+        .template;
+        let lid = tt.panels[0].polygon.as_ref().unwrap().lines[0].id.clone();
+        let trimmed = authoring::apply(
+            &tt,
+            Command::TrimLine {
+                panel: idt.clone(),
+                line: lid,
+                segment: 1,
+            },
+        )
+        .expect("TrimLine keeps curved edge touch intact");
+        assert_eq!(
+            trimmed.template.panels[0].polygon.as_ref().unwrap().lines[0].points[0],
+            p_on_curve
+        );
+        assert!(
+            dist_to_outline(
+                trimmed.template.panels[0].polygon.as_ref().unwrap(),
+                p_on_curve
+            ) < 1e-9
+        );
+
+        // CutAndSew across a piece with an OUTWARD-bulging curved edge (`depth = -0.06`) AND
+        // an INWARD-concave curved edge (`depth = 0.06`) carrying touching zero-gap internal lines.
+        for depth in [-0.06_f64, 0.06_f64] {
+            let (mut tcs, idcs, ecs) = make_curved_panel(depth);
+            let elcs =
+                authoring::edge_length(tcs.panels[0].polygon.as_ref().unwrap(), &ecs).unwrap();
+            tcs = authoring::apply(
+                &tcs,
+                Command::PerpendicularLine {
+                    panel: idcs.clone(),
+                    path: ecs.clone(),
+                    at_m: elcs * 0.45,
+                    angle_degrees: 90.0,
+                    length_m: Some(0.05),
+                    reverse: false,
+                },
+            )
+            .unwrap()
+            .template;
+            // Straight horizontal cut across straight edges e1 (right) and e3 (left) at y = 0.22.
+            tcs = authoring::apply(
+                &tcs,
+                Command::InternalLine {
+                    panel: idcs.clone(),
+                    points: vec![DVec2::new(0.0, 0.22), DVec2::new(0.30, 0.22)],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            )
+            .unwrap()
+            .template;
+            let cut_id = tcs.panels[0].polygon.as_ref().unwrap().lines[1].id.clone();
+            let cs = authoring::apply(
+                &tcs,
+                Command::CutAndSew {
+                    panel: idcs.clone(),
+                    line: cut_id.clone(),
+                },
+            )
+            .unwrap_or_else(|err| panic!("CutAndSew depth={depth}: {err}"));
+            let line_panel = cs
+                .template
+                .panels
+                .iter()
+                .find(|p| !p.polygon.as_ref().unwrap().lines.is_empty())
+                .expect("panel carrying curved-edge line");
+            let lp = line_panel.polygon.as_ref().unwrap();
+            assert!(dist_to_outline(lp, lp.lines[0].points[0]) < 1e-9);
+
+            // SlashSpread on the same curved piece rotates curved edge + touching line together.
+            let ss = authoring::apply(
+                &tcs,
+                Command::SlashSpread {
+                    panel: idcs,
+                    line: cut_id,
+                    degrees: 15.0,
+                    side: SpreadSide::Both,
+                },
+            )
+            .unwrap_or_else(|err| panic!("SlashSpread depth={depth}: {err}"));
+            let pss = ss.template.panels[0].polygon.as_ref().unwrap();
+            assert!(dist_to_outline(pss, pss.lines[0].points[0]) < 1e-9);
+        }
+        let _ = et;
+    }
+
+    // 4. Intentional handle/point drags (§3): never silently detach; re-attach or refuse naming the line.
+    {
+        let (mut t, id, e) = make_curved_panel(0.06);
+        let el = authoring::edge_length(t.panels[0].polygon.as_ref().unwrap(), &e).unwrap();
+        t = authoring::apply(
+            &t,
+            Command::PerpendicularLine {
+                panel: id.clone(),
+                path: e.clone(),
+                at_m: el * 0.50,
+                angle_degrees: 90.0,
+                length_m: Some(0.08),
+                reverse: false,
+            },
+        )
+        .unwrap()
+        .template;
+        let line_id = t.panels[0].polygon.as_ref().unwrap().lines[0].id.clone();
+
+        // 4a. Command::Shape handle drag outward (would silently detach without fix) & inward.
+        for dy in [-0.04, 0.03] {
+            let mut poly = t.panels[0].polygon.clone().unwrap();
+            let c = poly.curves.get_mut(&e).unwrap();
+            c[0].y += dy;
+            c[1].y += dy;
+            let dragged = authoring::apply(
+                &t,
+                Command::Shape {
+                    panel: id.clone(),
+                    polygon: poly,
+                },
+            )
+            .unwrap_or_else(|err| panic!("Shape drag dy={dy}: {err}"));
+            let pd = dragged.template.panels[0].polygon.as_ref().unwrap();
+            assert!(
+                dist_to_outline(pd, pd.lines[0].points[0]) < 1e-9,
+                "Shape drag dy={dy} detached line"
+            );
+        }
+
+        // 4b. Command::Shape handle drag that breaks the line must refuse naming the line.
+        {
+            let mut poly = t.panels[0].polygon.clone().unwrap();
+            let c = poly.curves.get_mut(&e).unwrap();
+            // Push curve far past the line's other endpoint (y ~ 0.125) up to y = 0.25.
+            c[0].y += 0.24;
+            c[1].y += 0.24;
+            let err = authoring::apply(
+                &t,
+                Command::Shape {
+                    panel: id.clone(),
+                    polygon: poly,
+                },
+            )
+            .err()
+            .expect("over-pushed handle must fail");
+            assert!(
+                err.contains(&line_id),
+                "refused handle drag must name line '{line_id}', got: {err}"
+            );
+        }
+
+        // 4c. CurvePoint { curved: false } straightens curve and re-attaches touching line.
+        let flat = authoring::apply(
+            &t,
+            Command::CurvePoint {
+                panel: id.clone(),
+                anchor: 0,
+                curved: false,
+            },
+        )
+        .expect("CurvePoint straightens curve keeping line attached");
+        let pf = flat.template.panels[0].polygon.as_ref().unwrap();
+        assert!(dist_to_outline(pf, pf.lines[0].points[0]) < 1e-9);
+
+        // 4d. MovePoints, StyleLine bend, TargetLength all keep touching line attached.
+        let moved = authoring::apply(
+            &t,
+            Command::MovePoints {
+                panel: id.clone(),
+                points: vec![1],
+                delta: DVec2::new(0.03, 0.01),
+            },
+        )
+        .expect("MovePoints keeps line attached");
+        let pmv = moved.template.panels[0].polygon.as_ref().unwrap();
+        assert!(dist_to_outline(pmv, pmv.lines[0].points[0]) < 1e-9);
+
+        let bent = authoring::apply(
+            &t,
+            Command::StyleLine {
+                moves: vec![],
+                bends: vec![(id.clone(), e.clone(), DVec2::new(0.0, -0.02))],
+                scales: vec![],
+            },
+        )
+        .expect("StyleLine bend keeps line attached");
+        let pbn = bent.template.panels[0].polygon.as_ref().unwrap();
+        assert!(dist_to_outline(pbn, pbn.lines[0].points[0]) < 1e-9);
+
+        let scaled = authoring::apply(
+            &t,
+            Command::TargetLength {
+                panel: id.clone(),
+                edge: e.clone(),
+                target_m: el * 1.08,
+            },
+        )
+        .expect("TargetLength keeps line attached");
+        let psc = scaled.template.panels[0].polygon.as_ref().unwrap();
+        assert!(dist_to_outline(psc, psc.lines[0].points[0]) < 1e-9);
+    }
+}
+
 #[path = "support/crossing_lines_step3.rs"]
 mod step3;
 

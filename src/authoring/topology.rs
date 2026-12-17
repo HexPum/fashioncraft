@@ -587,12 +587,36 @@ fn split_along(
     b_points.push(p);
     b_edges.push(cut_edge.clone());
 
+    let flatten_half = |pts: &[DVec2], edge_names: &[String]| -> Result<Vec<DVec2>, String> {
+        if polygon.curves.is_empty() {
+            return Ok(pts.to_vec());
+        }
+        let mut out = Vec::new();
+        let m = pts.len();
+        for idx in 0..m {
+            let a = pts[idx];
+            let b = pts[(idx + 1) % m];
+            if let Some([c1, c2]) = polygon.curves.get(&edge_names[idx]) {
+                let seg = crate::garment::curves::flatten(
+                    [a, *c1, *c2, b],
+                    crate::garment::curves::FLATNESS_M,
+                )?;
+                out.extend_from_slice(&seg[..seg.len() - 1]);
+            } else {
+                out.push(a);
+            }
+        }
+        Ok(out)
+    };
+    let a_outline = flatten_half(&a_points, &a_edges)?;
+    let b_outline = flatten_half(&b_points, &b_edges)?;
+
     // Holes stay strictly interior to one half; touching or crossing the cut is refused.
     let (mut a_holes, mut b_holes) = (vec![], vec![]);
     for hole in &polygon.holes {
-        if hole_strictly_inside(&a_points, hole) {
+        if hole_strictly_inside(&a_outline, hole) {
             a_holes.push(hole.clone());
-        } else if hole_strictly_inside(&b_points, hole) {
+        } else if hole_strictly_inside(&b_outline, hole) {
             b_holes.push(hole.clone());
         } else {
             return Err("A hole lies across the cut; move the cut line".into());
@@ -655,8 +679,8 @@ fn split_along(
                 l.id
             ));
         }
-        let in_a = polyline_in_region(&a_points, &samples);
-        let in_bb = polyline_in_region(&b_points, &samples);
+        let in_a = polyline_in_region(&a_outline, &samples);
+        let in_bb = polyline_in_region(&b_outline, &samples);
         match (in_a, in_bb) {
             (true, false) => a_lines.push(l.clone()),
             (false, true) => b_lines.push(l.clone()),
@@ -780,6 +804,16 @@ pub(super) fn cut_and_sew(
         moving,
         ..
     } = split_along(template, panel, line, &b_id)?;
+    let a_curve_att = if !a_poly.curves.is_empty() {
+        shapes::capture_edge_attachments(&a_poly, |e| a_poly.curves.contains_key(e), false)?
+    } else {
+        Vec::new()
+    };
+    let b_curve_att = if !b_poly.curves.is_empty() {
+        shapes::capture_edge_attachments(&b_poly, |e| b_poly.curves.contains_key(e), false)?
+    } else {
+        Vec::new()
+    };
     let mut a_panel = source.clone();
     a_panel.polygon = Some(a_poly);
     a_panel.pin_points = a_pins;
@@ -791,6 +825,26 @@ pub(super) fn cut_and_sew(
     let (lo_a, lo_b) = (outline_low(&a_panel), outline_low(&b_panel));
     normalize(&mut a_panel);
     normalize(&mut b_panel);
+    if !a_curve_att.is_empty()
+        && let Some(poly) = a_panel.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &a_curve_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
+    if !b_curve_att.is_empty()
+        && let Some(poly) = b_panel.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &b_curve_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
     let index = template
         .panels
         .iter()
@@ -956,6 +1010,16 @@ pub(super) fn slash_spread(
             poly.holes.push(h);
         }
     }
+    let mut spread_att = Vec::new();
+    for part in [&a_poly, &b_poly] {
+        if !part.curves.is_empty() {
+            spread_att.extend(shapes::capture_edge_attachments(
+                part,
+                |e| part.curves.contains_key(e),
+                false,
+            )?);
+        }
+    }
     let mut piece = source.clone();
     piece.polygon = Some(poly);
     piece.pin_points = a_pins
@@ -965,6 +1029,16 @@ pub(super) fn slash_spread(
         .collect();
     let lo = outline_low(&piece);
     normalize(&mut piece);
+    if !spread_att.is_empty()
+        && let Some(poly) = piece.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &spread_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
     let index = template
         .panels
         .iter()
@@ -1212,6 +1286,21 @@ pub(super) fn merge_along_seam(
         hole.edges = hole.edges.iter().map(|e| rename[e].clone()).collect();
         merged.holes.push(hole);
     }
+    let mut merge_att = Vec::new();
+    if !pa.curves.is_empty() {
+        merge_att.extend(shapes::capture_edge_attachments(
+            pa,
+            |e| pa.curves.contains_key(e),
+            false,
+        )?);
+    }
+    if !pb.curves.is_empty() {
+        for mut att in shapes::capture_edge_attachments(pb, |e| pb.curves.contains_key(e), false)? {
+            att.line_id = rename[&att.line_id].clone();
+            att.edge = rename[&att.edge].clone();
+            merge_att.push(att);
+        }
+    }
     let mut kept = a.clone();
     kept.polygon = Some(merged);
     for pin in &b.pin_points {
@@ -1222,6 +1311,16 @@ pub(super) fn merge_along_seam(
     }
     let lo = outline_low(&kept);
     normalize(&mut kept);
+    if !merge_att.is_empty()
+        && let Some(poly) = kept.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &merge_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
     for item in on_a {
         carry(template, item, &a_id, |p| p - lo, 0.);
     }
@@ -1455,12 +1554,42 @@ pub(super) fn unfold(
         })
         .collect();
     template.line_folds.extend(folds);
+    let unfold_att = if !polygon.curves.is_empty() {
+        shapes::capture_edge_attachments(polygon, |e| polygon.curves.contains_key(e), false)?
+    } else {
+        Vec::new()
+    };
     let mut piece = source.clone();
     piece.polygon = Some(whole);
     // An unfolded piece is now whole and must no longer be marked cut on the fold.
     piece.cutting.fold_edge = None;
     let lo = outline_low(&piece);
     normalize(&mut piece);
+    if !unfold_att.is_empty()
+        && let Some(poly) = piece.polygon.as_mut()
+    {
+        shapes::reattach_edge_attachments(
+            poly,
+            &unfold_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+        let mirrored_att: Vec<shapes::EdgeTouchAttachment> = unfold_att
+            .iter()
+            .map(|att| shapes::EdgeTouchAttachment {
+                line_id: mirror_name[&att.line_id].clone(),
+                point_idx: att.point_idx,
+                edge: mirror_name[&att.edge].clone(),
+                fraction: (1.0 - att.fraction).clamp(0.0, 1.0),
+            })
+            .collect();
+        shapes::reattach_edge_attachments(
+            poly,
+            &mirrored_att,
+            |e, f| Some((e.to_string(), f)),
+            |_, _| false,
+        )?;
+    }
     template.panels[index] = piece;
     // Graphics, trims and tack ends stay where they were on the original half.
     for (item, _) in carried(template, panel) {

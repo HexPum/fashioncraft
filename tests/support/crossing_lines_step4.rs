@@ -1697,7 +1697,9 @@ fn hostile_b4_05_cut_and_extend_straight_and_concave_cubics_single_undo() {
     };
     let mut t_cc1 = make_cc1(0.04, "L_far");
     let at_m_cc1 = authoring::edge_length(poly_of(&t_cc1, "P_cc1"), "e_y0").unwrap() * 0.5;
-    // Control: legacy two-step ExtendLine -> SplitBoundary FAILS!
+    // After B4 fix3, two-step ExtendLine -> SplitBoundary also keeps L_far attached at the
+    // split point (re-attaching by boundary identity + arclength), whereas CutAndExtend below
+    // achieves the same shared vertex in a single atomic undo step.
     {
         let ext = authoring::apply(
             &t_cc1,
@@ -1709,18 +1711,34 @@ fn hostile_b4_05_cut_and_extend_straight_and_concave_cubics_single_undo() {
         )
         .unwrap()
         .template;
+        let two_step = authoring::apply(
+            &ext,
+            Command::SplitBoundary {
+                panel: "P_cc1".into(),
+                edge: "e_y0".into(),
+                at_m: at_m_cc1,
+            },
+        )
+        .expect("two-step ExtendLine + SplitBoundary keeps L_far attached after B4 fix3");
+        let idx = two_step.new_point.unwrap();
+        let p_two = poly_of(&two_step.template, "P_cc1").points[idx];
+        let poly_two = poly_of(&two_step.template, "P_cc1");
+        let l_two = line_of(&two_step.template, "P_cc1", "L_far").points[0];
+        let outer_two = poly_two.outer_points().unwrap();
+        let dist_two = (0..outer_two.len())
+            .map(|i| {
+                let (a, b) = (outer_two[i], outer_two[(i + 1) % outer_two.len()]);
+                let ab = b - a;
+                let t = ((l_two - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+                l_two.distance(a + ab * t)
+            })
+            .fold(f64::INFINITY, f64::min);
         assert!(
-            authoring::apply(
-                &ext,
-                Command::SplitBoundary {
-                    panel: "P_cc1".into(),
-                    edge: "e_y0".into(),
-                    at_m: at_m_cc1,
-                }
-            )
-            .is_err(),
-            "legacy two-step ExtendLine + SplitBoundary should fail on concave cubic"
+            dist_two < 1e-9 && l_two.distance(p_two) < 1e-6,
+            "two-step split must re-attach L_far onto the split outline: dist_outline={dist_two:.3e}, dist_split={:.3e}",
+            l_two.distance(p_two)
         );
+        assert!(!two_step.garment.junction_vertices.is_empty());
     }
     let mut h_cc1 = History::default();
     let e_cc1 = apply_ok(

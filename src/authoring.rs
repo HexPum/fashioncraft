@@ -23,7 +23,7 @@ mod geometry;
 mod linked;
 mod sewn_edit;
 mod topology;
-use crate::garment::shapes::{BooleanOp, MirrorAxis, Primitive};
+use crate::garment::shapes::{self, BooleanOp, MirrorAxis, Primitive};
 
 /// A contour corner is the start of a named outgoing boundary, never a mesh index.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -2385,6 +2385,35 @@ fn panel_index(template: &GarmentTemplate, id: &str) -> Result<usize, String> {
         .ok_or_else(|| "Panel not found".to_string())
 }
 
+/// Re-attach internal-line points captured on `before` onto `after` after an intentional boundary
+/// edit, refusing with a clear message naming the line(s) if the resulting geometry breaks them.
+fn reattach_edited_edges(
+    after: &mut PolygonPattern,
+    attachments: &[shapes::EdgeTouchAttachment],
+    skip_point: impl Fn(&str, usize) -> bool,
+) -> Result<(), String> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let moved_lines = shapes::reattach_edge_attachments(
+        after,
+        attachments,
+        |e, f| Some((e.to_string(), f)),
+        skip_point,
+    )?;
+    if !moved_lines.is_empty()
+        && let Err(e) = after.validate_for_build()
+    {
+        let names = moved_lines
+            .iter()
+            .map(|n| format!("'{n}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("Boundary edit breaks internal line {names}: {e}"));
+    }
+    Ok(())
+}
+
 fn remap_anchors(
     panel: &mut Panel,
     indices: &[usize],
@@ -2405,9 +2434,16 @@ fn remap_anchors(
     if unique.iter().any(|index| *index >= count) {
         return Err("Point index out of range".into());
     }
-    let before: Vec<DVec2> = {
+    let (before, attachments) = {
         let polygon = panel.polygon.as_ref().unwrap();
-        unique.iter().map(|index| polygon.points[*index]).collect()
+        let mut changed_edges = std::collections::BTreeSet::new();
+        for &index in &unique {
+            changed_edges.insert(polygon.edges[index].clone());
+            changed_edges.insert(polygon.edges[(index + count - 1) % count].clone());
+        }
+        let att = shapes::capture_edge_attachments(polygon, |e| changed_edges.contains(e), true)?;
+        let pts: Vec<DVec2> = unique.iter().map(|index| polygon.points[*index]).collect();
+        (pts, att)
     };
     let after: Vec<DVec2> = before.iter().map(|point| map(*point)).collect();
     {
@@ -2423,6 +2459,7 @@ fn remap_anchors(
                 controls[1] += delta;
             }
         }
+        reattach_edited_edges(polygon, &attachments, |_, _| false)?;
     }
     let moved: Vec<(usize, DVec2)> = unique.into_iter().zip(before).collect();
     follow_pins(panel, &moved);
@@ -3922,6 +3959,26 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 let Some(polygon) = p.polygon.as_mut() else {
                     continue;
                 };
+                // Capture internal-line points touching the outline before curve optimization.
+                let opt_touches: Vec<(String, usize, DVec2)> = if !polygon.lines.is_empty() {
+                    let old_outer = polygon.outer_points()?;
+                    let mut closed_outer = old_outer.clone();
+                    if let Some(&first) = closed_outer.first() {
+                        closed_outer.push(first);
+                    }
+                    let mut out = Vec::new();
+                    for l in &polygon.lines {
+                        for (pi, &q) in l.points.iter().enumerate() {
+                            let (dist, _, _) = shapes::project_onto_polyline(&closed_outer, q);
+                            if dist <= shapes::CURVE_TOUCH_TOL_M {
+                                out.push((l.id.clone(), pi, q));
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    Vec::new()
+                };
                 let before = polygon.points.len()
                     + polygon.lines.iter().map(|l| l.points.len()).sum::<usize>();
                 crate::garment::curvefit::optimize_outline(polygon, ratio, |e| {
@@ -3930,6 +3987,32 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 for line in &mut polygon.lines {
                     if !sewn_lines.contains(&line.id) {
                         crate::garment::curvefit::optimize_line(line, ratio)?;
+                    }
+                }
+                if !opt_touches.is_empty() {
+                    let new_outer = polygon.outer_points()?;
+                    let mut closed_new = new_outer.clone();
+                    if let Some(&first) = closed_new.first() {
+                        closed_new.push(first);
+                    }
+                    for (line_id, pi, old_q) in opt_touches {
+                        if let Some(l) = polygon.lines.iter_mut().find(|l| l.id == line_id)
+                            && pi < l.points.len()
+                            && l.points[pi].distance(old_q) <= 1e-12
+                        {
+                            let (dist, along, total) =
+                                shapes::project_onto_polyline(&closed_new, old_q);
+                            if dist > 1e-12 && total > 0.0 {
+                                if dist <= 2e-3 {
+                                    l.points[pi] =
+                                        curves::arclength_point(&closed_new, along / total);
+                                } else {
+                                    return Err(format!(
+                                        "Curve optimization detached internal line '{line_id}'"
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
                 let after = polygon.points.len()
@@ -4615,14 +4698,54 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let p = &mut template.panels[index];
             let old = p
                 .polygon
-                .as_ref()
+                .clone()
                 .ok_or("Convert the rectangular pattern before editing")?;
             if polygon.edges != old.edges || polygon.points.len() != old.points.len() {
                 return Err("Named boundaries must stay stable".into());
             }
+            let n = old.points.len();
+            let mut changed_edges = std::collections::BTreeSet::new();
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let e = &old.edges[i];
+                if old.points[i] != polygon.points[i]
+                    || old.points[j] != polygon.points[j]
+                    || old.curves.get(e) != polygon.curves.get(e)
+                {
+                    changed_edges.insert(e.clone());
+                }
+            }
+            let mut caller_moved_pts = std::collections::BTreeSet::new();
+            for old_l in &old.lines {
+                if let Some(new_l) = polygon.lines.iter().find(|l| l.id == old_l.id) {
+                    if old_l.points.len() != new_l.points.len() {
+                        for pi in 0..new_l.points.len() {
+                            caller_moved_pts.insert((old_l.id.clone(), pi));
+                        }
+                    } else {
+                        for (pi, (&a, &b)) in old_l.points.iter().zip(&new_l.points).enumerate() {
+                            if a != b {
+                                caller_moved_pts.insert((old_l.id.clone(), pi));
+                            }
+                        }
+                    }
+                }
+            }
+            let attachments = if !changed_edges.is_empty() {
+                shapes::capture_edge_attachments(&old, |e| changed_edges.contains(e), true)?
+            } else {
+                Vec::new()
+            };
             p.layout_2d = Some(origin);
             p.polygon = Some(polygon);
             normalize(p);
+            if !attachments.is_empty()
+                && let Some(poly) = p.polygon.as_mut()
+            {
+                reattach_edited_edges(poly, &attachments, |lid, pi| {
+                    caller_moved_pts.contains(&(lid.to_string(), pi))
+                })?;
+            }
             selected = Some(panel);
         }
         Command::Dimensions {
@@ -4745,6 +4868,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 let p = &mut template.panels[k];
                 let (i, j) = edge_of(p, &edge)?;
                 let poly = p.polygon.as_mut().expect("checked by edge_of");
+                let att = shapes::capture_edge_attachments(poly, |e| e == edge, false)?;
                 let (a, b) = (poly.points[i], poly.points[j]);
                 let controls = poly
                     .curves
@@ -4752,6 +4876,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     .or_insert([a + (b - a) / 3., a + (b - a) * (2. / 3.)]);
                 controls[0] += delta;
                 controls[1] += delta;
+                reattach_edited_edges(poly, &att, |_, _| false)?;
                 changed.insert((panel.clone(), edge));
                 touched.push(panel);
             }
@@ -4764,6 +4889,12 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 let (a, b) = (poly.points[i], poly.points[j]);
                 let middle = (a + b) * 0.5;
                 let handles = poly.curves.get(&edge).copied();
+                let scale_edges: std::collections::BTreeSet<String> = [i, (i + n - 1) % n, j]
+                    .into_iter()
+                    .map(|e| poly.edges[e].clone())
+                    .collect();
+                let att =
+                    shapes::capture_edge_attachments(poly, |e| scale_edges.contains(e), true)?;
                 for e in [i, (i + n - 1) % n, j] {
                     changed.insert((panel.clone(), poly.edges[e].clone()));
                 }
@@ -4778,6 +4909,9 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                             edge,
                             [middle + (c - middle) * scale, middle + (d - middle) * scale],
                         );
+                }
+                if let Some(poly_mut) = p.polygon.as_mut() {
+                    reattach_edited_edges(poly_mut, &att, |_, _| false)?;
                 }
                 touched.push(panel);
             }
@@ -5215,6 +5349,33 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             };
             let whole = len_in + len_out;
             let f = len_in / whole;
+            let remove_att = if curve_in.is_some() || curve_out.is_some() {
+                shapes::capture_edge_attachments(&before, |e| e == incoming || e == outgoing, true)?
+                    .into_iter()
+                    .filter_map(|mut att| {
+                        let pt = before
+                            .lines
+                            .iter()
+                            .find(|l| l.id == att.line_id)?
+                            .points
+                            .get(att.point_idx)
+                            .copied()?;
+                        if pt.distance(a) <= 1e-12 || pt.distance(b) <= 1e-12 {
+                            return None;
+                        }
+                        let combined_frac = if att.edge == incoming {
+                            att.fraction * f
+                        } else {
+                            f + att.fraction * (1.0 - f)
+                        };
+                        att.edge = incoming.clone();
+                        att.fraction = combined_frac.clamp(0.0, 1.0);
+                        Some(att)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut moved_notches = vec![];
             let p = template
                 .panels
@@ -5259,6 +5420,11 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             // A pin on the removed vertex cannot survive that vertex.
             p.pin_points.retain(|pin| pin.distance(removed) >= 1e-9);
             normalize(p);
+            if !remove_att.is_empty()
+                && let Some(polygon) = p.polygon.as_mut()
+            {
+                reattach_edited_edges(polygon, &remove_att, |_, _| false)?;
+            }
             if p.cutting.fold_edge.as_deref() == Some(outgoing.as_str()) {
                 p.cutting.fold_edge = Some(incoming.clone());
             }
@@ -5326,6 +5492,15 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             let previous = (anchor + count - 1) % count;
             let outgoing = polygon.edges[anchor].clone();
             let incoming = polygon.edges[previous].clone();
+            let curve_pt_att = if !curved {
+                shapes::capture_edge_attachments(
+                    polygon,
+                    |e| (e == outgoing || e == incoming) && polygon.curves.contains_key(e),
+                    false,
+                )?
+            } else {
+                Vec::new()
+            };
             for (name, start) in [(&outgoing, anchor), (&incoming, previous)] {
                 if curved {
                     if !polygon.curves.contains_key(name) {
@@ -5342,6 +5517,11 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 }
             }
             normalize(p);
+            if !curve_pt_att.is_empty()
+                && let Some(polygon) = p.polygon.as_mut()
+            {
+                reattach_edited_edges(polygon, &curve_pt_att, |_, _| false)?;
+            }
             selected = Some(panel);
         }
         Command::TargetLength {
@@ -5372,6 +5552,12 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
             } else {
                 let count = p.polygon.as_ref().unwrap().points.len();
                 let end = (index + 1) % count;
+                let next_edge = p.polygon.as_ref().unwrap().edges[end].clone();
+                let target_att = shapes::capture_edge_attachments(
+                    p.polygon.as_ref().unwrap(),
+                    |e| e == edge || e == next_edge,
+                    true,
+                )?;
                 let fixed = p.polygon.as_ref().unwrap().points[index];
                 let before_end = p.polygon.as_ref().unwrap().points[end];
                 for _ in 0..4 {
@@ -5401,6 +5587,11 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                 }
                 follow_pins(p, &[(end, before_end)]);
                 normalize(p);
+                if !target_att.is_empty()
+                    && let Some(polygon) = p.polygon.as_mut()
+                {
+                    reattach_edited_edges(polygon, &target_att, |_, _| false)?;
+                }
                 p.polygon
                     .as_mut()
                     .unwrap()
@@ -6342,6 +6533,11 @@ fn apply_split_boundary(
         .polygon
         .clone()
         .ok_or("This panel has no editable contour")?;
+    let split_curve_att = if before.curves.contains_key(edge) {
+        shapes::capture_edge_attachments(&before, |e| e == edge, false)?
+    } else {
+        Vec::new()
+    };
     let (new_index, name, current, left_len, right_len, parameter, curved, moved_notches) = {
         let polygon = p.polygon.as_mut().expect("cloned above");
         let index = polygon
@@ -6460,6 +6656,7 @@ fn apply_split_boundary(
         )
     };
     normalize(p);
+    let mut extended_skip: Option<(&str, usize)> = None;
     if let Some((line, at_start, _)) = extend_line {
         let polygon = p.polygon.as_mut().expect("cloned above");
         let p_split = polygon.points[new_index];
@@ -6471,6 +6668,35 @@ fn apply_split_boundary(
         let k = if at_start { 0 } else { l.points.len() - 1 };
         l.points[k] = p_split;
         l.samples()?;
+        extended_skip = Some((line, k));
+    }
+    if !split_curve_att.is_empty()
+        && let Some(polygon) = p.polygon.as_mut()
+    {
+        let total = left_len + right_len;
+        shapes::reattach_edge_attachments(
+            polygon,
+            &split_curve_att,
+            |_, frac| {
+                let along = (frac * total).clamp(0.0, total);
+                if along <= left_len {
+                    let f = if left_len > 0.0 {
+                        (along / left_len).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    Some((edge.to_string(), f))
+                } else {
+                    let f = if right_len > 0.0 {
+                        ((along - left_len) / right_len).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    Some((name.clone(), f))
+                }
+            },
+            |lid, pi| extended_skip == Some((lid, pi)),
+        )?;
     }
     if sewn {
         // Each seam on the boundary sews the same material, now on two boundaries.
