@@ -792,3 +792,191 @@ mod track_a_fix2_inactive_cycles {
         }
     }
 }
+
+mod track_a_fix3_l1 {
+    use super::*;
+    use fashioncraft::garment::seam::SeamSpec;
+    use fashioncraft::garment::seam::audit::report;
+    use fashioncraft::garment::template::{Panel, Placement, SeamZipper};
+    use fashioncraft::model::Pattern;
+
+    fn rect_panel(id: &str, x: f64, fabric: &str) -> Panel {
+        Panel {
+            id: id.into(),
+            name: id.into(),
+            pattern: Pattern {
+                width: 0.20,
+                height: 0.20,
+                nx: 1,
+                ny: 1,
+            },
+            polygon: None,
+            fabric: fabric.into(),
+            grain_degrees: 90.0,
+            placement: Placement {
+                translation: glam::DVec3::new(x, 1.2, 0.35),
+                ..Default::default()
+            },
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+            layout_2d: Some(glam::DVec2::new(x, 0.0)),
+            layout_rotation_degrees: 0.0,
+        }
+    }
+
+    fn side_ref(panel: &str) -> BoundaryRef {
+        BoundaryRef {
+            panel: panel.into(),
+            side: Side::Top,
+            edge: None,
+            range: [0.0, 1.0],
+            reversed: false,
+        }
+    }
+
+    fn five_panel_template() -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let fabric = t.fabrics[0].id.clone();
+        t.panels = (0..5)
+            .map(|i| rect_panel(&format!("P{i}"), i as f64 * 0.30, &fabric))
+            .collect();
+        t.seams.clear();
+        t.seam_zippers.clear();
+        t.seam_tears.clear();
+        t.inactive_seams.clear();
+        t
+    }
+
+    fn notched_seam(id: &str, a: &str, b: &str, count: usize) -> SeamSpec {
+        let denom = (count + 1) as f64;
+        let notches: Vec<[f64; 2]> = (1..=count)
+            .map(|i| {
+                let v = i as f64 / denom;
+                [v, v]
+            })
+            .collect();
+        SeamSpec {
+            id: id.into(),
+            a: side_ref(a),
+            b: side_ref(b),
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches,
+            stiffness: 1.0e4,
+            allow_ease: false,
+        }
+    }
+
+    #[test]
+    fn fix3_l1_runtime_cut_overflow_reported_alongside_unrelated_boundary_conflict() {
+        // 1. Active zipper runtime cut-overflow on (P0, P1, P2) + unrelated Rule 2 duplicate on (P3, P4).
+        {
+            let mut t = five_panel_template();
+            t.seams = vec![
+                notched_seam("ha", "P0", "P1", 4094),
+                notched_seam("hb", "P0", "P2", 0),
+                notched_seam("dup1", "P3", "P4", 0),
+                notched_seam("dup2", "P3", "P4", 0),
+            ];
+            t.seam_zippers.insert(
+                "hb".into(),
+                SeamZipper {
+                    closed: 0.5,
+                    width_m: 0.008,
+                },
+            );
+
+            let aud = report(&t).unwrap();
+            assert!(!aud.valid);
+            let errors_for = |id: &str| {
+                aud.seams
+                    .iter()
+                    .find(|s| s.seam_id == id)
+                    .expect("seam present")
+                    .errors
+                    .clone()
+            };
+            assert!(
+                !errors_for("dup1").is_empty() && !errors_for("dup2").is_empty(),
+                "dup1/dup2 must report Rule 2 boundary conflict"
+            );
+            let ha_errs = errors_for("ha");
+            let hb_errs = errors_for("hb");
+            assert!(
+                !ha_errs.is_empty() && !hb_errs.is_empty(),
+                "runtime cut-budget overflow on ha/hb must still be reported alongside unrelated dup1/dup2 conflict"
+            );
+            for err in ha_errs.iter().chain(&hb_errs) {
+                assert_eq!(err.code, "overlapping_ownership");
+                assert!(
+                    err.message.contains("4096")
+                        && err.message.contains("ha")
+                        && err.message.contains("hb"),
+                    "expected cut-overflow message naming 4096, ha, hb; got: {}",
+                    err.message
+                );
+                assert!(
+                    !err.message.contains("dup1") && !err.message.contains("dup2"),
+                    "unrelated conflicting seams must not contaminate cut-overflow message: {}",
+                    err.message
+                );
+            }
+        }
+
+        // 2. Active tear runtime cut-overflow on (P0, P1, P2) + unrelated Rule 2 duplicate on (P3, P4).
+        {
+            let mut t = five_panel_template();
+            t.seams = vec![
+                notched_seam("ha", "P0", "P1", 4094),
+                notched_seam("hb", "P0", "P2", 0),
+                notched_seam("dup1", "P3", "P4", 0),
+                notched_seam("dup2", "P3", "P4", 0),
+            ];
+            t.seam_tears.insert("hb".into(), vec![[0.25, 0.50]]);
+
+            let aud = report(&t).unwrap();
+            assert!(!aud.valid);
+            let ha = aud.seams.iter().find(|s| s.seam_id == "ha").unwrap();
+            let hb = aud.seams.iter().find(|s| s.seam_id == "hb").unwrap();
+            assert!(
+                !ha.errors.is_empty() && !hb.errors.is_empty(),
+                "tear-triggered runtime cut-budget overflow must be reported alongside unrelated dup1/dup2"
+            );
+            assert!(ha.errors.iter().any(|e| e.message.contains("4096")));
+            assert!(hb.errors.iter().any(|e| e.message.contains("4096")));
+        }
+
+        // 3. Suppressed-seam reactivation trial with runtime zipper cut-overflow alongside unrelated dup1/dup2.
+        {
+            let mut t = five_panel_template();
+            t.seams = vec![
+                notched_seam("ha", "P0", "P1", 4094),
+                notched_seam("hb", "P0", "P2", 0),
+                notched_seam("dup1", "P3", "P4", 0),
+                notched_seam("dup2", "P3", "P4", 0),
+            ];
+            t.seam_zippers.insert(
+                "hb".into(),
+                SeamZipper {
+                    closed: 0.5,
+                    width_m: 0.008,
+                },
+            );
+            t.inactive_seams.insert("hb".into());
+
+            let aud = report(&t).unwrap();
+            assert!(!aud.valid);
+            let hb_warn = aud
+                .warnings
+                .iter()
+                .find(|w| w.code == "inactive_overlapping_ownership" && w.message.contains("hb"));
+            assert!(
+                hb_warn.is_some_and(|w| w.message.contains("4096")),
+                "suppressed reactivation trial for hb must warn on runtime cut-budget overflow even with unrelated active dup1/dup2 conflict; warnings = {:?}",
+                aud.warnings
+            );
+        }
+    }
+}

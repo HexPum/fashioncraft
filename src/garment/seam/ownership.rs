@@ -739,17 +739,26 @@ pub(crate) fn validate_ownership(seams: &[OwnershipSeam<'_>]) -> OwnershipReport
         }
     }
 
-    // Runtime cut-budget parity check: when any seam has a partial zipper (`0 < until < 1`)
-    // or tears (`!torn.is_empty()`), verify that runtime breakpoints do not push 1D co-refinement
-    // past `MAX_CUTS_PER_EDGE`, preventing silent fallback in `compute_exclusions_and_welding`.
-    if report.boundary_conflicts.is_empty()
-        && seams
-            .iter()
-            .any(|s| (s.until.is_finite() && s.until < 1.0) || !s.torn.is_empty())
-    {
+    // Runtime cut-budget parity check: when any unconflicted seam has a partial zipper
+    // (`0 < until < 1`) or tears (`!torn.is_empty()`), verify that runtime breakpoints do not
+    // push 1D co-refinement past `MAX_CUTS_PER_EDGE`, preventing silent fallback in
+    // `compute_exclusions_and_welding`. Isolate seams that already recorded a boundary conflict
+    // so an unrelated invalid seam never masks or contaminates independent cut-overflow reports.
+    let conflicted_seam_indices: BTreeSet<usize> = report
+        .boundary_conflicts
+        .iter()
+        .map(|&(idx, _)| idx)
+        .collect();
+    if seams.iter().enumerate().any(|(pos, s)| {
+        !locally_capped_positions.contains(&pos)
+            && !conflicted_seam_indices.contains(&s.seam_idx)
+            && ((s.until.is_finite() && s.until < 1.0) || !s.torn.is_empty())
+    }) {
         let mut runtime_curves: Vec<ActiveSeamCurve<'_>> = Vec::new();
         for (pos, seam) in seams.iter().enumerate() {
-            if locally_capped_positions.contains(&pos) {
+            if locally_capped_positions.contains(&pos)
+                || conflicted_seam_indices.contains(&seam.seam_idx)
+            {
                 continue;
             }
             if !seam.until.is_finite() || seam.until <= 0.0 {
