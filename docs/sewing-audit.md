@@ -115,12 +115,16 @@ distinct partner boundaries, subject to four structural rules:
    sewn together at any 1D seam point (with an $O(M \log M)$ per-boundary fast
    pre-filter). Contiguous `> 8`-layer stretches are measured whole across
    notches, zippers, tears, abutting sub-seams, and shared mesh vertices before
-   applying the `<= 10 µm` sliver exemption.
+   applying the `<= 10 µm` sliver exemption. (Known limit: the local
+   per-boundary pre-filter for `> 8` seams on one boundary, `>= 10` layers,
+   checks `1e-12` parameter span before `10 µm` physical sliver merging;
+   `compile` and `audit` agree.)
 4. No shifted self-cycles and bounded 1D co-refinement
    (`MAX_CUTS_PER_EDGE = 4096`), checked over both the structural `[0, 1]` span
-   and runtime partial-zipper / tear breakpoints (and in suppressed reactivation
-   trials) so runtime cut-budget overflow never silently drops multi-layer
-   protection. Before propagation, links and starting cuts are
+   and runtime partial-zipper / tear breakpoints (isolating already-conflicting
+   seams so an unrelated boundary conflict never masks independent runtime
+   cut-budget overflow diagnostics or suppressed reactivation trials) so runtime
+   cut-budget overflow never silently drops multi-layer protection. Before propagation, links and starting cuts are
    placed in a canonical order keyed by `(panel_id, boundary_key, position along
    the boundary, seam_id)` with the two sides of every link oriented canonically
    (never ordered by mesh vertex indices), and the same canonical order drives
