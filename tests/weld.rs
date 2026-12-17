@@ -2733,10 +2733,12 @@ mod step3_multilayer_weld {
         s
     }
 
+    type WeldUvPoint = (String, i64, i64);
+
     fn canonical_weld_pairs(
         garment: &CompiledGarment,
         pairs: &[fashioncraft::garment::seam::StitchGuide],
-    ) -> Vec<((String, i64, i64), (String, i64, i64))> {
+    ) -> Vec<(WeldUvPoint, WeldUvPoint)> {
         let point_key = |p: [(usize, f64); 2]| -> (String, i64, i64) {
             let pid = garment.panels[piece_of_vertex(garment, p[0].0)].id.clone();
             let uv = garment.mesh.uv[p[0].0] * p[0].1 + garment.mesh.uv[p[1].0] * p[1].1;
@@ -4516,13 +4518,12 @@ mod step3_multilayer_weld {
             if dir.exists() {
                 for entry in std::fs::read_dir(&dir).unwrap() {
                     let path = entry.unwrap().path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("json")
-                        || path.extension().and_then(|e| e.to_str()) == Some("clothcraft")
+                    let ext = path.extension().and_then(|e| e.to_str());
+                    if matches!(ext, Some("json" | "clothcraft"))
+                        && let Ok(proj) = FittingProject::load(&path)
                     {
-                        if let Ok(proj) = FittingProject::load(&path) {
-                            let label = path.file_name().unwrap().to_string_lossy().into_owned();
-                            old_targets.push((format!("legacy_{dir_name}_{label}"), proj.template));
-                        }
+                        let label = path.file_name().unwrap().to_string_lossy().into_owned();
+                        old_targets.push((format!("legacy_{dir_name}_{label}"), proj.template));
                     }
                 }
             }
