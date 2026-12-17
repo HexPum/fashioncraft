@@ -4678,6 +4678,10 @@ mod track_a_fix3 {
                 ArchivedSeamPolicy::PrunedChangedBoundaries,
                 "splits outer edge into two halves; prunes the split edge, keeps untouched boundaries",
             ),
+            Command::CutAndExtend { .. } => (
+                ArchivedSeamPolicy::PrunedChangedBoundaries,
+                "splits outer edge (unless snapping to an existing corner) and extends internal line; prunes split edge and extended line, keeps untouched boundaries",
+            ),
             Command::DartCutSew { .. } => (
                 ArchivedSeamPolicy::PrunedChangedBoundaries,
                 "cuts dart wedge out of straight outer edge; prunes that edge, keeps untouched boundaries",
@@ -5279,6 +5283,101 @@ mod track_a_fix3 {
             );
             assert_seam_maps_absent(&rest, "s_chg", "SplitBoundary");
             assert_seam_maps_present(&rest, "s_keep", "SplitBoundary");
+
+            // CutAndExtend -> both interior-split (prunes split edge_1 and extended line_1)
+            // and existing-corner snap (prunes extended line_2) keep untouched edge_3.
+            {
+                let mut t_ce = t.clone();
+                t_ce = run(
+                    &t_ce,
+                    Command::InternalLine {
+                        panel: "B".into(),
+                        points: vec![DVec2::new(0.10, 0.04), DVec2::new(0.10, 0.14)],
+                        tangents: vec![DVec2::ZERO; 2],
+                    },
+                );
+                t_ce = run(
+                    &t_ce,
+                    Command::InternalLine {
+                        panel: "B".into(),
+                        points: vec![DVec2::new(0.03, 0.03), DVec2::new(0.09, 0.09)],
+                        tangents: vec![DVec2::ZERO; 2],
+                    },
+                );
+                t_ce.seams.push(SeamSpec {
+                    id: "s_ce_l1".into(),
+                    a: edge_ref("P0", "edge_2", [0.0, 1.0], false),
+                    b: edge_ref("B", "line_1", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t_ce.seams.push(SeamSpec {
+                    id: "s_ce_l2".into(),
+                    a: edge_ref("P0", "edge_4", [0.0, 1.0], false),
+                    b: edge_ref("B", "line_2", [0.0, 1.0], false),
+                    a_tail: vec![],
+                    b_tail: vec![],
+                    reverse_b: false,
+                    notches: vec![],
+                    stiffness: DEFAULT_SEAM_STIFFNESS,
+                    allow_ease: true,
+                });
+                t_ce.compile().unwrap();
+                attach_all_five_maps(&mut t_ce, "s_ce_l1");
+                attach_all_five_maps(&mut t_ce, "s_ce_l2");
+                t_ce.compile().unwrap();
+
+                let (_, after_split, rest_split) = exec_archive_edit_restore_undo_redo(
+                    &t_ce,
+                    vec!["P0".into()],
+                    Command::CutAndExtend {
+                        panel: "B".into(),
+                        line: "line_1".into(),
+                        at_start: true,
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                    ArchivedSeamPolicy::PrunedChangedBoundaries,
+                );
+                assert!(
+                    !after_split.archive[0]
+                        .seams
+                        .iter()
+                        .any(|s| s.id == "s_chg" || s.id == "s_ce_l1"),
+                    "CutAndExtend (split) must prune archived seams on split edge and extended line"
+                );
+                assert_seam_maps_absent(&rest_split, "s_chg", "CutAndExtend(split)");
+                assert_seam_maps_absent(&rest_split, "s_ce_l1", "CutAndExtend(split)");
+                assert_seam_maps_present(&rest_split, "s_ce_l2", "CutAndExtend(split)");
+                assert_seam_maps_present(&rest_split, "s_keep", "CutAndExtend(split)");
+
+                let (_, after_corner, rest_corner) = exec_archive_edit_restore_undo_redo(
+                    &t_ce,
+                    vec!["P0".into()],
+                    Command::CutAndExtend {
+                        panel: "B".into(),
+                        line: "line_2".into(),
+                        at_start: true,
+                        edge: "edge_1".into(),
+                        at_m: 0.0,
+                    },
+                    ArchivedSeamPolicy::PrunedChangedBoundaries,
+                );
+                assert!(
+                    !after_corner.archive[0]
+                        .seams
+                        .iter()
+                        .any(|s| s.id == "s_ce_l2"),
+                    "CutAndExtend (existing_corner) must prune archived seam on extended line"
+                );
+                assert_seam_maps_absent(&rest_corner, "s_ce_l2", "CutAndExtend(corner)");
+                assert_seam_maps_present(&rest_corner, "s_chg", "CutAndExtend(corner)");
+                assert_seam_maps_present(&rest_corner, "s_keep", "CutAndExtend(corner)");
+            }
 
             // DartCutSew -> changed edge_1 pruned, untouched edge_3 kept
             let (_, _, rest) = exec_archive_edit_restore_undo_redo(

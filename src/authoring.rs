@@ -5425,6 +5425,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
                     Some((&line, at_start, pre_split_extended_end)),
                 )?
             };
+            prune_archived_boundaries(&mut template, &panel, &[line]);
             selected = Some(panel);
             new_point = Some(index);
         }
