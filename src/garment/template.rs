@@ -2134,6 +2134,12 @@ impl GarmentTemplate {
                 } else {
                     (a1, a0)
                 };
+                // Omit seam-fold hinges whose third or fourth vertex lies on the hinge edge
+                // itself (a zero-length side at acute outline corners or internal-line crossings,
+                // which produces NaN bending forces). Preserve non-zero-side `c == d` hinges.
+                if p == q || c == p || c == q || d == p || d == q {
+                    continue;
+                }
                 let e = out.mesh.uv[q] - out.mesh.uv[p];
                 let areas = out.mesh.triangles[ta].area + out.mesh.triangles[tb].area;
                 seam_hinges.push(crate::model::Hinge {
