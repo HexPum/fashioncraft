@@ -230,8 +230,9 @@ impl Atelier {
     }
 
     /// Lay each piece on the draped surface of the pieces it is sewn to, a little outside
-    /// (`over`) or inside. Only the current 3D state changes, at rest; the drape of every other
-    /// piece is kept.
+    /// (`over`) or inside, after bringing it along its seam to them (one rigid translation; see
+    /// `transfer::superimpose_along_seams`). Only the current 3D state changes, at rest; the
+    /// drape of every other piece is kept.
     pub(super) fn superimpose_panels(&mut self, ids: &[String], over: bool) {
         let ui_lang = self.prefs.language;
         if ids.is_empty() {
@@ -255,7 +256,7 @@ impl Atelier {
             surface.vertices.iter().sum::<DVec3>() / surface.vertices.len() as f64
         };
         let mut candidate = self.scene.state.clone();
-        let mut moved = 0;
+        let (mut moved, mut unsewn) = (0, 0);
         for id in ids {
             let Some(range) = garment.panels.iter().find(|p| &p.id == id) else {
                 continue;
@@ -281,29 +282,26 @@ impl Atelier {
                 .flat_map(|s| s.references().map(|r| r.panel.as_str()))
                 .filter(|p| p != id && !ids.iter().any(|i| i == p))
                 .collect();
-            let triangles: Vec<[usize; 3]> = garment
-                .panels
-                .iter()
-                .filter(|p| partners.contains(p.id.as_str()))
-                .flat_map(|p| garment.mesh.triangles[p.triangles.clone()].iter())
-                .map(|t| t.vertices)
-                .collect();
-            if triangles.is_empty() {
-                continue;
-            }
-            let laid = transfer::superimpose_positions(
-                &self.scene.state.x[range.vertices.clone()],
+            // Brought along its seam first (a rigid translation), then laid on the surface.
+            let Some((laid, approach)) = transfer::superimpose_along_seams(
+                &garment,
                 &self.scene.state.x,
-                &triangles,
+                id,
+                &partners,
                 axis,
                 over,
                 self.settings.contact.radius * 2. + 0.002,
-            );
+            ) else {
+                continue;
+            };
             for (v, p) in range.vertices.clone().zip(laid) {
                 candidate.x[v] = p;
                 candidate.v[v] = DVec3::ZERO;
             }
             moved += 1;
+            if approach == transfer::SeamApproach::NoSewnPoints {
+                unsewn += 1;
+            }
         }
         if moved == 0 {
             self.status =
@@ -327,6 +325,11 @@ impl Atelier {
             "{what} laid {} the pieces they are sewn to · simulate to settle",
             if over { "over" } else { "under" }
         );
+        if unsewn > 0 {
+            // Laid where they were, as before: say so rather than move them silently.
+            let what = super::garment_display::counted(unsewn, "piece", "pieces");
+            self.status += &format!(" · not brought along a seam, no sewn points: {what}");
+        }
     }
 }
 
