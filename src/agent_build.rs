@@ -176,6 +176,7 @@ pub fn compose(
         let mut next = authoring::apply(base, c.clone())?;
         if let Some(previous) = &edit {
             next.reset_simulation |= previous.reset_simulation;
+            next.dropped_archived_seams += previous.dropped_archived_seams;
         }
         edit = Some(next);
     }

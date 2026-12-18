@@ -897,5 +897,6 @@ pub fn prepare(
         selected: selected_id,
         reset_simulation: true,
         new_point: None,
+        dropped_archived_seams: 0,
     })
 }

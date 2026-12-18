@@ -251,6 +251,7 @@ impl Atelier {
             garment,
             selected: self.authoring.selected.clone(),
             new_point: None,
+            dropped_archived_seams: 0,
         });
         if showing && let Some(shown) = shown {
             self.status = format!(

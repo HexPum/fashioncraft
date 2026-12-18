@@ -1001,6 +1001,61 @@ pub struct Edit {
     pub reset_simulation: bool,
     /// Contour point index created by this edit, when the command inserted one.
     pub new_point: Option<usize>,
+    /// Number of stored seams of archived pieces removed by this edit.
+    pub dropped_archived_seams: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ArchivedSeamCountMode {
+    Zero,
+    Restore,
+    DropDiff,
+}
+
+fn archived_seam_count_mode(command: &Command) -> ArchivedSeamCountMode {
+    match command {
+        Command::ArchivePanels { .. } | Command::DeleteArchived { .. } => {
+            ArchivedSeamCountMode::Zero
+        }
+        Command::RestoreArchived { .. } => ArchivedSeamCountMode::Restore,
+        _ => ArchivedSeamCountMode::DropDiff,
+    }
+}
+
+fn stored_archived_seam_count(t: &GarmentTemplate) -> usize {
+    t.archive
+        .iter()
+        .map(|entry| entry.seams.len() + entry.pieces.seam_count())
+        .sum()
+}
+
+fn count_dropped_archived_seams_with_mode(
+    before: &GarmentTemplate,
+    after: &GarmentTemplate,
+    mode: ArchivedSeamCountMode,
+) -> usize {
+    match mode {
+        ArchivedSeamCountMode::Zero => 0,
+        ArchivedSeamCountMode::Restore => {
+            let removed_from_archive = stored_archived_seam_count(before)
+                .saturating_sub(stored_archived_seam_count(after));
+            let restored_to_live = after.seams.len().saturating_sub(before.seams.len());
+            removed_from_archive.saturating_sub(restored_to_live)
+        }
+        ArchivedSeamCountMode::DropDiff => {
+            stored_archived_seam_count(before).saturating_sub(stored_archived_seam_count(after))
+        }
+    }
+}
+
+/// Count how many stored seams of archived pieces were removed when `command`
+/// transformed `before` into `after`.
+pub fn count_dropped_archived_seams(
+    before: &GarmentTemplate,
+    after: &GarmentTemplate,
+    command: &Command,
+) -> usize {
+    count_dropped_archived_seams_with_mode(before, after, archived_seam_count_mode(command))
 }
 
 impl Edit {
@@ -1420,6 +1475,7 @@ pub fn prepare_pin_group_edit(
         garment,
         selected: selections.keys().next().cloned(),
         new_point: None,
+        dropped_archived_seams: 0,
     };
     let next = edit.state_after(compiled, state);
     Ok((edit, next))
@@ -1478,6 +1534,7 @@ pub fn prepare_pin_move_edit(
         garment,
         selected: selections.keys().next().cloned(),
         new_point: None,
+        dropped_archived_seams: 0,
     };
     let next = edit.state_after(compiled, state);
     Ok((edit, next))
@@ -1527,6 +1584,7 @@ pub fn prepare_freeze_edit(
         garment,
         selected: Some(panel.to_owned()),
         new_point: None,
+        dropped_archived_seams: 0,
     };
     let next = edit.state_after(compiled, state);
     Ok((edit, next))
@@ -1625,6 +1683,7 @@ pub fn prepare_freeze_group_edit(
         garment,
         selected: panels.first().cloned(),
         new_point: None,
+        dropped_archived_seams: 0,
     };
     let next = edit.state_after(compiled, state);
     Ok((edit, next))
@@ -1686,6 +1745,7 @@ pub fn prepare_deactivate_edit(
         garment,
         selected: panels.first().cloned(),
         new_point: None,
+        dropped_archived_seams: 0,
     };
     let next = edit.state_after(compiled, state);
     Ok((edit, next))
@@ -1746,6 +1806,7 @@ pub fn prepare_solidify_edit(
         garment,
         selected: panels.first().cloned(),
         new_point: None,
+        dropped_archived_seams: 0,
     };
     let next = edit.state_after(compiled, state);
     Ok((edit, next))
@@ -1829,6 +1890,7 @@ pub fn prepare_fasten_edit(
         garment,
         selected: None,
         new_point: None,
+        dropped_archived_seams: 0,
     })
 }
 
@@ -3036,6 +3098,7 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
     {
         return Err("Remove graphics before replacing the garment".into());
     }
+    let archived_seam_mode = archived_seam_count_mode(&command);
     let mut template = source.clone();
     let mut selected = None;
     let mut new_point = None;
@@ -7084,12 +7147,15 @@ pub fn apply(source: &GarmentTemplate, command: Command) -> Result<Edit, String>
         .retain(|id| template.panels.iter().any(|p| &p.id == id));
     prune_simulation_settings(&mut template);
     let garment = template.compile()?;
+    let dropped_archived_seams =
+        count_dropped_archived_seams_with_mode(source, &template, archived_seam_mode);
     Ok(Edit {
         reset_simulation: !same_physics(source, &template),
         template,
         garment,
         selected,
         new_point,
+        dropped_archived_seams,
     })
 }
 
@@ -7488,6 +7554,7 @@ impl History {
             garment,
             selected: None,
             new_point: None,
+            dropped_archived_seams: 0,
         };
         validate(&edit)?;
         let mut carried = current.clone();

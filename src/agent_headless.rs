@@ -3223,6 +3223,7 @@ impl HeadlessSession {
             garment,
             selected: None,
             new_point: None,
+            dropped_archived_seams: 0,
         });
         Ok(())
     }
