@@ -432,6 +432,71 @@ pub struct VbdSolver {
     /// sets one, so every contact takes the scene's.
     fabric_friction: Vec<Option<f64>>,
 }
+/// Shared atomic rollback snapshot for both CPU [`VbdSolver::step`] and GPU [`crate::gpu_vbd::GpuVbd::step`].
+///
+/// Captures all solver-internal state that can be mutated before or during a substep so any `Err`
+/// restores `state` and `solver` bit-for-bit. When `capture_commit_state` is `false` (unsplit
+/// `parts <= 1` steps), `state`, `prediction`, and `motion` are not cloned because single-part
+/// steps only mutate them in their infallible final commit block.
+pub(crate) struct StepRollback {
+    state: Option<State>,
+    prediction: Option<prediction::Prediction>,
+    motion: Option<crate::motion::MotionMonitor>,
+    world: crate::ogc::OgcWorldSnapshot,
+    solid_rotation: Vec<glam::DQuat>,
+    solid_target: Vec<Option<DVec3>>,
+    external: Vec<DVec3>,
+    damping_shift: Vec<DVec3>,
+    friction: Vec<Option<friction::FrictionTerm>>,
+    contact_refresh_audit: Option<Vec<f64>>,
+    contact_refresh_capture: Option<crate::ogc::diagnostics::RefreshEvent>,
+}
+
+impl StepRollback {
+    pub(crate) fn capture(
+        solver: &mut VbdSolver,
+        state: &State,
+        capture_commit_state: bool,
+    ) -> Self {
+        let contact_refresh_audit = solver.contact_refresh_audit.as_mut().map(std::mem::take);
+        Self {
+            state: capture_commit_state.then(|| state.clone()),
+            prediction: capture_commit_state.then(|| solver.prediction.clone()),
+            motion: capture_commit_state.then(|| solver.motion.clone()),
+            world: solver.world.snapshot(),
+            solid_rotation: solver.solid_rotation.clone(),
+            solid_target: std::mem::take(&mut solver.solid_target),
+            external: std::mem::take(&mut solver.external),
+            damping_shift: std::mem::take(&mut solver.damping_shift),
+            friction: std::mem::take(&mut solver.friction),
+            contact_refresh_audit,
+            contact_refresh_capture: std::mem::take(&mut solver.contact_refresh_capture),
+        }
+    }
+
+    pub(crate) fn restore(self, solver: &mut VbdSolver, state: &mut State) {
+        if let Some(saved) = self.state {
+            *state = saved;
+        }
+        if let Some(prediction) = self.prediction {
+            solver.prediction = prediction;
+        }
+        if let Some(motion) = self.motion {
+            solver.motion = motion;
+        }
+        solver.world.restore(self.world);
+        solver.solid_rotation = self.solid_rotation;
+        solver.solid_target = self.solid_target;
+        solver.external = self.external;
+        solver.damping_shift = self.damping_shift;
+        solver.friction = self.friction;
+        if let Some(audit) = self.contact_refresh_audit {
+            solver.contact_refresh_audit = Some(audit);
+        }
+        solver.contact_refresh_capture = self.contact_refresh_capture;
+    }
+}
+
 impl VbdSolver {
     /// Move the obstacle (the avatar, with the floor when it has one) to `obstacle`, the same
     /// mesh in a new position, while the cloth is at `x`. Small moves are pushed through the
@@ -881,35 +946,54 @@ impl VbdSolver {
     ) -> Result<VbdMetrics, String> {
         settings.validate()?;
         let parts = self.parts(state, settings);
-        if parts <= 1 {
-            return self.step_once(state, settings, grab);
-        }
-        let part = settings.part(parts);
-        let mut total: Option<VbdMetrics> = None;
-        for _ in 0..parts {
-            let m = self.step_once(state, &part, grab)?;
-            total = Some(match total {
-                None => m,
-                Some(mut t) => {
-                    t.step_ms += m.step_ms;
-                    t.detection_ms += m.detection_ms;
-                    t.solve_ms += m.solve_ms;
-                    t.detection_updates += m.detection_updates;
-                    t.broad_phase_rebuilds += m.broad_phase_rebuilds;
-                    VbdMetrics {
-                        step_ms: t.step_ms,
-                        detection_ms: t.detection_ms,
-                        solve_ms: t.solve_ms,
-                        detection_updates: t.detection_updates,
-                        broad_phase_rebuilds: t.broad_phase_rebuilds,
-                        ..m
+        let rollback = StepRollback::capture(self, state, parts > 1);
+        let result = if parts <= 1 {
+            self.step_once(state, settings, grab)
+        } else {
+            let part = settings.part(parts);
+            let mut total: Option<VbdMetrics> = None;
+            let mut failed = None;
+            for _ in 0..parts {
+                match self.step_once(state, &part, grab) {
+                    Ok(m) => {
+                        total = Some(match total {
+                            None => m,
+                            Some(mut t) => {
+                                t.step_ms += m.step_ms;
+                                t.detection_ms += m.detection_ms;
+                                t.solve_ms += m.solve_ms;
+                                t.detection_updates += m.detection_updates;
+                                t.broad_phase_rebuilds += m.broad_phase_rebuilds;
+                                VbdMetrics {
+                                    step_ms: t.step_ms,
+                                    detection_ms: t.detection_ms,
+                                    solve_ms: t.solve_ms,
+                                    detection_updates: t.detection_updates,
+                                    broad_phase_rebuilds: t.broad_phase_rebuilds,
+                                    ..m
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
                     }
                 }
-            });
+            }
+            match failed {
+                Some(e) => Err(e),
+                None => {
+                    let mut total = total.expect("at least two parts");
+                    total.dt_s = settings.dt;
+                    Ok(total)
+                }
+            }
+        };
+        if result.is_err() {
+            rollback.restore(self, state);
         }
-        let mut total = total.expect("at least two parts");
-        total.dt_s = settings.dt;
-        Ok(total)
+        result
     }
 
     /// How many parts a step of `settings` is split into: enough that no free vertex's

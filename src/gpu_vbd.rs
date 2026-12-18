@@ -3,7 +3,7 @@
 use crate::{
     model::State,
     ogc::potential::Kind,
-    vbd::{GpuStepProfile, Grab, VbdMetrics, VbdSettings, VbdSolver},
+    vbd::{GpuStepProfile, Grab, StepRollback, VbdMetrics, VbdSettings, VbdSolver},
 };
 use eframe::wgpu;
 mod cache;
@@ -293,21 +293,36 @@ impl GpuVbd {
         {
             return Err("Experimental contact laws are CPU-only".into());
         }
+        settings.validate()?;
         let start = Instant::now();
         // A step whose motion its contacts cannot allow at once is split, as on the CPU.
         let parts = solver.parts(state, settings);
         let part = settings.part(parts);
+        let rollback = StepRollback::capture(solver, state, parts > 1);
         // The body (the avatar) moved since the last GPU step, as it does while a take is
         // recorded or a pose changes. Only the first part follows it there: the later parts
         // start from contacts found after it moved.
-        let moved = solver.world.take_fixed_moved();
-        let mut metrics = self.step_inner(solver, state, &part, grab, moved)?;
-        for _ in 1..parts {
-            let next = self.step_inner(solver, state, &part, grab, false)?;
-            metrics.detection_ms += next.detection_ms;
-            metrics.detection_updates += next.detection_updates;
-            metrics.broad_phase_rebuilds += next.broad_phase_rebuilds;
-        }
+        let result = (|| -> Result<VbdMetrics, String> {
+            let moved = solver.world.take_fixed_moved();
+            let mut metrics = self.step_inner(solver, state, &part, grab, moved)?;
+            for _ in 1..parts {
+                let next = self.step_inner(solver, state, &part, grab, false)?;
+                metrics.detection_ms += next.detection_ms;
+                metrics.detection_updates += next.detection_updates;
+                metrics.broad_phase_rebuilds += next.broad_phase_rebuilds;
+            }
+            Ok(metrics)
+        })();
+        let mut metrics = match result {
+            Ok(m) => m,
+            Err(err) => {
+                rollback.restore(solver, state);
+                // Clear cached garment identity so a retry with the same Arc cannot skip
+                // re-uploading resident rest terms after an interrupted garment swap.
+                *self.prepared.borrow_mut() = None;
+                return Err(err);
+            }
+        };
         metrics.dt_s = settings.dt;
         let elapsed = start.elapsed().as_secs_f64() * 1000.;
         if let Some(profile) = &mut metrics.gpu_profile {

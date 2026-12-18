@@ -11,6 +11,7 @@ use glam::DVec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Minimum squared cross-product magnitude `|(b - a) × (c - a)|²` (`1e-24 m⁴`, i.e. triangle area
@@ -203,6 +204,14 @@ impl ContactSet {
     }
 }
 
+/// Snapshot of mutable per-step `OgcWorld` state restored when a step is refused.
+#[derive(Clone)]
+pub(crate) struct OgcWorldSnapshot {
+    candidates: Option<Arc<Candidates>>,
+    cloth_radius: Vec<f64>,
+    fixed_moved: bool,
+}
+
 /// Combined moving cloth + fixed avatar topology. Bounds always include BOTH
 /// VF directions AND EE, even when a feasible-region/mollifier rejects a force.
 #[derive(Clone, Debug)]
@@ -227,7 +236,7 @@ pub struct OgcWorld {
     rest_edge_length2: Vec<f64>,
     excluded: BTreeSet<[usize; 2]>,
     moving_faces: Vec<usize>,
-    candidates: Option<Candidates>,
+    candidates: Option<Arc<Candidates>>,
     excluded_neighbors: Vec<Vec<usize>>,
     /// Vertices that take part in no contact at all (deactivated cloth). Empty: none.
     inert: Vec<bool>,
@@ -292,6 +301,22 @@ impl OgcWorld {
     /// away) since the last call, or since the world was made; asking clears it.
     pub fn take_fixed_moved(&mut self) -> bool {
         std::mem::take(&mut self.fixed_moved)
+    }
+
+    /// Snapshot of mutable per-step broad-phase and obstacle flags for atomic rollback on error.
+    pub(crate) fn snapshot(&self) -> OgcWorldSnapshot {
+        OgcWorldSnapshot {
+            candidates: self.candidates.clone(),
+            cloth_radius: self.cloth_radius.clone(),
+            fixed_moved: self.fixed_moved,
+        }
+    }
+
+    /// Restore a snapshot captured before a refused step.
+    pub(crate) fn restore(&mut self, snapshot: OgcWorldSnapshot) {
+        self.candidates = snapshot.candidates;
+        self.cloth_radius = snapshot.cloth_radius;
+        self.fixed_moved = snapshot.fixed_moved;
     }
 
     pub fn new(
@@ -669,13 +694,13 @@ impl OgcWorld {
                 .as_ref()
                 .is_none_or(|c| !c.covers(&x[..self.moving], search_radius));
         if broad_phase_rebuilt {
-            self.candidates = Some(Candidates::build(
+            self.candidates = Some(Arc::new(Candidates::build(
                 (&self.points, &self.triangles, &self.edges),
                 x,
                 self.moving,
                 ((search_radius / settings.radius).ceil() * settings.radius).max(search_radius),
                 2. * settings.radius,
-            ));
+            )));
         }
         let candidates_ms = broad_start.elapsed().as_secs_f64() * 1000.;
         let filter_ms = spatial_ms;
