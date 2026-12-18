@@ -2373,6 +2373,63 @@ pub(super) fn status_with_archived_notice(base: impl Into<String>, dropped: usiz
     }
 }
 
+/// Execute the two-step `ExtendLineEnds` sequence (`at_start = true`, then `at_start = false`).
+/// Accumulates `last_dropped_archived_seams` across committed ends and keeps `status` consistent
+/// with `authoring.error` whenever the second end fails after the first end committed (preserving
+/// the archived-seam notice suffix when `dropped > 0`).
+pub(super) fn run_extend_line_ends<T>(
+    ctx: &mut T,
+    panel: &str,
+    line: &str,
+    mut apply: impl FnMut(&mut T, Command) -> bool,
+    authoring: impl Fn(&mut T) -> &mut AuthoringUi,
+    status: impl Fn(&mut T) -> &mut String,
+) -> Result<(), String> {
+    let mut extended = false;
+    let mut dropped = 0usize;
+    let mut last_ok_base: Option<String> = None;
+    let mut second_error: Option<String> = None;
+    for at_start in [true, false] {
+        if apply(
+            ctx,
+            Command::ExtendLine {
+                panel: panel.to_owned(),
+                line: line.to_owned(),
+                at_start,
+            },
+        ) {
+            extended = true;
+            second_error = None;
+            let step_dropped = authoring(ctx).last_dropped_archived_seams;
+            dropped += step_dropped;
+            let cur = status(ctx);
+            let base = if step_dropped > 0 {
+                cur.rsplit_once(" · ")
+                    .map_or(cur.as_str(), |(prefix, _)| prefix)
+                    .to_owned()
+            } else {
+                cur.clone()
+            };
+            last_ok_base = Some(base);
+        } else if extended {
+            second_error = authoring(ctx)
+                .error
+                .clone()
+                .or_else(|| Some(status(ctx).clone()));
+        }
+    }
+    if !extended {
+        return Err(status(ctx).clone());
+    }
+    authoring(ctx).last_dropped_archived_seams = dropped;
+    if let Some(err) = second_error {
+        *status(ctx) = status_with_archived_notice(err, dropped);
+    } else if let Some(base) = last_ok_base {
+        *status(ctx) = status_with_archived_notice(base, dropped);
+    }
+    Ok(())
+}
+
 impl EditorTransition<'_> {
     pub(super) fn edit(&mut self, language: i18n::Language, command: Command) -> bool {
         let name = command.name();
@@ -5895,5 +5952,184 @@ mod archived_notice_hostile {
         let aid = h.project.template.archive[0].id.clone();
         assert!(h.edit(Command::RestoreArchived { id: aid }));
         assert!(h.status.ends_with(&format!(" · {SINGULAR_NOTICE}")));
+    }
+
+    /// M3: `ExtendLineEnds` two-step execution keeps `status` consistent with `authoring.error`
+    /// when the second end fails after the first end committed (preserving the archived-seam
+    /// notice suffix when `dropped > 0`), while preserving existing behavior for all-ok and
+    /// first-end-fails cases.
+    #[test]
+    fn m3_extend_line_ends_keeps_second_end_error_consistent_with_status_and_archived_notice() {
+        let make_template_with_line = |p0: DVec2, p1: DVec2, archived_seams: usize| {
+            let mut t = base_v2_template(vec![
+                v2_rect("A1", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_rect("A2", DVec2::new(0.0, 0.30), 0.20, 0.20),
+                v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+            ]);
+            t = authoring::apply(
+                &t,
+                Command::InternalLine {
+                    panel: "B".into(),
+                    points: vec![p0, p1],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            )
+            .unwrap()
+            .template;
+            if archived_seams >= 1 {
+                t.seams.push(plain_seam(
+                    "s_arch_line_1",
+                    edge_ref("A1", "edge_1", [0.0, 1.0], false),
+                    edge_ref("B", "line_1", [0.0, 1.0], false),
+                    true,
+                ));
+            }
+            if archived_seams >= 2 {
+                t.seams.push(plain_seam(
+                    "s_arch_line_2",
+                    edge_ref("A2", "edge_1", [0.0, 1.0], false),
+                    edge_ref("B", "line_1", [0.0, 1.0], false),
+                    true,
+                ));
+            }
+            authoring::apply(
+                &t,
+                Command::ArchivePanels {
+                    panels: vec!["A1".into(), "A2".into()],
+                },
+            )
+            .unwrap()
+            .template
+        };
+
+        let run = |h: &mut CpuHarness| {
+            run_extend_line_ends(
+                h,
+                "B",
+                "line_1",
+                |h, cmd| h.edit(cmd),
+                |h| &mut h.authoring,
+                |h| &mut h.status,
+            )
+        };
+
+        // 1. First end succeeds (0 dropped), second end already on outline (fails):
+        //    authoring.error == Some(err) AND status == err (failure stays visible; no success msg).
+        let mut h0 = CpuHarness::new(make_template_with_line(
+            DVec2::new(0.05, 0.10),
+            DVec2::new(0.20, 0.10),
+            0,
+        ));
+        assert!(run(&mut h0).is_ok());
+        let err0 = h0
+            .authoring
+            .error
+            .clone()
+            .expect("second end failure must populate authoring.error");
+        assert_eq!(err0, "This end already reaches the outline");
+        assert_eq!(
+            h0.status, err0,
+            "status must keep the second end's error instead of overwriting with first end's success"
+        );
+        assert_eq!(h0.authoring.last_dropped_archived_seams, 0);
+
+        // 2. First end succeeds (N = 1 and N = 2 dropped archived seams), second end fails:
+        //    authoring.error == Some(err) AND status == status_with_archived_notice(err, N).
+        for n in [1usize, 2usize] {
+            let mut hn = CpuHarness::new(make_template_with_line(
+                DVec2::new(0.05, 0.10),
+                DVec2::new(0.20, 0.10),
+                n,
+            ));
+            assert!(run(&mut hn).is_ok());
+            let err = hn
+                .authoring
+                .error
+                .clone()
+                .expect("second end failure must populate authoring.error");
+            assert_eq!(err, "This end already reaches the outline");
+            let expected = status_with_archived_notice(&err, n);
+            assert_eq!(hn.status, expected);
+            assert_eq!(hn.authoring.last_dropped_archived_seams, n);
+
+            // Verify i18n::status preserves error prefix and translates archived-seam suffix in EN/ES/ZH.
+            assert_eq!(i18n::status(Language::English, &hn.status), expected);
+            let es = i18n::status(Language::Spanish, &hn.status);
+            let zh = i18n::status(Language::Chinese, &hn.status);
+            assert!(
+                es.starts_with(&format!("{err} · ")) && !es.contains("stored seam"),
+                "ES did not translate archived-seam suffix on failure status: {es}"
+            );
+            assert!(
+                zh.starts_with(&format!("{err} · "))
+                    && !zh.contains("stored seam")
+                    && zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "ZH did not translate archived-seam suffix on failure status: {zh}"
+            );
+
+            // Also verify a localized authoring error + archived-seam suffix translates BOTH parts in EN/ES/ZH.
+            let localized_err = "Select an internal line first";
+            let compound = status_with_archived_notice(localized_err, n);
+            assert_eq!(i18n::status(Language::English, &compound), compound);
+            let es_both = i18n::status(Language::Spanish, &compound);
+            let zh_both = i18n::status(Language::Chinese, &compound);
+            assert!(
+                !es_both.contains(localized_err) && !es_both.contains("stored seam"),
+                "ES must translate both error and notice suffix: {es_both}"
+            );
+            assert!(
+                !zh_both.contains(localized_err)
+                    && !zh_both.contains("stored seam")
+                    && zh_both.contains(" · "),
+                "ZH must translate both error and notice suffix: {zh_both}"
+            );
+        }
+
+        // 3. Both ends succeed (0 and 1 dropped archived seam): error cleared, success + notice preserved.
+        const EXPECTED_OK_STATUS: &str =
+            "Edit applied · unchanged panels retained · ready to simulate";
+        for n in [0usize, 1usize] {
+            let mut h_both = CpuHarness::new(make_template_with_line(
+                DVec2::new(0.05, 0.10),
+                DVec2::new(0.15, 0.10),
+                n,
+            ));
+            assert!(run(&mut h_both).is_ok());
+            assert_eq!(h_both.authoring.error, None);
+            assert_eq!(h_both.authoring.last_dropped_archived_seams, n);
+            assert_eq!(
+                h_both.status,
+                status_with_archived_notice(EXPECTED_OK_STATUS, n)
+            );
+        }
+
+        // 4. First end fails (already on left outline), second end succeeds (1 dropped): error cleared, notice kept.
+        let mut h_first_fail = CpuHarness::new(make_template_with_line(
+            DVec2::new(0.00, 0.10),
+            DVec2::new(0.15, 0.10),
+            1,
+        ));
+        assert!(run(&mut h_first_fail).is_ok());
+        assert_eq!(h_first_fail.authoring.error, None);
+        assert_eq!(h_first_fail.authoring.last_dropped_archived_seams, 1);
+        assert_eq!(
+            h_first_fail.status,
+            status_with_archived_notice(EXPECTED_OK_STATUS, 1)
+        );
+
+        // 5. Both ends fail (both already on outline): returns Err, error & status match, 0 dropped.
+        let mut h_both_fail = CpuHarness::new(make_template_with_line(
+            DVec2::new(0.00, 0.10),
+            DVec2::new(0.20, 0.10),
+            1,
+        ));
+        let err_both = run(&mut h_both_fail).expect_err("both ends already on outline must fail");
+        assert_eq!(err_both, "This end already reaches the outline");
+        assert_eq!(
+            h_both_fail.authoring.error.as_deref(),
+            Some(err_both.as_str())
+        );
+        assert_eq!(h_both_fail.status, err_both);
+        assert_eq!(h_both_fail.authoring.last_dropped_archived_seams, 0);
     }
 }
