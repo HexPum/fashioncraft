@@ -49,9 +49,12 @@
                 <RemoveFolder Id="RemoveAssetsFolder" Directory="AssetsFolder" On="uninstall" />
               </Component>
             </Directory>
-            <!-- Noto Sans SC, the Chinese interface's face, read at run time (not embedded). -->
-            <Directory Id="FontsFolder" Name="fonts">
-              <Component Id="Fonts" Guid="D4A9E612-78B3-4F51-9C04-6E8B2190A4D7">
+            <!-- Noto Sans SC, the Chinese interface's face, read at run time (not embedded).
+                 The Id must not be a Windows Installer system folder property: "FontsFolder"
+                 resolves to C:\Windows\Fonts, which a per-user install may not write to (#77).
+                 The component's GUID changed with its folder. -->
+            <Directory Id="AppFontsFolder" Name="fonts">
+              <Component Id="Fonts" Guid="72177255-2751-4C2C-8F02-74EABDD1841C">
                 <File Id="NotoSansSC_Regular.otf" Source="$(var.Stage)\assets\fonts\NotoSansSC-Regular.otf" />
                 <File Id="OFL_NotoSansSC.txt" Source="$(var.Stage)\assets\fonts\OFL-NotoSansSC.txt" />
                 <RegistryValue Root="HKCU" Key="Software\FashionCraft" Name="Fonts"
