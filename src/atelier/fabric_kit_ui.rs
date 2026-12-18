@@ -166,6 +166,51 @@ pub(super) fn note_text(lang: i18n::Language, note: &Note) -> String {
         i18n::Language::English => note.english(),
         i18n::Language::Spanish => spanish_note(note),
         i18n::Language::Chinese => chinese_note(note),
+        i18n::Language::Portuguese => portuguese_note(note),
+    }
+}
+
+/// The note in Brazilian Portuguese.
+fn portuguese_note(note: &Note) -> String {
+    let dir = |d: &Direction| match d {
+        Direction::Warp => "a urdidura",
+        Direction::Weft => "a trama",
+        Direction::Bias => "o viés",
+    };
+    match note {
+        Note::StretchCopied { direction, from } => {
+            format!("Sem tira de {}: estica como {}", dir(direction), dir(from))
+        }
+        Note::ShearEstimated => {
+            "Sem tira de viés: o cisalhamento é estimado como 4 % da rigidez da urdidura e da trama"
+                .into()
+        }
+        Note::BendingCopied { direction, from } => {
+            format!(
+                "Sem balanço de {}: dobra como {}",
+                dir(direction),
+                dir(from)
+            )
+        }
+        Note::BendingDefault => "Sem balanço: a flexão mantém o valor padrão".into(),
+        Note::CoarseReading { direction, percent } => format!(
+            "{}: um passo da régua muda a rigidez em {percent:.0} %; use uma carga maior ou uma distância entre marcas maior",
+            i18n::tr(i18n::Language::Portuguese, direction.label())
+        ),
+        Note::CurveMismatch { direction, percent } => format!(
+            "{}: uma única rigidez não acompanha a curva medida; a maior extensão desvia {percent:.0} %",
+            i18n::tr(i18n::Language::Portuguese, direction.label())
+        ),
+        Note::AtLimit { parameter } => format!(
+            "{} atingiu seu limite: o modelo não consegue reproduzir essa leitura",
+            match parameter {
+                Parameter::Warp => "A rigidez da urdidura",
+                Parameter::Weft => "A rigidez da trama",
+                Parameter::Shear => "O cisalhamento",
+                Parameter::BendWarp => "A flexão da urdidura",
+                Parameter::BendWeft => "A flexão da trama",
+            }
+        ),
     }
 }
 

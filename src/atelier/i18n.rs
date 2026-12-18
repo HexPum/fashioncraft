@@ -1,12 +1,13 @@
 //! Interface language for the menu bar, the view tool rows and their own labels. English is
 //! the source text; other languages look it up and fall back to English. The Spanish is in
 //! this file and in the modules whose text are their own (grading, home); the Chinese, which
-//! needs a font of its own, in [`super::chinese`].
+//! needs a font of its own, in [`super::chinese`]; Brazilian Portuguese in
+//! [`super::portuguese`], generated from `scripts/pt_br/pt/*.tsv`.
 //!
 //! Text drawn where a `Language` value is at hand takes it: [`tr`], [`tr_any`], [`status`].
 //! Text drawn where none is, as in a window of its own, asks for the language the interface
 //! is shown in: [`tr_ui`] for a text, [`trf!`] for one with values.
-use super::chinese;
+use super::{chinese, portuguese};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
@@ -20,6 +21,15 @@ pub(super) enum Language {
     Spanish,
     #[serde(alias = "Chinese", alias = "中文", alias = "简体中文", alias = "汉语")]
     Chinese,
+    #[serde(
+        alias = "Portuguese",
+        alias = "Português",
+        alias = "Portugues",
+        alias = "pt",
+        alias = "pt-BR",
+        alias = "pt_BR"
+    )]
+    Portuguese,
 }
 
 thread_local! {
@@ -28,13 +38,19 @@ thread_local! {
 }
 
 impl Language {
-    pub(super) const ALL: [Self; 3] = [Self::English, Self::Spanish, Self::Chinese];
+    pub(super) const ALL: [Self; 4] = [
+        Self::English,
+        Self::Spanish,
+        Self::Chinese,
+        Self::Portuguese,
+    ];
     /// The language's own name.
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::English => "English",
             Self::Spanish => "Español",
             Self::Chinese => "中文",
+            Self::Portuguese => "Português",
         }
     }
 
@@ -65,6 +81,7 @@ impl Language {
         match primary.as_str() {
             "c" | "posix" | "en" => Some(Self::English),
             "es" => Some(Self::Spanish),
+            "pt" => Some(Self::Portuguese),
             "zh" => {
                 // Stop before BCP-47 singleton extensions (`-u-`, `-t-`, `-x-`).
                 let rest: Vec<String> = parts.take_while(|part| part.len() > 1).collect();
@@ -321,6 +338,7 @@ fn translated(language: Language, text: &str) -> Option<&'static str> {
         Language::English => None,
         Language::Spanish => spanish(text),
         Language::Chinese => chinese::chinese(text),
+        Language::Portuguese => portuguese::portuguese(text),
     }
 }
 
@@ -821,6 +839,8 @@ pub(super) fn boundary_display_name(language: Language, name: &str) -> String {
                 (Language::Spanish, b'r') => "der.",
                 (Language::Chinese, b'l') => "左",
                 (Language::Chinese, b'r') => "右",
+                (Language::Portuguese, b'l') => "esq.",
+                (Language::Portuguese, b'r') => "dir.",
                 _ => "",
             };
             return format!(
@@ -851,6 +871,7 @@ pub(super) fn fabric_display_name(language: Language, name: &str) -> String {
                 Language::English => format!("{preset} (approx.)"),
                 Language::Spanish => format!("{preset} (aprox.)"),
                 Language::Chinese => format!("{preset}（约）"),
+                Language::Portuguese => format!("{preset} (aprox.)"),
             };
         }
         let preset = fabric_display_name(language, base);
@@ -1148,6 +1169,19 @@ fn status_direct(language: Language, text: &str) -> Option<String> {
         }
         return None;
     }
+    if language == Language::Portuguese {
+        let mut templates: Vec<&(&str, &str)> = portuguese::TEMPLATES
+            .iter()
+            .chain(portuguese::STATUS_TEMPLATES)
+            .collect();
+        templates.sort_by_key(|(template, _)| std::cmp::Reverse(own_words(template)));
+        for (template, translation) in templates {
+            if let Some(out) = weave(template, translation, text, &portuguese::template_value) {
+                return Some(out);
+            }
+        }
+        return None;
+    }
     for (template, translation) in STATUS_TEMPLATES {
         if *template == "{} stored seams of archived pieces were removed" && text.contains(" · ") {
             continue;
@@ -1238,8 +1272,12 @@ pub(super) fn tr_ui(text: &str) -> &str {
 /// values, a counted one in Chinese ("3 pieces"); `text` itself when the language has no
 /// translation of `template`. [`trf!`] is the way to it.
 pub(super) fn message(template: &str, text: &str) -> String {
-    from_template(Language::current(), template, text, &chinese::counted_value)
-        .unwrap_or_else(|| text.to_owned())
+    let counted: &dyn Fn(&str) -> String = if Language::current() == Language::Portuguese {
+        &portuguese::counted_value
+    } else {
+        &chinese::counted_value
+    };
+    from_template(Language::current(), template, text, counted).unwrap_or_else(|| text.to_owned())
 }
 
 /// `text`, the English `template` with its values in, as `language` says it, each value as
@@ -6734,6 +6772,14 @@ mod tests {
             copy_name(Language::Chinese, "Delantero copy").as_deref(),
             Some("Delantero 副本")
         );
+        assert_eq!(
+            copy_name(Language::Portuguese, "Manga mirror").as_deref(),
+            Some("Manga (espelho)")
+        );
+        assert_eq!(
+            copy_name(Language::Portuguese, "Frente copy").as_deref(),
+            Some("Frente (cópia)")
+        );
     }
 
     #[test]
@@ -6805,6 +6851,17 @@ mod tests {
         );
         assert_eq!(status(Language::Chinese, "Something new"), "Something new");
         assert_eq!(
+            status(Language::Portuguese, "Capturing the take… frame 3 of 40"),
+            "Capturando a tomada… quadro 3 de 40"
+        );
+        assert_eq!(
+            status(
+                Language::Portuguese,
+                "144 pins added · the points stay where they are"
+            ),
+            "144 alfinetes adicionado(s) · os pontos permanecem onde estão"
+        );
+        assert_eq!(
             status(Language::English, "Capturing the take… frame 3 of 40"),
             "Capturing the take… frame 3 of 40"
         );
@@ -6819,6 +6876,30 @@ mod tests {
         }
         // A Chinese template keeps every value of its English one.
         for (template, translation) in super::chinese::STATUS_TEMPLATES {
+            assert_eq!(
+                template.matches("{}").count(),
+                translation.matches("{}").count(),
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_templates_have_portuguese_names() {
+        let untranslated: Vec<&str> = STATUS_TEMPLATES
+            .iter()
+            .map(|(template, _)| *template)
+            .filter(|template| {
+                !portuguese::STATUS_TEMPLATES
+                    .iter()
+                    .any(|(en, pt)| en == template && pt != template)
+            })
+            .collect();
+        assert!(
+            untranslated.is_empty(),
+            "no Portuguese for {untranslated:?}"
+        );
+        for (template, translation) in portuguese::STATUS_TEMPLATES {
             assert_eq!(
                 template.matches("{}").count(),
                 translation.matches("{}").count(),
@@ -6858,12 +6939,59 @@ mod tests {
     }
 
     #[test]
+    fn every_menu_label_has_a_portuguese_name() {
+        let mut all = vec![];
+        for (title, items) in MENUS {
+            all.push(*title);
+            labels(items, &mut all);
+        }
+        let missing: Vec<_> = all
+            .iter()
+            .filter(|l| portuguese::portuguese(l).is_none())
+            .collect();
+        assert!(missing.is_empty(), "no Portuguese for {missing:?}");
+        assert_eq!(tr(Language::Portuguese, "Freeze"), "Congelar");
+        assert_eq!(tr(Language::Portuguese, "Something new"), "Something new");
+    }
+
+    #[test]
     fn every_pose_preset_has_a_spanish_name() {
         for name in fashioncraft::avatar_rig::PRESETS {
             assert!(spanish(name).is_some(), "no Spanish for the pose {name}");
         }
         assert_eq!(tr(Language::Spanish, "Relaxed"), "Relajada");
         assert_eq!(tr(Language::Spanish, "Arms down"), "Brazos abajo");
+    }
+
+    #[test]
+    fn every_pose_preset_has_a_portuguese_name() {
+        for name in fashioncraft::avatar_rig::PRESETS {
+            assert!(
+                portuguese::portuguese(name).is_some(),
+                "no Portuguese for the pose {name}"
+            );
+        }
+        assert_eq!(tr(Language::Portuguese, "Relaxed"), "Relaxado");
+        assert_eq!(tr(Language::Portuguese, "Arms down"), "Braços abaixados");
+    }
+
+    #[test]
+    fn brazilian_sewing_terms_are_distinct() {
+        let t = |text| tr(Language::Portuguese, text);
+        assert_eq!(t("Dart"), "Pence");
+        assert_eq!(t("Pleats"), "Pregas");
+        assert_eq!(t("grain"), "fio");
+        assert_eq!(t("Weft"), "Trama");
+        assert_eq!(t("Bias"), "Viés");
+        assert_eq!(t("Cantilever"), "Balanço");
+        assert_eq!(t("Warp overhang"), "Saliência da urdidura");
+        assert_eq!(t("yoke"), "pala");
+        assert_eq!(t("boundary:armhole"), "borda:cava");
+        assert_eq!(t("waistband"), "cós");
+        assert_eq!(t("Piping"), "Vivo");
+        assert_eq!(t("facing"), "vista");
+        assert_eq!(t("Notch"), "Piquete");
+        assert_eq!(t("Tack"), "Alinhavo");
     }
 
     /// Every label of the Preferences window, the viewport display menu, the dock, the
@@ -7005,6 +7133,14 @@ mod tests {
         );
         assert_eq!(tr(Language::Spanish, "✓ Settled"), "✓ En reposo");
         assert_eq!(tr(Language::Spanish, "X-ray comfort"), "Rayos-X confort");
+        let missing_portuguese: Vec<_> = labels
+            .iter()
+            .filter(|l| portuguese::portuguese(l).is_none())
+            .collect();
+        assert!(
+            missing_portuguese.is_empty(),
+            "no Portuguese for {missing_portuguese:?}"
+        );
     }
 
     /// The status templates and the menu labels have Chinese names: a template in the
@@ -7062,6 +7198,9 @@ mod tests {
         assert_eq!(tr_ui("Something new"), "Something new");
         Language::show(Language::Spanish);
         assert_eq!(tr_ui("Freeze"), "Congelar");
+        Language::show(Language::Portuguese);
+        assert_eq!(tr_ui("Freeze"), "Congelar");
+        assert_eq!(tr_ui("Something new"), "Something new");
         Language::show(Language::English);
         assert_eq!(tr_ui("Freeze"), "Freeze");
     }
@@ -7075,6 +7214,11 @@ mod tests {
             "FashionCraft 0.2.7 está disponible"
         );
         assert_eq!(tr_ui("Check for updates…"), "Buscar actualizaciones…");
+        Language::show(Language::Portuguese);
+        assert_eq!(
+            trf!("FashionCraft {} is available", "0.2.7"),
+            "O FashionCraft 0.2.7 está disponível"
+        );
         Language::show(Language::English);
         assert_eq!(
             trf!("FashionCraft {} is available", "0.2.7"),
@@ -7156,6 +7300,13 @@ mod tests {
             assert_eq!(
                 Language::from_locale_tag(tag, false),
                 Some(Language::Spanish),
+                "{tag}"
+            );
+        }
+        for tag in ["pt", "pt-BR", "pt_BR", "pt-PT", "pt_PT.UTF-8"] {
+            assert_eq!(
+                Language::from_locale_tag(tag, false),
+                Some(Language::Portuguese),
                 "{tag}"
             );
         }

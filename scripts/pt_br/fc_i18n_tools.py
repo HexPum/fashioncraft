@@ -1,0 +1,216 @@
+"""Tools for FashionCraft's Brazilian Portuguese interface text.
+
+Every line of `PT_DIR/*.tsv` is a translation keyed by its exact English text:
+
+    key<TAB>English<TAB>Portuguese      a key of the Spanish tables (i18n, grading_ui, home)
+    status<TAB>English<TAB>Portuguese   a status template of `i18n::STATUS_TEMPLATES`
+    extra<TAB>English<TAB>Portuguese    text with values passed through `trf!`
+
+Lines starting with `#` are comments. Text without a line here falls back to English.
+
+    python3 -I fc_i18n_tools.py check PT_DIR REPO_DIR
+    python3 -I fc_i18n_tools.py missing PT_DIR REPO_DIR
+    python3 -I fc_i18n_tools.py generate PT_DIR OUT_RS
+"""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+
+
+def decode(text):
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text) and text[i + 1] in ESCAPES:
+            out.append(ESCAPES[text[i + 1]])
+            i += 2
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def read_pt(pt_dir):
+    rows, problems, seen, pending = [], [], {}, []
+    for path in sorted(Path(pt_dir).glob("*.tsv")):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) != 3:
+                problems.append(f"{path.name}:{number}: expected 3 columns")
+                continue
+            kind, english, portuguese = (decode(p) for p in parts)
+            kind = kind.strip()
+            if kind not in ("key", "status", "extra"):
+                problems.append(f"{path.name}:{number}: unknown kind {kind!r}")
+                continue
+            if not english:
+                problems.append(f"{path.name}:{number}: empty English text")
+                continue
+            if not portuguese:
+                # A line with no translation is pending work: keep its key for `missing`.
+                pending.append((kind, english))
+                continue
+            if english.count("{}") != portuguese.count("{}"):
+                problems.append(
+                    f"{path.name}:{number}: placeholders differ: {english!r} / {portuguese!r}"
+                )
+            if "  " in portuguese:
+                problems.append(f"{path.name}:{number}: double space")
+            key = (kind, english)
+            if key in seen:
+                if seen[key] != portuguese:
+                    problems.append(f"{path.name}:{number}: conflicting translation for {english!r}")
+                continue
+            seen[key] = portuguese
+            rows.append((kind, english, portuguese))
+    return rows, problems, pending
+
+
+def rust_string(text):
+    text = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+    return f'"{text}"'
+
+
+TAIL = r'''
+/// A value a status template fills in: its own translation when the table has one ("subtract"),
+/// otherwise a counted value with its noun in Portuguese ("3 pieces" becomes "3 peças").
+pub(super) fn template_value(value: &str) -> String {
+    portuguese(value).map_or_else(|| counted_nouns(value), str::to_owned)
+}
+
+/// A value a `trf!` message fills in: counted when it is "3 pieces", otherwise left as it is
+/// (a proper name is never taken for a word of the table).
+pub(super) fn counted_value(value: &str) -> String {
+    counted_nouns(value)
+}
+
+/// A counted value such as "3 pieces" or "1 pin", with its noun in Portuguese.
+fn counted_nouns(value: &str) -> String {
+    const NOUNS: &[(&str, &str)] = &[
+        ("pieces", "peças"), ("piece", "peça"), ("panels", "peças"), ("panel", "peça"),
+        ("pins", "alfinetes"), ("pin", "alfinete"), ("frames", "quadros"), ("frame", "quadro"),
+        ("seams", "costuras"), ("seam", "costura"), ("segments", "segmentos"),
+        ("segment", "segmento"), ("points", "pontos"), ("point", "ponto"),
+        ("guides", "guias"), ("guide", "guia"), ("keys", "keyframes"), ("key", "keyframe"),
+    ];
+    match value.split_once(' ') {
+        Some((number, noun)) if number.chars().all(|c| c.is_ascii_digit()) => NOUNS
+            .iter()
+            .find(|(en, _)| *en == noun)
+            .map_or_else(|| value.to_string(), |(_, pt)| format!("{number} {pt}")),
+        _ => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counted_values_are_portuguese() {
+        assert_eq!(counted_value("3 pieces"), "3 peças");
+        assert_eq!(counted_value("1 pin"), "1 alfinete");
+        assert_eq!(counted_value("40 frames"), "40 quadros");
+        assert_eq!(counted_value("12"), "12");
+        assert_eq!(counted_value("shirt front"), "shirt front");
+    }
+}
+'''
+
+
+def generate(rows, out_path):
+    out = [
+        "//! Brazilian Portuguese interface text, keyed by the English as the Spanish tables are.",
+        "//! Generated by `scripts/pt_br/fc_i18n_tools.py generate` from `scripts/pt_br/pt/*.tsv`:",
+        "//! edit those, not this file. Text without a line here falls back to English.",
+        "//!",
+        "//! [`portuguese`] holds the text of the tables; [`STATUS_TEMPLATES`] the status messages",
+        "//! that carry values; [`TEMPLATES`] the other messages with values, keyed by format string.",
+        "",
+        "/// Brazilian Portuguese for the interface; `None` for text that is not its own.",
+        "pub(super) fn portuguese(text: &str) -> Option<&'static str> {",
+        "    Some(match text {",
+    ]
+    for kind, english, portuguese in rows:
+        if kind != "status":
+            out.append(f"        {rust_string(english)} => {rust_string(portuguese)},")
+    out += [
+        "        _ => return None,",
+        "    })",
+        "}",
+        "",
+        "/// Status messages that carry data: each `{}` stands for a value, kept as it is in the",
+        "/// translation, in the same order.",
+        "pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[",
+    ]
+    for kind, english, portuguese in rows:
+        if kind == "status":
+            out.append(f"        ({rust_string(english)}, {rust_string(portuguese)}),")
+    out += [
+        "];",
+        "",
+        "/// Other messages with values, keyed by their format string, the longest first.",
+        "pub(super) const TEMPLATES: &[(&str, &str)] = &[",
+    ]
+    for kind, english, portuguese in sorted(
+        (r for r in rows if r[0] == "extra" and "{}" in r[1]), key=lambda r: -len(r[1])
+    ):
+        out.append(f"        ({rust_string(english)}, {rust_string(portuguese)}),")
+    out += ["];", "", TAIL]
+    Path(out_path).write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+    subprocess.run(["rustfmt", "--edition", "2024", out_path], check=True)
+
+
+def repo_entries(repo):
+    """The English keys of the Spanish tables and of literals wrapped in tr_ui/trf!."""
+    import importlib.util
+
+    path = Path(repo) / "scripts/zh_cn/fc_i18n_tools.py"
+    spec = importlib.util.spec_from_file_location("zh_i18n_tools", path)
+    zh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(zh)
+    entries = zh.extract(repo)
+    keys = {("status" if e["table"] == "status" else "key", e["key"]) for e in entries}
+    spanish = {e["key"] for e in entries if e["table"] != "status"}
+    for english, _, _ in zh.wrapped_literals(repo):
+        if english not in spanish:
+            keys.add(("extra", english))
+    return keys
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] not in ("check", "generate", "missing"):
+        sys.exit(__doc__)
+    command, pt_dir, *more = argv
+    rows, problems, pending = read_pt(pt_dir)
+    for problem in problems:
+        print(problem)
+    if problems:
+        sys.exit(f"{len(problems)} problems")
+    kinds = {}
+    for kind, _, _ in rows:
+        kinds[kind] = kinds.get(kind, 0) + 1
+    print(f"translated: {len(rows)} ({', '.join(f'{k}={v}' for k, v in sorted(kinds.items()))})")
+    if more and Path(more[0]).is_dir():
+        needed = repo_entries(more[0])
+        done = {(kind, english) for kind, english, _ in rows}
+        missing = sorted(needed - done - set(pending))
+        print(
+            f"coverage: {len(needed) - len(missing) - len(pending)}/{len(needed)} "
+            f"({len(pending)} pending in TSV)"
+        )
+        if command == "missing":
+            for kind, english in missing:
+                print(f"{kind}\t{english}\t")
+    if command == "generate":
+        generate(rows, more[0])
+        print(f"wrote {more[0]}")
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    main(sys.argv[1:])

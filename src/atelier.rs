@@ -156,6 +156,8 @@ mod pin_tool;
 mod pins_ui;
 #[path = "atelier/pleats_ui.rs"]
 mod pleats_ui;
+#[path = "atelier/portuguese.rs"]
+mod portuguese;
 #[path = "atelier/pose_ui.rs"]
 mod pose_ui;
 #[path = "atelier/quick_actions.rs"]

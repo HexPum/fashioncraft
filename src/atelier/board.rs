@@ -2098,6 +2098,10 @@ impl Atelier {
                 format!("{used_pages} de {total} {unit}")
             }
             i18n::Language::Chinese => format!("{used_pages}/{total} 页"),
+            i18n::Language::Portuguese => {
+                let unit = if total == 1 { "página" } else { "páginas" };
+                format!("{used_pages} de {total} {unit}")
+            }
             i18n::Language::English => {
                 let unit = if total == 1 { "page" } else { "pages" };
                 format!("{used_pages} of {total} {unit}")

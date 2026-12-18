@@ -56,8 +56,8 @@
   compilation (`garment_spec`) across dresses, tops, polos/shirts, outerwear, trousers, jumpsuits,
   bodysuits, capes and underwear/swimwear, plus **Body comfort (X-ray)** (`Alt+8`) checks. Every
   step it takes can be undone.
-- **Free and open.** MIT-licensed, on Windows, macOS and Linux, in English, Spanish and Simplified
-  Chinese.
+- **Free and open.** MIT-licensed, on Windows, macOS and Linux, in English, Spanish, Brazilian
+  Portuguese and Simplified Chinese.
 
 ### New in 0.2.8
 
@@ -186,7 +186,7 @@ Materials, Avatar, Animation, Render, Display, Settings and Window.
   icon rail and pinnable, flyout or floating panels (`Object browser`, `Property editor`,
   `Body comfort`, `Assistant`, `Avatar`, `Library`, `History`), bidirectional 2D↔3D edge hover
   sync, 5-state simulation indicators (`Empty`, `Stale`, `Simulating`, `Settled`, `Paused`),
-  display menus and property rows with info tips. English, Spanish and Simplified Chinese, a
+  display menus and property rows with info tips. English, Spanish, Brazilian Portuguese and Simplified Chinese, a
   command palette, Python scripting and project recovery.
 
 ![The avatar library](docs/screenshots/avatar-library.png)

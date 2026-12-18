@@ -1,0 +1,80 @@
+# Piece names, copy markers, fabric directions and countable nouns in Brazilian Portuguese.
+key	(mirror)	(espelho)
+key	(copy)	(cópia)
+key	Copy of {}	Cópia de {}
+key	front	frente
+key	back	costas
+key	front left	frente esquerda
+key	front right	frente direita
+key	back left	costas esquerda
+key	back right	costas direita
+key	bodice front left	corpete frente esquerda
+key	bodice front right	corpete frente direita
+key	bodice front	corpete frente
+key	bodice back	corpete costas
+key	bodice	corpete
+key	side front left	lateral frente esquerda
+key	side front right	lateral frente direita
+key	side back left	lateral costas esquerda
+key	side back right	lateral costas direita
+key	lapel	lapela
+key	lapel left	lapela esquerda
+key	lapel right	lapela direita
+key	collar	gola
+key	upper collar	gola superior
+key	under collar	gola inferior
+key	collar stand	pé da gola
+key	collar fall	pala da gola
+key	sleeve	manga
+key	sleeve left	manga esquerda
+key	sleeve right	manga direita
+key	sleeve upper left	manga superior esquerda
+key	sleeve upper right	manga superior direita
+key	sleeve under left	manga inferior esquerda
+key	sleeve under right	manga inferior direita
+key	cuff	punho
+key	cuff left	punho esquerdo
+key	cuff right	punho direito
+key	belt	cinto
+key	belt left	cinto esquerdo
+key	belt right	cinto direito
+key	welt	vivo
+key	welt left	vivo esquerdo
+key	welt right	vivo direito
+key	pocket	bolso
+key	pocket left	bolso esquerdo
+key	pocket right	bolso direito
+key	pocket flap	aba do bolso
+key	pocket bag	saco do bolso
+key	hood	capuz
+key	hood left	capuz esquerdo
+key	hood right	capuz direito
+key	waistband	cós
+key	yoke	pala
+key	placket	tira de abotoamento
+key	facing	vista
+key	lining	forro
+key	skirt front	saia frente
+key	skirt back	saia costas
+key	trouser front	calça frente
+key	trouser back	calça costas
+key	panel	painel
+key	piece	peça
+key	Seam	Costura
+key	Warp	Urdidura
+key	Weft	Trama
+key	Bias	Viés
+key	Warp stiffness	Rigidez da urdidura
+key	Weft stiffness	Rigidez da trama
+key	Shear	Cisalhamento
+key	Warp bending	Flexão da urdidura
+key	Weft bending	Flexão da trama
+key	pieces	peças
+key	piece	peça
+key	pins	alfinetes
+key	pin	alfinete
+key	panels	peças
+key	frames	quadros
+key	frame	quadro
+key	seams	costuras
+key	seam	costura

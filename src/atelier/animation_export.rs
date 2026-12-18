@@ -803,7 +803,9 @@ impl Atelier {
                 .unwrap_or([100.; 2]),
             // The print's fonts carry Latin text only: the Chinese interface prints in English.
             language: match self.prefs.language {
-                i18n::Language::English | i18n::Language::Chinese => PrintLanguage::English,
+                i18n::Language::English | i18n::Language::Chinese | i18n::Language::Portuguese => {
+                    PrintLanguage::English
+                }
                 i18n::Language::Spanish => PrintLanguage::Spanish,
             },
             // Print each group's active size (or its base size when none is active).

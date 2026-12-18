@@ -1,0 +1,445 @@
+# Brazilian Portuguese core interface: menus, Preferences/chrome, poses and status templates.
+# One line per text: kind<TAB>English<TAB>Portuguese. Edit this file, not the generated .rs.
+key	2D only	Somente 2D
+key	2D patterns at 1:1…	Moldes 2D em 1:1…
+key	2D snapping	Ajuste 2D
+key	2D Pattern	Moldes 2D
+key	3D garment	Roupa 3D
+key	3D Garment	Roupa 3D
+key	3D only	Somente 3D
+key	3D pen	Caneta 3D
+key	3D view…	Vista 3D…
+key	Activate	Ativar
+key	Activate all seams	Ativar todas as costuras
+key	Add	Adicionar
+key	Add point / split line	Adicionar ponto / dividir linha
+key	Advance one step	Avançar uma etapa
+key	Alembic…	Alembic…
+key	Animation	Animação
+key	Animation editor	Editor de animação
+key	Arc sector	Setor de arco
+key	Archive	Arquivar
+key	Assistant	Assistente
+key	Attach all pins to avatar	Fixar todos os alfinetes no avatar
+key	Auto fit	Ajuste automático
+key	Auto sewing	Costura automática
+key	Automatic UV layout	Layout UV automático
+key	Avatar	Avatar
+key	Avatar editor…	Editor de avatar…
+key	Avatar library…	Biblioteca de avatares…
+key	Avatar measurements	Medidas do avatar
+key	Avatar's left side	Lado esquerdo do avatar
+key	Avatar's right side	Lado direito do avatar
+key	Avatar…	Avatar…
+key	Back	Costas
+key	Body comfort (X-ray)	Conforto corporal (raios X)
+key	Bottom	Abaixo
+key	Button	Botão
+key	Buttonhole	Casa de botão
+key	Buttons	Botões
+key	Camera properties…	Propriedades da câmera…
+key	Check for updates…	Verificar atualizações…
+key	Check sewing length	Verificar comprimento da costura
+key	Circumference measure	Medida de circunferência
+key	Convert to quads	Converter em quads
+key	Convert to triangles	Converter em triângulos
+key	Copy	Copiar
+key	Create	Criar
+key	Create avatar (MakeHuman)…	Criar avatar (MakeHuman)…
+key	Custom resolution…	Resolução personalizada…
+key	Cut and extend	Cortar e estender
+key	Cut and sew along line	Cortar e costurar ao longo da linha
+key	DXF patterns…	Moldes DXF…
+key	DXF-AAMA / ASTM patterns…	Moldes DXF-AAMA / ASTM…
+key	Deactivate	Desativar
+key	Deactivate with seams	Desativar com costuras
+key	Delete	Excluir
+key	Delete animation	Excluir animação
+key	Delete avatar	Excluir avatar
+key	Delete scene and props	Excluir cena e acessórios
+key	Detach all pins from avatar	Soltar todos os alfinetes do avatar
+key	Diamond dart	Pence diamante
+key	Display	Exibição
+key	Draw style line	Desenhar linha de estilo
+key	Dress	Vestido
+key	Duplicate piece	Duplicar peça
+key	Edit	Editar
+key	Edit style line	Editar linha de estilo
+key	Edit tears	Editar rasgos
+key	Edit texture (2D)	Editar textura (2D)
+key	Edit texture (3D)	Editar textura (3D)
+key	Ellipse	Elipse
+key	Examples	Exemplos
+key	Export	Exportar
+key	Extend line to outline	Estender linha até o contorno
+key	FBX…	FBX…
+key	Fasten buttons	Apertar botões
+key	File	Arquivo
+key	Fit maps	Ajustar mapas
+key	Flip normals	Inverter normais
+key	Fold arrangement	Disposição dobrada
+key	Frame selection	Enquadrar seleção
+key	Fray edge	Desfiar borda
+key	Free sewing	Costura livre
+key	Free topstitch	Pesponto livre
+key	Freehand	Mão livre
+key	Freeze	Congelar
+key	Front	Frente
+key	Garment measurements	Medidas da roupa
+key	Garment style	Estilo da roupa
+key	Garment templates…	Modelos de roupa…
+key	Garment…	Roupa…
+key	Gizmo	Gizmo
+key	Grab cloth	Pegar tecido
+key	Grade point on / off	Ativar/desativar ponto de graduação
+key	Grading	Graduação
+key	Graphic on the 3D garment	Gráfico na roupa 3D
+key	Graphic on the selected piece…	Gráfico na peça selecionada…
+key	Graphics	Gráficos
+key	Grid properties…	Propriedades da grade…
+key	Height measure	Medida de altura
+key	Help	Ajuda
+key	High-quality 3D view	Vista 3D de alta qualidade
+key	High-resolution garment	Roupa de alta resolução
+key	History	Histórico
+key	Home	Início
+key	Import	Importar
+key	Internal ellipse	Elipse interna
+key	Internal polygon or line	Polígono ou linha interna
+key	Internal rectangle	Retângulo interno
+key	Invert selection	Inverter seleção
+key	Isolate selection	Isolar seleção
+key	Keyboard shortcuts	Atalhos de teclado
+key	Library	Biblioteca
+key	Linear measure	Medida linear
+key	Local axes	Eixos locais
+key	Lock	Bloquear
+key	Lock all pieces	Bloquear todas as peças
+key	Lock internal lines	Bloquear linhas internas
+key	Lock selected pieces	Bloquear peças selecionadas
+key	Low-resolution garment	Roupa de baixa resolução
+key	M:N free sewing	Costura livre M:N
+key	M:N segment sewing	Costura de segmentos M:N
+key	MDD cache (Maya/3ds Max)…	Cache MDD (Maya/3ds Max)…
+key	MDD cache…	Cache MDD…
+key	Mark simulation issue	Marcar problema de simulação
+key	Materials	Materiais
+key	Measure fabric…	Medir tecido…
+key	Measure on the board	Medir na prancha
+key	Merge pieces along seam	Unir peças ao longo da costura
+key	Motion (BVH)…	Movimento (BVH)…
+key	Move in 3D	Mover em 3D
+key	Move style line	Mover linha de estilo
+key	New project	Novo projeto
+key	Next size	Próximo tamanho
+key	OBJ (selected)…	OBJ (selecionado)…
+key	OBJ sequence…	Sequência OBJ…
+key	OBJ…	OBJ…
+key	Object browser	Navegador de objetos
+key	Open	Abrir
+key	Open project…	Abrir projeto…
+key	Pack UV islands	Empacotar ilhas UV
+key	Paste	Colar
+key	Photoreal render…	Render fotorrealista…
+key	Pieces	Peças
+key	Pin (box)	Alfinete (caixa)
+key	Pin (lasso)	Alfinete (laço)
+key	Pins	Alfinetes
+key	Piping	Vivo
+key	Plain colour	Cor simples
+key	Play animation	Reproduzir animação
+key	Pleat sewing	Costura de prega
+key	Pleats	Pregas
+key	Point cache…	Cache de pontos…
+key	Points of measure (POM)…	Pontos de medida (POM)…
+key	Polygon	Polígono
+key	Pose…	Pose…
+key	Preferences…	Preferências…
+key	Pressure map	Mapa de pressão
+key	Previous size	Tamanho anterior
+key	Project…	Projeto…
+key	Properties inspector	Inspetor de propriedades
+key	Puckering	Enrugamento
+key	Python script…	Script Python…
+key	Random piece colours	Cores aleatórias das peças
+key	Re-drape 3D arrangement	Redrapear disposição 3D
+key	Record	Gravar
+key	Recover snapshot…	Recuperar instantâneo…
+key	Rectangle	Retângulo
+key	Redo	Refazer
+key	Refresh textures	Atualizar texturas
+key	Render	Renderizar
+key	Replace outline with shape	Substituir contorno por forma
+key	Reset 2D arrangement (all)	Redefinir disposição 2D (todas)
+key	Reset 3D arrangement (all)	Redefinir disposição 3D (todas)
+key	Reset 3D arrangement (selected)	Redefinir disposição 3D (selecionadas)
+key	Reset layout	Redefinir layout
+key	Rest pose	Pose de repouso
+key	Review all sizes on the board	Revisar todos os tamanhos na prancha
+key	Rotate in 3D	Girar em 3D
+key	SVG patterns…	Moldes SVG…
+key	Save as	Salvar como
+key	Save project	Salvar projeto
+key	Scale style line	Escalar linha de estilo
+key	Scene and props…	Cena e acessórios…
+key	Screen axes	Eixos da tela
+key	Seam taping	Fita de costura
+key	Seamline topstitch	Pesponto na linha de costura
+key	Segment sewing	Costura de segmentos
+key	Segment topstitch	Pesponto de segmento
+key	Select all	Selecionar tudo
+key	Select all seams	Selecionar todas as costuras
+key	Select mesh (box)	Selecionar malha (caixa)
+key	Select mesh (brush)	Selecionar malha (pincel)
+key	Select mesh (lasso)	Selecionar malha (laço)
+key	Session files (OBJ, patterns, previews)	Arquivos da sessão (OBJ, moldes, prévias)
+key	Settings	Configurações
+key	Sewing	Costura
+key	Show arrangement points	Mostrar pontos de disposição
+key	Show avatar	Mostrar avatar
+key	Show garment	Mostrar roupa
+key	Show graphics	Mostrar gráficos
+key	Show internal lines	Mostrar linhas internas
+key	Show joints	Mostrar articulações
+key	Show piece names	Mostrar nomes das peças
+key	Show pins	Mostrar alfinetes
+key	Show trims	Mostrar aviamentos
+key	Simulate	Simular
+key	Simulation properties…	Propriedades da simulação…
+key	Single pleat	Prega única
+key	Sizes and grade rules…	Tamanhos e regras de graduação…
+key	Skirt from measurements…	Saia a partir de medidas…
+key	Slash and spread along line	Cortar e expandir ao longo da linha
+key	Smart guides	Guias inteligentes
+key	Smooth curve	Suavizar curva
+key	Snap to grid	Ajustar à grade
+key	Snap to pattern	Ajustar ao molde
+key	Snapshot	Instantâneo
+key	Solidify	Solidificar
+key	Spiral	Espiral
+key	Split view	Dividir vista
+key	Steam	Vapor
+key	Strain map	Mapa de deformação
+key	Strengthen	Reforçar
+key	Stress map	Mapa de tensão
+key	Style lines	Linhas de estilo
+key	Subdivide selected mesh	Subdividir malha selecionada
+key	Superimpose over	Sobrepor acima
+key	Superimpose side	Sobrepor ao lado
+key	Superimpose under	Sobrepor abaixo
+key	T-shirt	Camiseta
+key	T-shirt from measurements…	Camiseta a partir de medidas…
+key	Tape	Fita
+key	Tape measure	Fita métrica
+key	Tear	Rasgar
+key	Tear seam	Rasgar costura
+key	Technical view	Vista técnica
+key	Texture	Textura
+key	Textured	Texturizado
+key	Textured with thickness	Texturizado com espessura
+key	Three-quarter, avatar's left	Três quartos, esquerda do avatar
+key	Three-quarter, avatar's right	Três quartos, direita do avatar
+key	Tool names under the icons	Nomes das ferramentas sob os ícones
+key	Top	Acima
+key	Topstitch	Pesponto
+key	Trace	Traçar
+key	Transform graphic	Transformar gráfico
+key	Transform pattern	Transformar molde
+key	Translucent	Translucente
+key	Trim…	Aviamento…
+key	Trousers from measurements…	Calças a partir de medidas…
+key	USD…	USD…
+key	UV	UV
+key	UV editor	Editor UV
+key	Undo	Desfazer
+key	Unfold across segment	Desdobrar pelo segmento
+key	Unfreeze	Descongelar
+key	Unlock all pieces	Desbloquear todas as peças
+key	Unlock internal lines	Desbloquear linhas internas
+key	User manual	Manual do usuário
+key	Video capture…	Captura de vídeo…
+key	Viewpoint	Ponto de vista
+key	What's new	Novidades
+key	Window	Janela
+key	World axes	Eixos globais
+key	Zipper	Zíper
+key	glTF / GLB…	glTF / GLB…
+key	glTF…	glTF…
+key	AI agents	Agentes de IA
+key	Add or draft at least one piece to simulate	Adicione ou desenhe pelo menos uma peça para simular
+key	Anti-aliasing	Antialiasing
+key	Appearance	Aparência
+key	At rest	Em repouso
+key	Background	Fundo
+key	Background color	Cor do fundo
+key	Board	Prancha
+key	Body comfort	Conforto corporal
+key	Bottom color	Cor inferior
+key	Bézier handle	Alça Bézier
+key	Check automatically on startup	Verificar automaticamente ao iniciar
+key	Checking for updates…	Verificando atualizações…
+key	Close	Fechar
+key	Collapse the dock to the icon rail	Recolher o painel na barra de ícones
+key	Comfort hotspot	Ponto de conforto
+key	Compatible	Compatível
+key	Could not check for updates: {}	Não foi possível verificar atualizações: {}
+key	Dark	Escuro
+key	Dock	Painel lateral
+key	Downloading and verifying the update…	Baixando e verificando a atualização…
+key	Drag anywhere	Arraste para qualquer lugar
+key	Drag to resize · double-click to reset	Arraste para redimensionar · clique duplo para redefinir
+key	Drop to dock	Solte no painel
+key	Duplicate selected	Duplicar selecionado
+key	FashionCraft classic	FashionCraft clássico
+key	FashionCraft is up to date ({}).	O FashionCraft está atualizado ({}).
+key	FashionCraft update	Atualização do FashionCraft
+key	FashionCraft {} is available	O FashionCraft {} está disponível
+key	Floating	Flutuante
+key	Floating panel opacity	Opacidade dos painéis flutuantes
+key	Fold the dock to its icon rail when the 2D view gets narrow	Recolher o painel na barra de ícones quando a vista 2D ficar estreita
+key	Garment	Roupa
+key	Gradient	Gradiente
+key	Ground color	Cor do solo
+key	Ground grid	Grade do solo
+key	Ground plane	Plano do solo
+key	Help › Check for updates… checks now. The check reads update.json from FashionCraft's releases; nothing about your projects is sent.	Ajuda › Verificar atualizações… faz a verificação agora. A verificação lê update.json dos lançamentos do FashionCraft; nada sobre seus projetos é enviado.
+key	Icon rail	Barra de ícones
+key	Internal line	Linha interna
+key	Iterations	Iterações
+key	Keep docked	Manter encaixado
+key	Keyboard map	Mapa de teclado
+key	Language	Idioma
+key	Language of the menus and the tool rows of the views	Idioma dos menus e das barras de ferramentas das vistas
+key	Later	Depois
+key	Light	Claro
+key	Measurements	Medidas
+key	Minimize to pill	Minimizar para pastilha
+key	Navigation	Navegação
+key	Neutral	Neutro
+key	Never	Nunca
+key	No contact	Sem contato
+key	No pieces	Sem peças
+key	No pieces yet	Ainda não há peças
+key	Nothing to redo	Nada para refazer
+key	Nothing to undo	Nada para desfazer
+key	Off	Desativado
+key	Opacity	Opacidade
+key	Open download page	Abrir página de download
+key	Overlays	Sobreposições
+key	Pattern edited	Molde editado
+key	Paused	Pausado
+key	Piece	Peça
+key	Pinned	Fixado
+key	Pose	Pose
+key	Preferences	Preferências
+key	Property editor	Editor de propriedades
+key	Re-pin	Refixar
+key	Re-pin · drop on dock	Refixar · solte no painel
+key	Release notes	Notas de lançamento
+key	Rename selected	Renomear selecionado
+key	Reset display	Redefinir exibição
+key	Restore defaults	Restaurar padrões
+key	Save current as new	Salvar atual como novo
+key	Save or discard your changes first: updating restarts FashionCraft.	Salve ou descarte suas alterações primeiro: a atualização reinicia o FashionCraft.
+key	Seam	Costura
+key	Seam links enabled at startup	Vínculos de costura ativados ao iniciar
+key	Segment	Segmento
+key	Select a saved profile first	Selecione primeiro um perfil salvo
+key	Settling…	Estabilizando…
+key	Show the dock	Mostrar o painel
+key	Simulation defaults for next launch	Padrões de simulação para a próxima execução
+key	Skip this version	Ignorar esta versão
+key	Snap step (mm)	Passo de ajuste (mm)
+key	Soft ground shadow	Sombra suave no solo
+key	Stored in the session folder as	Armazenado na pasta da sessão como
+key	Studio	Estúdio
+key	The ArtCraft launcher installs FashionCraft's updates: update it there.	O lançador ArtCraft instala as atualizações do FashionCraft: atualize-o lá.
+key	The update stopped unexpectedly	A atualização foi interrompida inesperadamente
+key	Theme	Tema
+key	This copy is not updated in place: download the new version from the release page.	Esta cópia não é atualizada no local: baixe a nova versão na página de lançamentos.
+key	Time step (s)	Passo de tempo (s)
+key	Top color	Cor superior
+key	Trim	Aviamento
+key	Try again	Tentar novamente
+key	Unpin · drag anywhere	Desafixar · arraste para qualquer lugar
+key	Update and restart	Atualizar e reiniciar
+key	Updates	Atualizações
+key	VIEWPORT DISPLAY	EXIBIÇÃO DA VIEWPORT
+key	Viewport appearance: use the gear above the 3D view. Pane sizes: drag a divider; double-click to reset.	Aparência da viewport: use a engrenagem acima da vista 3D. Tamanho dos painéis: arraste um divisor; clique duplo para redefinir.
+key	Wireframe enabled at startup	Malha de arame ativada ao iniciar
+key	Workspace profiles	Perfis de espaço de trabalho
+key	X-ray comfort	Conforto por raios X
+key	You have version {}.	Você tem a versão {}.
+key	update.json lists no file for this installation	update.json não lista arquivo para esta instalação
+key	⏸ Pause	⏸ Pausar
+key	▶ Sew and simulate	▶ Costurar e simular
+key	▶ Simulate	▶ Simular
+key	▶ Simulate changes	▶ Simular alterações
+key	✓ Settled	✓ Estabilizado
+key	Arms down	Braços abaixados
+key	Arms forward	Braços à frente
+key	T-pose	Pose T
+key	Relaxed	Relaxado
+key	Rest	Repouso
+key	Step	Passo
+status	Piece traced on the body ({} % stretch on average) · simulate to settle	Peça traçada no corpo ({} % de alongamento médio) · simule para estabilizar
+status	Piece made, but it cannot start on the body ({}); it starts in front	Peça criada, mas não pode começar sobre o corpo ({}); ela começa à frente
+status	Patterns at 1:1 saved: 1 pages in {}	Moldes em 1:1 salvos: 1 página em {}
+status	Patterns at 1:1 saved: {} pages in {}	Moldes em 1:1 salvos: {} páginas em {}
+status	Alembic saved: {} frames in {}	Alembic salvo: {} quadros em {}
+status	Avatar made to {} / {} / {} / {} / {} / {} cm · confirm to replace the current one	Avatar criado com {} / {} / {} / {} / {} / {} cm · confirme para substituir o atual
+status	Source: {}	Origem: {}
+status	Recorded {} frames · scrub the timeline to play the take back	{} quadros gravados · arraste a linha do tempo para rever a tomada
+status	Recording stopped after {} frames	Gravação interrompida após {} quadros
+status	Recording… {} %	Gravando… {} %
+status	{} vertices · {} triangles	{} vértices · {} triângulos
+status	Size X/Y/Z: {} / {} / {} m	Tamanho X/Y/Z: {} / {} / {} m
+status	Min: {}, {}, {} m · Max: {}, {}, {} m	Mín: {}, {}, {} m · Máx: {}, {}, {} m
+status	Graphic {} lies across the cut; move it first	O gráfico {} atravessa o corte; mova-o primeiro
+status	Trim {} lies across the cut; move it first	O aviamento {} atravessa o corte; mova-o primeiro
+status	Tack {} lies across the cut; move it first	O alinhavo {} atravessa o corte; mova-o primeiro
+status	Graphic {} lies outside the new outline; move it first	O gráfico {} está fora do novo contorno; mova-o primeiro
+status	Trim {} lies outside the new outline; move it first	O aviamento {} está fora do novo contorno; mova-o primeiro
+status	Tack {} lies outside the new outline; move it first	O alinhavo {} está fora do novo contorno; mova-o primeiro
+status	Internal line {} lies outside the new outline; delete it first	A linha interna {} está fora do novo contorno; exclua-a primeiro
+status	Capturing the take… frame {} of {}	Capturando a tomada… quadro {} de {}
+status	Copied {} panels and {} internal seams · Ctrl+V to paste	{} peças e {} costuras internas copiadas · Ctrl+V para colar
+status	Exported {}: {} vertices, {} faces, {} textures	Exportado {}: {} vértices, {} faces, {} texturas
+status	Exported {} rigged, with the take as an animation	Exportado {} com esqueleto, com a tomada como animação
+status	Exported {} rigged to the avatar skeleton	Exportado {} com esqueleto vinculado ao avatar
+status	Exported {} with the take as an animation	Exportado {} com a tomada como animação
+status	Exported {}	Exportado {}
+status	Guide at {}	Guia em {}
+status	Guide moved to {}	Guia movida para {}
+status	Internal line → {} · now click inside this panel	Linha interna → {} · agora clique dentro desta peça
+status	Key set at {} s	Keyframe definido em {} s
+status	MDD cache saved: {} frames in {}	Cache MDD salvo: {} quadros em {}
+status	Motion: {}	Movimento: {}
+status	Moving into the pose over {} steps…	Movendo para a pose em {} etapas…
+status	Moving into the pose… {} %	Movendo para a pose… {} %
+status	Not superimposed: the pieces would start intersecting ({})	Não sobreposto: as peças começariam a se intersectar ({})
+status	OBJ sequence saved: {} frames of the cloth and the avatar in {}	Sequência OBJ salva: {} quadros do tecido e do avatar em {}
+status	Open failed; current document retained: {}	Falha ao abrir; documento atual mantido: {}
+status	Point cache saved: {} frames in {}	Cache de pontos salvo: {} quadros em {}
+status	Preferences could not be saved: {}	Não foi possível salvar as preferências: {}
+status	Reaching with the {}	Alcançando com o {}
+status	Recovery save failed: {}	Falha na recuperação ao salvar: {}
+status	Report failed: {}	Falha no relatório: {}
+status	Report saved · path copied · {}	Relatório salvo · caminho copiado · {}
+status	Save failed: {}	Falha ao salvar: {}
+status	Selection inverted: {} selected	Seleção invertida: {} selecionado(s)
+status	View “{}” saved with the project	Vista “{}” salva com o projeto
+status	View “{}” updated	Vista “{}” atualizada
+status	View “{}” deleted	Vista “{}” excluída
+status	{} back on the arrangement · the rest keeps its drape	{} de volta à disposição · o restante mantém seu drapejamento
+status	{} panels selected · drag to arrange in 2D · Ctrl+C to copy	{} peças selecionadas · arraste para dispor em 2D · Ctrl+C para copiar
+status	{} panels selected · {} · {} · moved pieces keep their drape	{} peças selecionadas · {} · {} · as peças movidas mantêm seu drapejamento
+status	{}: select a piece, then click the point to place it	{}: selecione uma peça e clique no ponto para posicioná-la
+status	Motion imported: {} keys over {} s from {}	Movimento importado: {} keyframes em {} s de {}
+status	{} added · the points stay where they are	{} adicionado(s) · os pontos permanecem onde estão
+status	AI agent ({}): {}	Agente de IA ({}): {}
+status	AI agents could not start: {}	Não foi possível iniciar os agentes de IA: {}
+status	OGC initial intersection between faces {} and {}; reset/rearrange before simulating	Interseção inicial do OGC entre as faces {} e {}; redefina ou rearranje antes de simular
+status	All {} seams match within 1 mm	Todas as {} costuras coincidem dentro de 1 mm
+status	{} of {} seams could not be measured · see the audit	Não foi possível medir {} de {} costuras · veja a auditoria
+status	{} of {} seams differ by more than 1 mm: {}	{} de {} costuras diferem em mais de 1 mm: {}
