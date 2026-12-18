@@ -1987,9 +1987,13 @@ fn cs15_working_garments_preserve_exact_b59771d_positions_bit_for_bit() {
         }
     }
 
-    // Exact IEEE-754 SHA-256 bit-fingerprints recorded on Linux x86-64 at base commit `b59771d`
-    // (gated to Linux x86-64 because libm/FMA rounding differs across CPU architectures).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    // Exact IEEE-754 SHA-256 bit-fingerprints at base commit `b59771d`: measured to match
+    // identically on both Linux x86_64 and macOS aarch64 for H1–H3; other untested targets
+    // remain gated here and still run the finiteness and `MIN_INITIAL_FACE_CROSS_SQ` checks above.
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+    ))]
     {
         assert_eq!(
             h1, "08e077e9c1a402461a60181bff260e4cf3634a32cdff52d47035bd59ceb83097",
