@@ -17,6 +17,7 @@ Hardens CPU and GPU VBD step refusal and local-solve recovery on `t3/v029-cloth-
 - **Known limits:**
   - The pre-commit face threshold stays at the fixed `1e-24 m⁴` squared cross-product norm (`area = 5e-13 m²`); no relative face limit, flip guard, barrier modification, or Chebyshev acceleration is enabled.
   - Extremely acute folded seams can still crush a triangle below `1e-24 m⁴` on CPU; such steps are now refused before commit with the piece and location named and the prior state preserved bit-for-bit.
+  - A rescued near-miss sliver under a large first-step seam pull is now refused before commit with a localized diagnostic naming the piece and location instead of being committed crushed.
 
 ## v0.2.9 Track A + Track B join and correction round (`t3/v029-joined`) — 17 December 2026
 
