@@ -1,1 +1,4 @@
 status	OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement	{} 在 ({}, {}) cm 处出现 OGC 退化三角面；该步已拒绝，请撤销或重置排布
+key	Non-finite VBD local energy, gradient, or Hessian; state unchanged	VBD 局部能量、梯度或海森矩阵为非有限值；状态未更改
+status	Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged (vertex {})	GPU VBD 局部能量、梯度或海森矩阵为非有限值；状态未更改（顶点 {}）
+status	GPU VBD hit singular contact/bending sentinel; state unchanged (vertex {})	GPU VBD 触发了接触或弯曲奇异哨兵值；状态未更改（顶点 {}）

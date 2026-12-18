@@ -5105,6 +5105,9 @@ pub(super) fn chinese(text: &str) -> Option<&'static str> {
         "Texture (this piece only)" => "贴图（仅此裁片）",
         "Repeat and turn apply only to the selected piece" => "重复和旋转仅应用于所选裁片",
         "1 stored seam of archived pieces was removed" => "已移除已归档裁片的 1 条已保存缝线",
+        "Non-finite VBD local energy, gradient, or Hessian; state unchanged" => {
+            "VBD 局部能量、梯度或海森矩阵为非有限值；状态未更改"
+        }
         "+ Add layer" => "+ 添加缝合层",
         _ => return None,
     })
@@ -5302,6 +5305,14 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
     (
         "OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement",
         "{} 在 ({}, {}) cm 处出现 OGC 退化三角面；该步已拒绝，请撤销或重置排布",
+    ),
+    (
+        "Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged (vertex {})",
+        "GPU VBD 局部能量、梯度或海森矩阵为非有限值；状态未更改（顶点 {}）",
+    ),
+    (
+        "GPU VBD hit singular contact/bending sentinel; state unchanged (vertex {})",
+        "GPU VBD 触发了接触或弯曲奇异哨兵值；状态未更改（顶点 {}）",
     ),
 ];
 

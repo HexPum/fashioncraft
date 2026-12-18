@@ -1066,6 +1066,14 @@ const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "Cara degenerada OGC en {} en ({}, {}) cm; paso rechazado — deshaz o restablece la colocación",
     ),
     (
+        "Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged (vertex {})",
+        "Energía local, gradiente o matriz hessiana GPU VBD no finitos; el estado no ha cambiado (vértice {})",
+    ),
+    (
+        "GPU VBD hit singular contact/bending sentinel; state unchanged (vertex {})",
+        "GPU VBD alcanzó un valor centinela singular de contacto o flexión; el estado no ha cambiado (vértice {})",
+    ),
+    (
         "All {} seams match within 1 mm",
         "Las {} costuras coinciden dentro de 1 mm",
     ),
@@ -6491,6 +6499,9 @@ fn ux_spanish(text: &str) -> Option<&'static str> {
         "OGC trust-region invariant failed" => "Falló el invariante de región de confianza OGC",
         "OGC degenerate face; step rejected" => "Cara degenerada OGC; paso rechazado",
         "OGC degenerate initial face" => "Cara inicial degenerada OGC",
+        "Non-finite VBD local energy, gradient, or Hessian; state unchanged" => {
+            "Energía local, gradiente o matriz hessiana VBD no finitos; el estado no ha cambiado"
+        }
         "shoulder-right" => "hombro derecho",
         "shoulder-left" => "hombro izquierdo",
         "side-right" => "costado derecho",
@@ -7907,5 +7918,64 @@ mod tests {
             zh.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
             "Chinese status lacks CJK characters: {zh:?}"
         );
+    }
+
+    #[test]
+    fn l1_cloth_safety_refusal_strings_translate_in_en_es_zh() {
+        let cases = [
+            "Non-finite VBD local energy, gradient, or Hessian; state unchanged",
+            "Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged (vertex 0)",
+            "Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged (vertex 17)",
+            "GPU VBD hit singular contact/bending sentinel; state unchanged (vertex 0)",
+            "GPU VBD hit singular contact/bending sentinel; state unchanged (vertex 17)",
+        ];
+        for en in cases {
+            assert_eq!(status(Language::English, en).as_ref(), en);
+            let es = status(Language::Spanish, en);
+            let zh = status(Language::Chinese, en);
+            assert!(
+                !es.is_empty() && es.as_ref() != en && !es.contains("vertex "),
+                "Spanish refusal fallback or unlocalized vertex label for {en:?} -> {es:?}"
+            );
+            assert!(
+                !zh.is_empty()
+                    && zh.as_ref() != en
+                    && zh != es
+                    && !zh.contains("vertex ")
+                    && zh.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+                "Chinese refusal fallback or unlocalized vertex label for {en:?} -> {zh:?}"
+            );
+            if let Some(idx) = en
+                .strip_suffix(')')
+                .and_then(|s| s.rsplit_once("(vertex "))
+                .map(|(_, n)| n)
+            {
+                assert!(
+                    es.contains(&format!("(vértice {idx})")),
+                    "Spanish missing vertex index {idx}: {es:?}"
+                );
+                assert!(
+                    zh.contains(&format!("（顶点 {idx}）")),
+                    "Chinese missing vertex index {idx}: {zh:?}"
+                );
+            }
+
+            // Also verify recursive archived-seam notice suffix peel preserves both translations.
+            let with_notice = format!("{en} · 1 stored seam of archived pieces was removed");
+            assert_eq!(
+                status(Language::English, &with_notice).as_ref(),
+                with_notice
+            );
+            let es_n = status(Language::Spanish, &with_notice);
+            let zh_n = status(Language::Chinese, &with_notice);
+            assert!(
+                es_n.starts_with(es.as_ref()) && !es_n.contains("stored seam"),
+                "Spanish suffix peel failed for {with_notice:?} -> {es_n:?}"
+            );
+            assert!(
+                zh_n.starts_with(zh.as_ref()) && !zh_n.contains("stored seam"),
+                "Chinese suffix peel failed for {with_notice:?} -> {zh_n:?}"
+            );
+        }
     }
 }
