@@ -561,6 +561,8 @@ impl Atelier {
                     self.generation += 1;
                     self.pending = false;
                     self.playing = false;
+                    // A template opens as a new, never-simulated project.
+                    self.simulated = None;
                     self.authoring.board.snap_mm = self.prefs.snap_mm;
                     if let Some(poly) = self
                         .project
