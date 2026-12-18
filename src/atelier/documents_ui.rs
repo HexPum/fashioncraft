@@ -816,6 +816,9 @@ impl Atelier {
         self.generation += 1;
         self.pending = false;
         self.playing = false;
+        // The last simulation belonged to the previous document: without this, the new one
+        // reads as "Pattern edited" although nothing in it changed.
+        self.simulated = None;
         self.metrics = None;
         self.simulation_error = None;
         self.grab = None;
@@ -904,6 +907,8 @@ impl Atelier {
     /// history and nothing to save yet.
     pub(super) fn begin_new_document(&mut self) {
         self.remove_recovery();
+        // A new document has never been simulated, so it does not read as "Pattern edited".
+        self.simulated = None;
         self.authoring.reset_for_new_document();
         self.document.path = None;
         self.document.dirty = false;
