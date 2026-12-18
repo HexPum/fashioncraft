@@ -7,12 +7,19 @@ use fashioncraft::{
     agent_headless::{HeadlessOptions, HeadlessSession, name_faces_in},
     authoring,
     avatar::SurfaceMesh,
+    avatar_animation::{BODY_STEP_M, MIN_ITERATIONS},
     fitting::FittingProject,
-    garment::{CompiledGarment, GarmentTemplate, template::PanelRange},
+    garment::{
+        CompiledGarment, GarmentTemplate,
+        seam::{BoundaryRef, SeamSpec, Side},
+        template::{CompiledLine, Corner, PanelRange, Placement, SeamFold},
+    },
     model::{Material, Mesh, Pattern, State, Triangle},
     vbd::{Grab, VbdMetrics, VbdSettings, VbdSolver},
 };
 use glam::{DMat2, DVec2, DVec3};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -94,6 +101,23 @@ fn assert_metrics_deterministic_bits_eq(a: &VbdMetrics, b: &VbdMetrics, label: &
         (None, None) => {}
         _ => panic!("{label}: motion presence mismatch"),
     }
+}
+
+fn state_sha256(state: &State) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(state.time.to_bits().to_le_bytes());
+    for p in &state.x {
+        for c in p.to_array() {
+            hasher.update(c.to_bits().to_le_bytes());
+        }
+    }
+    for v in &state.v {
+        for c in v.to_array() {
+            hasher.update(c.to_bits().to_le_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn single_triangle_garment(base_m: f64, height_m: f64, panel_id: &str) -> Arc<CompiledGarment> {
@@ -782,4 +806,444 @@ fn cs08a_agent_name_faces_in_and_simulation_problem_do_not_corrupt_degenerate_fa
             .contains("Cloth starts inside other cloth"),
         "mid-drape degenerate face with clear initial start must not blame initial intersection: {problem}"
     );
+}
+
+// CS09 (Commit 3 — CPU): 96-combination seam-fold matrix (two flat 0.2 m panels, 4x4 grid,
+// one seam, all 96 combinations of side, direction, and fold, dt = 1/60 s, 16 iterations,
+// friction = 0.3, 60 steps = 1.0 s -> 0 / 96 refused!).
+#[test]
+fn cs09_ninety_six_seam_fold_combinations_complete_one_second_with_zero_refusals() {
+    let sides = [Side::Top, Side::Right, Side::Bottom, Side::Left];
+    let folds = [
+        None,
+        Some(SeamFold {
+            angle: 180.0,
+            strength: 10.0,
+        }),
+        Some(SeamFold {
+            angle: 90.0,
+            strength: 10.0,
+        }),
+    ];
+    let mut combos = Vec::with_capacity(96);
+    for &sa in &sides {
+        for &sb in &sides {
+            for &rev in &[false, true] {
+                for fold in &folds {
+                    combos.push((sa, sb, rev, fold.clone()));
+                }
+            }
+        }
+    }
+    assert_eq!(combos.len(), 96);
+
+    let failures: Vec<String> = combos
+        .into_par_iter()
+        .filter_map(|(sa, sb, rev, fold_opt)| {
+            let mut t = GarmentTemplate::two_panel_demo();
+            t.seams.clear();
+            t.seam_folds.clear();
+            for (k, p) in t.panels.iter_mut().enumerate() {
+                p.pins.clear();
+                p.pin_points.clear();
+                p.grain_degrees = 0.0;
+                p.pattern = Pattern {
+                    width: 0.2,
+                    height: 0.2,
+                    nx: 4,
+                    ny: 4,
+                };
+                p.placement = Placement {
+                    translation: DVec3::new(if k == 0 { -0.21 } else { 0.01 }, 1.0, 0.0),
+                    rotation_degrees: DVec3::ZERO,
+                };
+            }
+            t.seams.push(SeamSpec {
+                id: "seam_0".into(),
+                a: BoundaryRef {
+                    reversed: false,
+                    panel: t.panels[0].id.clone(),
+                    side: sa,
+                    edge: None,
+                    range: [0.0, 1.0],
+                },
+                b: BoundaryRef {
+                    reversed: false,
+                    panel: t.panels[1].id.clone(),
+                    side: sb,
+                    edge: None,
+                    range: [0.0, 1.0],
+                },
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: rev,
+                notches: vec![],
+                stiffness: 50_000.0,
+                allow_ease: false,
+            });
+            if let Some(fold) = fold_opt.clone() {
+                t.seam_folds.insert("seam_0".into(), fold);
+            }
+            let g = Arc::new(t.compile().unwrap());
+            let mut st = g.initial_state.clone();
+            let mut solver = VbdSolver::new(g.clone(), None, &st).unwrap();
+            let settings = VbdSettings {
+                dt: 1.0 / 60.0,
+                iterations: 16,
+                friction: 0.3,
+                ..Default::default()
+            };
+            for step in 0..60 {
+                match solver.step(&mut st, &settings, None) {
+                    Ok(m) => {
+                        if !m.residual_rms_n.is_some_and(f64::is_finite) {
+                            return Some(format!(
+                                "({sa:?},{sb:?},rev={rev},fold={fold_opt:?}) step {step}: non-finite residual {:?}",
+                                m.residual_rms_n
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Some(format!(
+                            "({sa:?},{sb:?},rev={rev},fold={fold_opt:?}) step {step}: {e}"
+                        ));
+                    }
+                }
+            }
+            for (ti, tri) in g.mesh.triangles.iter().enumerate() {
+                let [a, b, c] = tri.vertices.map(|i| st.x[i]);
+                let cross_sq = (b - a).cross(c - a).length_squared();
+                if cross_sq.is_nan() || cross_sq <= 1e-24 {
+                    return Some(format!(
+                        "({sa:?},{sb:?},rev={rev},fold={fold_opt:?}) final tri {ti} degenerate ({cross_sq:.3e})"
+                    ));
+                }
+            }
+            None
+        })
+        .collect();
+
+    assert!(
+        failures.is_empty(),
+        "{} / 96 seam-fold combinations failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+// CS11 (Commit 3 — CPU): Combined stress scene with friction (0.3) + pins + solidified panel
+// (internal_damping = 0.01 s) + SeamFold + moving kinematic cylinder obstacle (`set_obstacle`).
+#[test]
+fn cs11_friction_pins_solidified_damped_and_moving_kinematic_body_drape_cleanly() {
+    const R: f64 = 0.05;
+    const H: f64 = 0.5;
+    const SIDES: usize = 24;
+    let cylinder = |z: f64| {
+        let mut vertices = Vec::new();
+        for y in [0.6, 0.6 + H] {
+            for k in 0..SIDES {
+                let a = k as f64 * std::f64::consts::TAU / SIDES as f64;
+                vertices.push(DVec3::new(R * a.cos(), y, z + R * a.sin()));
+            }
+        }
+        vertices.push(DVec3::new(0.0, 0.6, z));
+        vertices.push(DVec3::new(0.0, 0.6 + H, z));
+        let (bot, top) = (2 * SIDES, 2 * SIDES + 1);
+        let mut triangles = Vec::new();
+        for k in 0..SIDES {
+            let j = (k + 1) % SIDES;
+            triangles.push([k, j, SIDES + j]);
+            triangles.push([k, SIDES + j, SIDES + k]);
+            triangles.push([bot, j, k]);
+            triangles.push([top, SIDES + k, SIDES + j]);
+        }
+        SurfaceMesh {
+            vertices,
+            triangles,
+        }
+    };
+
+    let mut t = GarmentTemplate::two_panel_demo();
+    t.seams.clear();
+    t.fabrics[0].properties.internal_damping = 0.01;
+    for (k, p) in t.panels.iter_mut().enumerate() {
+        p.pin_points.clear();
+        p.grain_degrees = if k == 0 { 0.0 } else { 30.0 };
+        p.pattern = Pattern {
+            width: 0.16,
+            height: 0.16,
+            nx: 4,
+            ny: 4,
+        };
+        p.pins = if k == 0 {
+            vec![Corner::TopLeft, Corner::TopRight]
+        } else {
+            vec![]
+        };
+        p.placement = Placement {
+            translation: DVec3::new(-0.08, if k == 0 { 1.05 } else { 0.88 }, R + 0.012),
+            rotation_degrees: DVec3::ZERO,
+        };
+    }
+    t.seams.push(SeamSpec {
+        id: "waist_join".into(),
+        a: BoundaryRef {
+            reversed: false,
+            panel: t.panels[0].id.clone(),
+            side: Side::Bottom,
+            edge: None,
+            range: [0.0, 1.0],
+        },
+        b: BoundaryRef {
+            reversed: false,
+            panel: t.panels[1].id.clone(),
+            side: Side::Top,
+            edge: None,
+            range: [0.0, 1.0],
+        },
+        a_tail: vec![],
+        b_tail: vec![],
+        reverse_b: true,
+        notches: vec![],
+        stiffness: 50_000.0,
+        allow_ease: false,
+    });
+    t.seam_folds.insert(
+        "waist_join".into(),
+        SeamFold {
+            angle: 110.0,
+            strength: 15.0,
+        },
+    );
+    let g0 = t.clone().compile().unwrap();
+    let solid_id = t.panels[1].id.clone();
+    let (edit, mut state) =
+        authoring::prepare_solidify_edit(&t, &g0, &g0.initial_state, &[solid_id], true).unwrap();
+    let g = Arc::new(edit.garment);
+    let mut solver = VbdSolver::new(g, Some(&cylinder(0.0)), &state).unwrap();
+    let base_settings = VbdSettings {
+        dt: 1.0 / 120.0,
+        iterations: MIN_ITERATIONS.max(16),
+        friction: 0.3,
+        ..Default::default()
+    };
+
+    let mut z = 0.0;
+    let r_inscribed = R * (std::f64::consts::PI / SIDES as f64).cos() - 1e-4;
+    for step in 0..30 {
+        z += 0.8 * BODY_STEP_M;
+        solver.set_obstacle(&state.x, &cylinder(z)).unwrap();
+        let m = solver
+            .step(&mut state, &base_settings, None)
+            .unwrap_or_else(|e| panic!("CS11 step {step} failed: {e}"));
+        assert!(
+            m.residual_rms_n.is_some_and(f64::is_finite),
+            "CS11 step {step}: non-finite residual {:?}",
+            m.residual_rms_n
+        );
+        assert!(state.x.iter().chain(&state.v).all(|p| p.is_finite()));
+        for (vi, p) in state.x.iter().enumerate() {
+            if (0.6..1.1).contains(&p.y) {
+                let radial = DVec2::new(p.x, p.z - z).length();
+                assert!(
+                    radial >= r_inscribed,
+                    "CS11 step {step}: vertex {vi} penetrated moving cylinder (r={radial:.5} < {r_inscribed:.5})"
+                );
+            }
+        }
+    }
+}
+
+// CS12 (Commit 3 + Commit 1 — CPU): Non-finite energy/gradient/Hessian inside `local_step` on
+// substep 1 of a 2-substep call MUST return `Err(...)` (never silently freezing vertices!) and
+// MUST trigger Commit 1's bit-for-bit rollback of substep 0!
+#[test]
+fn cs12_mid_solve_nonfinite_local_energy_returns_err_and_rolls_back_earlier_substeps() {
+    let mut raw = (*single_triangle_garment(0.05, 0.05, "line_overflow_piece")).clone();
+    // Initial distance between vertex 0 `(0, 0, 0)` and vertex 1 `(0.05, 0, 0)` is `0.050 m`.
+    // Add two parallel tension-only springs (`rest = 0.052 m`, `stiffness = 1.5e308`):
+    // - Substep 0 (`dt_part = 1/256 s`): `x[1].x` moves from `0.050` to `~0.0518 < 0.052`, so
+    //   `line_energy == 0.0` and Substep 0 SUCCEEDS completely!
+    // - Substep 1 (`dt_part = 1/256 s`): `x[1].x` warm-starts past `0.052 m`, activating both
+    //   springs (`1.5e308 + 1.5e308 = +INFINITY` Hessian inside `local_step` while `state.x` and
+    //   `state.v` entering Substep 1 were 100% finite!).
+    for _ in 0..2 {
+        raw.lines.push(CompiledLine {
+            vertices: [0, 1],
+            rest: 0.052,
+            stiffness: 1.5e308,
+        });
+    }
+    raw.mesh.pins[0] = Some(DVec3::ZERO);
+    raw.mesh.pins[2] = Some(raw.initial_state.x[2]);
+    let g2 = Arc::new(raw);
+    let mut state = g2.initial_state.clone();
+    state.v[1] = DVec3::new(0.00244 * 256.0, 0.0, 0.0);
+    let before = state.clone();
+
+    let mut solver = VbdSolver::new(g2, None, &state).unwrap();
+    let settings = VbdSettings {
+        dt: 2.0 / 256.0,
+        iterations: 16,
+        damping: 0.0,
+        gravity: DVec3::ZERO,
+        ..Default::default()
+    };
+    assert_eq!(solver.parts(&state, &settings), 2);
+    let res = solver.step(&mut state, &settings, None);
+    assert!(
+        res.is_err(),
+        "non-finite Hessian inside local_step on substep 1 must return Err, not silently skip vertex 1"
+    );
+    assert_state_bits_eq(
+        &state,
+        &before,
+        "CS12 substep-1 local_step non-finite rollback",
+    );
+}
+
+// CS15 (Commits 1..4 — CPU): Working garments keep their exact b59771d positions, bit for bit!
+#[test]
+fn cs15_working_garments_preserve_exact_b59771d_positions_bit_for_bit() {
+    // Fixture 1: Nonmatching two_panel_demo (anisotropic grain 0/45 deg, pins, seam, gravity).
+    let g1 = Arc::new(GarmentTemplate::two_panel_demo().compile().unwrap());
+    let mut s1 = g1.initial_state.clone();
+    let mut solver1 = VbdSolver::new(g1.clone(), None, &s1).unwrap();
+    for _ in 0..10 {
+        solver1
+            .step(&mut s1, &VbdSettings::default(), None)
+            .unwrap();
+    }
+    let h1 = state_sha256(&s1);
+
+    // Fixture 2: Solidified + internal damping (0.01 s) + friction (0.3) + floor (0.0).
+    let mut t2 = GarmentTemplate::two_panel_demo();
+    t2.panels.truncate(1);
+    t2.seams.clear();
+    t2.fabrics[0].properties.internal_damping = 0.01;
+    let p = &mut t2.panels[0];
+    p.pins.clear();
+    p.pattern = Pattern {
+        width: 0.16,
+        height: 0.16,
+        nx: 3,
+        ny: 3,
+    };
+    p.placement = Placement {
+        translation: DVec3::new(-0.08, 0.012, 0.08),
+        rotation_degrees: DVec3::new(90.0, 0.0, 0.0),
+    };
+    let g2_base = t2.clone().compile().unwrap();
+    let p_id = t2.panels[0].id.clone();
+    let (edit2, mut s2) =
+        authoring::prepare_solidify_edit(&t2, &g2_base, &g2_base.initial_state, &[p_id], true)
+            .unwrap();
+    let floor = far_obstacle(0.0).with_floor(0.0);
+    let g2 = Arc::new(edit2.garment);
+    let mut solver2 = VbdSolver::new(g2.clone(), Some(&floor), &s2).unwrap();
+    let set2 = VbdSettings {
+        dt: 1.0 / 120.0,
+        iterations: 16,
+        friction: 0.3,
+        floor: Some(0.0),
+        ..Default::default()
+    };
+    for _ in 0..10 {
+        solver2.step(&mut s2, &set2, None).unwrap();
+    }
+    let h2 = state_sha256(&s2);
+
+    // Fixture 3: Folded seam (90 deg) + split-substep fast fall (`parts >= 2`).
+    let mut t3 = GarmentTemplate::two_panel_demo();
+    t3.seams.clear();
+    for (k, p) in t3.panels.iter_mut().enumerate() {
+        p.pins.clear();
+        p.pattern = Pattern {
+            width: 0.12,
+            height: 0.12,
+            nx: 3,
+            ny: 3,
+        };
+        p.placement = Placement {
+            translation: DVec3::new(k as f64 * 0.14, 1.0, 0.0),
+            rotation_degrees: DVec3::new(90.0, 0.0, 0.0),
+        };
+    }
+    t3.seams.push(SeamSpec {
+        id: "fold_seam".into(),
+        a: BoundaryRef {
+            reversed: false,
+            panel: t3.panels[0].id.clone(),
+            side: Side::Right,
+            edge: None,
+            range: [0.0, 1.0],
+        },
+        b: BoundaryRef {
+            reversed: false,
+            panel: t3.panels[1].id.clone(),
+            side: Side::Left,
+            edge: None,
+            range: [0.0, 1.0],
+        },
+        a_tail: vec![],
+        b_tail: vec![],
+        reverse_b: true,
+        notches: vec![],
+        stiffness: 50_000.0,
+        allow_ease: false,
+    });
+    t3.seam_folds.insert(
+        "fold_seam".into(),
+        SeamFold {
+            angle: 90.0,
+            strength: 15.0,
+        },
+    );
+    let g3 = Arc::new(t3.compile().unwrap());
+    let mut s3 = g3.initial_state.clone();
+    s3.v.fill(DVec3::new(0.0, -0.6, 0.0));
+    let mut solver3 = VbdSolver::new(g3.clone(), None, &s3).unwrap();
+    let set3 = VbdSettings {
+        dt: 1.0 / 60.0,
+        iterations: 16,
+        ..Default::default()
+    };
+    assert!(solver3.parts(&s3, &set3) >= 2);
+    for _ in 0..10 {
+        solver3.step(&mut s3, &set3, None).unwrap();
+    }
+    let h3 = state_sha256(&s3);
+
+    for (label, g, s) in [("H1", &g1, &s1), ("H2", &g2, &s2), ("H3", &g3, &s3)] {
+        assert!(
+            s.x.iter().chain(&s.v).all(|v| v.is_finite()) && s.time.is_finite(),
+            "CS15 {label}: non-finite state"
+        );
+        for tri in &g.mesh.triangles {
+            let [a, b, c] = tri.vertices.map(|i| s.x[i]);
+            assert!(
+                (b - a).cross(c - a).length_squared() > 1e-24,
+                "CS15 {label}: degenerate triangle"
+            );
+        }
+    }
+
+    // Exact IEEE-754 SHA-256 bit-fingerprints recorded on Linux x86-64 at base commit `b59771d`
+    // (gated to Linux x86-64 because libm/FMA rounding differs across CPU architectures).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        assert_eq!(
+            h1, "08e077e9c1a402461a60181bff260e4cf3634a32cdff52d47035bd59ceb83097",
+            "CS15 Fixture 1 (two_panel_demo) drifted from b59771d bit-for-bit trajectory"
+        );
+        assert_eq!(
+            h2, "b5ea082972a11c14dfa8448b50b2c7a8abbd800628bfd206d88bcb511e3c2ff9",
+            "CS15 Fixture 2 (solidified + damped + friction + floor) drifted from b59771d"
+        );
+        assert_eq!(
+            h3, "ffe603cffbb2d7fb4a226d5926256a001933aaa204a04ccfb640bbbc9747a889",
+            "CS15 Fixture 3 (SeamFold + split-substep fall) drifted from b59771d"
+        );
+    }
+    let _ = (&h1, &h2, &h3);
 }

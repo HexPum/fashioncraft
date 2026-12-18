@@ -987,7 +987,7 @@ impl VbdSolver {
         for (ti, tri) in self.garment.mesh.triangles.iter().enumerate() {
             let [a, b, c] = tri.vertices.map(|i| new_x[i]);
             let cross_sq = (b - a).cross(c - a).length_squared();
-            if !(cross_sq > crate::ogc::MIN_INITIAL_FACE_CROSS_SQ) {
+            if cross_sq.is_nan() || cross_sq <= crate::ogc::MIN_INITIAL_FACE_CROSS_SQ {
                 return Err(self.degenerate_face_error(ti));
             }
         }
@@ -1189,10 +1189,9 @@ impl VbdSolver {
             for color in &colors {
                 let updates: Vec<_> = color
                     .par_iter()
-                    .map(|v| {
-                        let v = *v;
+                    .map(|&v| -> Result<_, String> {
                         if self.garment.mesh.pins[v].is_some() {
-                            return (v, x[v], false, 0.0);
+                            return Ok((v, x[v], false, 0.0));
                         }
                         let (accepted, truncated, residual) = self.local_step(
                             v,
@@ -1201,10 +1200,10 @@ impl VbdSolver {
                             settings,
                             grab,
                             (target[v], inertia[v]),
-                        );
-                        (v, accepted, truncated, residual)
+                        )?;
+                        Ok((v, accepted, truncated, residual))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()?;
                 for (v, p, c, r) in updates {
                     x[v] = p;
                     clipped += usize::from(c);

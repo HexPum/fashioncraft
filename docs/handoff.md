@@ -1,5 +1,23 @@
 # Repository handoff
 
+## v0.2.9 Piece 2: cloth safety (atomic refused-step rollback, pre-commit guards, and `local_step` fallback) (`t3/v029-cloth-safety`) — 18 December 2026
+
+Hardens CPU and GPU VBD step refusal and local-solve recovery on `t3/v029-cloth-safety` from `b59771d` while keeping working garments bit-for-bit identical (no barrier change, flip guard, Chebyshev acceleration, or relative face limit):
+
+- **Atomic rollback on refused steps (`src/vbd.rs`, `src/gpu_vbd.rs`, `src/ogc/world.rs`, `src/ogc/mod.rs`):**
+  - Added one shared `StepRollback` snapshot/restore helper used by both `VbdSolver::step` and `GpuVbd::step`. Any refused step — including failures on a later substep of a split step or before OGC detection — restores `State` (`x`, `v`, `time`), `Prediction`, `MotionMonitor`, `friction`, `external`, `damping_shift`, `solid_target`, `solid_rotation` (preventing collinear `NaN` rotation poisoning on solidified damped panels), `contact_refresh_audit` / `contact_refresh_capture`, and `OgcWorld` broad-phase `candidates` (held in `Arc` for O(1) snapshotting), `cloth_radius`, and `fixed_moved` (`OgcWorld::take_fixed_moved()`).
+  - On `GpuVbd::step` refusal, `*self.prepared.borrow_mut()` is also cleared so a retry with the same `Arc<CompiledGarment>` always re-uploads static rest terms to resident GPU buffers.
+- **Shared pre-commit finite and degenerate-face guard with localized diagnostics (`src/vbd.rs`, `src/gpu_vbd.rs`, `src/atelier/i18n.rs`, `scripts/zh_cn/zh/v029_cloth_safety.tsv`, `src/atelier/chinese.rs`, `src/agent_headless.rs`, `src/atelier/agent_base_tools.rs`):**
+  - Added `VbdSolver::validate_pre_commit`, called on both CPU and GPU (on read-back `f64` positions) before writing `State`. It rejects non-finite positions, derived velocities `(new_x - state.x) / dt`, or `state.time + dt`, and rejects any triangle with `|(x1 - x0) × (x2 - x0)|² <= 1e-24` before commit.
+  - Degenerate-face refusals name the offending piece and 2D rest centroid in centimetres and advise undoing or resetting the arrangement (`"OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement"`), with full English, Spanish, and Simplified Chinese status template localization.
+  - Restricted `name_faces_in` in both `src/agent_headless.rs` and `src/atelier/agent_base_tools.rs` to messages containing `"between faces "` so coordinate digits in non-intersection diagnostics are never rewritten as touching face IDs.
+- **CPU `local_step` fallback and non-finite error propagation (`src/vbd/local_step.rs`, `src/vbd.rs`, `src/gpu_vbd.rs`):**
+  - `local_step` (and desktop `refine_precision_vertices`) now checks raw `(x[v], target, inertia, energy, gradient, Hessian)` finiteness before Gershgorin shifting and returns `Err` instead of silently skipping vertices when any local input or derivative is non-finite.
+  - When all inputs and derivatives are finite, `local_step` still computes `-(h.inverse() * g)` identically whenever finite (preserving bit-for-bit trajectories on working garments) and falls back to `solve_spd(h, -g)` and then `-g / trace(h)` (or `DVec3::ZERO` if singular/zero-trace) when `h.inverse()` overflows or hits a zero pivot, eliminating degenerate-face refusals across the 96-combination flat seam-fold matrix (`37/96 -> 0/96` refused).
+- **Known limits:**
+  - The pre-commit face threshold stays at the fixed `1e-24 m⁴` squared cross-product norm (`area = 5e-13 m²`); no relative face limit, flip guard, barrier modification, or Chebyshev acceleration is enabled.
+  - Extremely acute folded seams can still crush a triangle below `1e-24 m⁴` on CPU; such steps are now refused before commit with the piece and location named and the prior state preserved bit-for-bit.
+
 ## v0.2.9 Track A + Track B join and correction round (`t3/v029-joined`) — 17 December 2026
 
 Joined Track A (`t3/v029-trackA-fix` at `02df0a4`) and Track B (`t3/v029-crossing-lines` at `2732e37`) via a true 2-parent merge (`3509004`), added join parity/hostile coverage (`7c3fb2b`, `09cb749`), and closed all review findings (`B-1`, `B-2`, `L-1`) from `review-v029-joined-carbon.md` without rebasing or moving either source branch, while keeping `src/garment/curves.rs` unchanged (`0` diff lines from merge-base `cba3e23`) and `0` new non-test `.unwrap()`/`.expect()`/`panic!()`/`catch_unwind`:

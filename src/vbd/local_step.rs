@@ -74,7 +74,7 @@ impl VbdSolver {
         settings: &VbdSettings,
         grab: Option<&Grab>,
         (target, inertia): (DVec3, f64),
-    ) -> (DVec3, bool, f64) {
+    ) -> Result<(DVec3, bool, f64), String> {
         let jet = self.local(
             v,
             std::array::from_fn(|k| Jet::<3>::variable(x[v][k], k)),
@@ -87,6 +87,19 @@ impl VbdSolver {
         let mut h =
             DMat3::from_cols_array(&std::array::from_fn::<_, 9, _>(|i| jet.h[i % 3][i / 3]))
                 + DMat3::IDENTITY * inertia;
+        let old = jet.v + 0.5 * inertia * (x[v] - target).length_squared();
+        if !x[v].is_finite()
+            || !target.is_finite()
+            || !inertia.is_finite()
+            || !jet.v.is_finite()
+            || !old.is_finite()
+            || !g.is_finite()
+            || !h.is_finite()
+        {
+            return Err(
+                "Non-finite VBD local energy, gradient, or Hessian; state unchanged".into(),
+            );
+        }
         let unshifted = if self.local_probe.unshifted_spd {
             solve_spd(h, -g)
         } else {
@@ -104,10 +117,35 @@ impl VbdSolver {
             .fold(f64::INFINITY, f64::min);
         // Gershgorin SPD shift changes the local search direction, not the energy.
         if lower < 1e-8 {
-            h += DMat3::IDENTITY * (1e-8 - lower + 0.01 * inertia);
+            let shifted = h + DMat3::IDENTITY * (1e-8 - lower + 0.01 * inertia);
+            if shifted.is_finite() {
+                h = shifted;
+            }
         }
-        let delta = unshifted.unwrap_or_else(|| -(h.inverse() * g));
-        let old = jet.v + 0.5 * inertia * (x[v] - target).length_squared();
+        let delta = unshifted.unwrap_or_else(|| {
+            let dx = -(h.inverse() * g);
+            // `DMat3::inverse` can silently return zero when `det(h)` overflows to `±Inf` while
+            // cofactors stay finite (`1e103 <= ||h|| <= 1e154`); detect that case too.
+            if dx.is_finite()
+                && (dx != DVec3::ZERO || g == DVec3::ZERO || h.determinant().is_finite())
+            {
+                dx
+            } else {
+                solve_spd(h, -g).unwrap_or_else(|| {
+                    let trace = h.x_axis.x + h.y_axis.y + h.z_axis.z;
+                    if trace.is_finite() && trace > 0.0 {
+                        let fallback = -g / trace;
+                        if fallback.is_finite() {
+                            fallback
+                        } else {
+                            DVec3::ZERO
+                        }
+                    } else {
+                        DVec3::ZERO
+                    }
+                })
+            }
+        });
         let mut truncated = false;
         for attempt in 0..self.local_probe.backtracks {
             let candidate = x[v] + delta * 0.5_f64.powi(attempt as i32);
@@ -116,10 +154,10 @@ impl VbdSolver {
             let e = self.local(v, candidate.to_array(), x, contacts, settings, grab)
                 + 0.5 * inertia * (candidate - target).length_squared();
             if candidate.is_finite() && e.is_finite() && e <= old + 1e-14 {
-                return (candidate, truncated, g.length_squared());
+                return Ok((candidate, truncated, g.length_squared()));
             }
         }
-        (x[v], truncated, g.length_squared())
+        Ok((x[v], truncated, g.length_squared()))
     }
 
     /// Dependency-ordered local minimizations of the SAME implicit objective,
@@ -134,30 +172,32 @@ impl VbdSolver {
         settings: &VbdSettings,
         grab: Option<&Grab>,
         vertices: &[usize],
-    ) {
+    ) -> Result<(), String> {
         let groups = super::coloring::ordered_groups(&self.graph, contacts, grab, vertices);
         // Two sparse sweeps; detection is refreshed normally at the next step.
         for _ in 0..2 {
             for group in &groups {
-                let solve = |&v: &usize| {
+                let solve = |&v: &usize| -> Result<(usize, DVec3), String> {
                     let (target, inertia) = self.inertia_target(settings, state, v);
-                    (
+                    Ok((
                         v,
-                        self.local_step(v, x, contacts, settings, grab, (target, inertia))
+                        self.local_step(v, x, contacts, settings, grab, (target, inertia))?
                             .0,
-                    )
+                    ))
                 };
                 if group.len() == 1 {
-                    let (v, p) = solve(&group[0]);
+                    let (v, p) = solve(&group[0])?;
                     x[v] = p;
                 } else {
-                    let updates: Vec<_> = group.par_iter().map(solve).collect();
+                    let updates: Vec<_> =
+                        group.par_iter().map(solve).collect::<Result<Vec<_>, _>>()?;
                     for (v, p) in updates {
                         x[v] = p;
                     }
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -224,6 +264,7 @@ mod tests {
         let inertia = g.mesh.masses[v] * damp / settings.dt.powi(2);
         let old = solver
             .local_step(v, &x, &contacts, &settings, None, (target, inertia))
+            .unwrap()
             .0;
         assert_eq!(
             old, x[v],
@@ -232,6 +273,7 @@ mod tests {
         solver.set_local_solve_probe(false, 32).unwrap();
         let next = solver
             .local_step(v, &x, &contacts, &settings, None, (target, inertia))
+            .unwrap()
             .0;
         assert!(next.y < x[v].y - 1e-7);
         assert!(next.y > 0.);
@@ -280,17 +322,20 @@ mod tests {
                     let inertia = solver.garment.mesh.masses[v] * damp / (dt * dt);
                     sequential[v] = solver
                         .local_step(v, &sequential, &contacts, &settings, g, (target, inertia))
+                        .unwrap()
                         .0;
                 }
             }
-            solver.refine_precision_vertices(
-                &mut parallel,
-                &state,
-                &contacts,
-                &settings,
-                g,
-                &vertices,
-            );
+            solver
+                .refine_precision_vertices(
+                    &mut parallel,
+                    &state,
+                    &contacts,
+                    &settings,
+                    g,
+                    &vertices,
+                )
+                .unwrap();
             assert_eq!(parallel, sequential);
         }
     }
@@ -324,7 +369,9 @@ mod tests {
         let initial = objective(x[v], &x);
         for _ in 0..4 {
             let before = objective(x[v], &x);
-            let (p, _, _) = solver.local_step(v, &x, &contacts, &settings, None, (target, inertia));
+            let (p, _, _) = solver
+                .local_step(v, &x, &contacts, &settings, None, (target, inertia))
+                .unwrap();
             assert!(p.distance(center) <= contacts.radii[v] + 1e-14);
             assert!(objective(p, &x) <= before + 1e-13);
             x[v] = p;
@@ -332,5 +379,99 @@ mod tests {
         assert!(x[v].distance(center) > 1e-6);
         assert!(objective(x[v], &x) < initial - 1e-6);
         assert_eq!(contacts.centers[v], center);
+    }
+
+    #[test]
+    fn cs10_local_step_fallback_ladder_and_nonfinite_errors() {
+        let mut template = crate::garment::GarmentTemplate::two_panel_demo();
+        template.panels.truncate(1);
+        template.panels[0].pins.clear();
+        template.seams.clear();
+        let mut raw_garment = template.compile().unwrap();
+        let state = raw_garment.initial_state.clone();
+        let garment = Arc::new(raw_garment.clone());
+        let mut solver = VbdSolver::new(garment, None, &state).unwrap();
+        let settings = VbdSettings {
+            gravity: DVec3::ZERO,
+            ..Default::default()
+        };
+        let x = solver.world.positions(&state.x);
+        let contacts = solver
+            .world
+            .detect(&x, settings.contact.radius * 2.0, &settings.contact)
+            .unwrap();
+
+        // 1. Cubic determinant overflow (`inertia = 1e120` -> finite `h`, `g`, `old`, `target`,
+        //    `det(h) = 1e360 = +Inf` so `-(h.inverse() * g)` is `NaN`):
+        //    MUST NOT error — `solve_spd(h, -g)` (`sqrt(1e120) = 1e60`) rescues it cleanly!
+        let v = 0;
+        let target_ok = x[v] + DVec3::new(1e-4, -1e-4, 0.0);
+        let (accepted, _, res2) = solver
+            .local_step(v, &x, &contacts, &settings, None, (target_ok, 1.0e120))
+            .expect("cubic overflow of h.inverse() with finite SPD h must succeed via solve_spd");
+        assert!(accepted.is_finite() && res2.is_finite());
+        assert!(
+            accepted.distance(target_ok) < x[v].distance(target_ok),
+            "solve_spd fallback must make forward progress toward target"
+        );
+
+        // 2. Non-finite target (`target.x = NaN`) or non-finite inertia/gradient/Hessian:
+        //    MUST return `Err(...)`, NEVER silently return `x[v]`!
+        assert!(
+            solver
+                .local_step(
+                    v,
+                    &x,
+                    &contacts,
+                    &settings,
+                    None,
+                    (DVec3::new(f64::NAN, 0.0, 0.0), 100.0)
+                )
+                .is_err(),
+            "non-finite target position must return Err"
+        );
+        assert!(
+            solver
+                .local_step(v, &x, &contacts, &settings, None, (x[v], f64::INFINITY))
+                .is_err(),
+            "non-finite inertia/Hessian must return Err"
+        );
+
+        // 3. Singular / zero-mass / zero-stiffness finite system (`inertia = 0`, ultra-soft):
+        //    A non-finite trial direction alone MUST NOT return `Err` when `(e, g, h, target)` are finite!
+        for m in &mut raw_garment.materials {
+            m.warp = 1e-300;
+            m.weft = 1e-300;
+            m.shear = 1e-300;
+            m.bend_warp = 0.0;
+            m.bend_weft = 0.0;
+        }
+        raw_garment.mesh.masses[0] = 0.0;
+        let zero_solver = VbdSolver::new(Arc::new(raw_garment), None, &state).unwrap();
+        let (p_zero, _, _) = zero_solver
+            .local_step(0, &x, &contacts, &settings, None, (x[0], 0.0))
+            .expect("singular finite system must not return Err");
+        assert!(p_zero.is_finite());
+
+        // 4. Desktop sparse precision path (`refine_precision_vertices`) must also propagate `Err`!
+        #[cfg(feature = "desktop")]
+        {
+            let mut bad_state = state.clone();
+            bad_state.v[v] = DVec3::new(f64::NAN, 0.0, 0.0);
+            let mut work_x = x.clone();
+            assert!(
+                solver
+                    .refine_precision_vertices(
+                        &mut work_x,
+                        &bad_state,
+                        &contacts,
+                        &settings,
+                        None,
+                        &[v],
+                    )
+                    .is_err(),
+                "refine_precision_vertices must propagate local_step non-finite Err to GpuVbd"
+            );
+        }
     }
 }

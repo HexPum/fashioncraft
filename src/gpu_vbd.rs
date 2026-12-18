@@ -743,7 +743,7 @@ impl GpuVbd {
                     settings,
                     grab,
                     &precision,
-                );
+                )?;
                 for &i in &precision {
                     let p = world_x[i];
                     if !contacts.contains(i, p, 1e-12) {
