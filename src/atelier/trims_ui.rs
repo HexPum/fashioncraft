@@ -498,9 +498,12 @@ impl Atelier {
         }) {
             return Err(self.status.clone());
         }
-        self.status = format!(
-            "Point added at the middle of the segment ({:.1} mm from each end)",
-            length * 500.
+        self.status = super::authoring_ui::status_with_archived_notice(
+            format!(
+                "Point added at the middle of the segment ({:.1} mm from each end)",
+                length * 500.
+            ),
+            self.authoring.last_dropped_archived_seams,
         );
         Ok(())
     }

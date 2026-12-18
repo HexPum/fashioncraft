@@ -769,11 +769,13 @@ impl Atelier {
 
     /// Merge the pieces a seam joins into one, as one undo step.
     pub(super) fn merge_along_seam(&mut self, seam: String) -> bool {
-        let ui_lang = self.prefs.language;
         if self.edit(fashioncraft::authoring::Command::MergeAlongSeam { seam }) {
             self.authoring.edge = None;
             self.authoring.selection.seam = None;
-            self.status = i18n::tr(ui_lang, "Pieces merged along the seam").into();
+            self.status = super::authoring_ui::status_with_archived_notice(
+                "Pieces merged along the seam",
+                self.authoring.last_dropped_archived_seams,
+            );
             return true;
         }
         false

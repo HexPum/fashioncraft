@@ -389,11 +389,10 @@ impl Atelier {
                                 hole: index,
                             })
                         {
-                            self.status = i18n::tr(
-                                ui_lang,
+                            self.status = super::authoring_ui::status_with_archived_notice(
                                 "Hole filled · an internal shape keeps its outline",
-                            )
-                            .into();
+                                self.authoring.last_dropped_archived_seams,
+                            );
                         }
                     });
                 }

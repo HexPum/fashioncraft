@@ -164,6 +164,9 @@ pub(super) struct AuthoringUi {
         std::sync::Arc<fashioncraft::garment::CompiledGarment>,
         fashioncraft::model::State,
     )>,
+    /// Number of stored seams of archived pieces removed by the most recently installed edit
+    /// (`0` on undo/redo, failed edits, or edits that dropped no archived seams).
+    pub last_dropped_archived_seams: usize,
 }
 
 impl AuthoringUi {
@@ -1250,13 +1253,13 @@ impl Atelier {
         self.editor_transition().install(edit);
     }
     pub(super) fn edit(&mut self, command: Command) -> bool {
-        let name = command.name();
-        self.edit_named(command, name)
+        let language = self.prefs.language;
+        self.editor_transition().edit(language, command)
     }
     /// [`Self::edit`], named `name` in the history.
     pub(super) fn edit_named(&mut self, command: Command, name: &'static str) -> bool {
-        let applied = authoring::apply(&self.project.template, command);
-        self.install_named(applied, name, &[])
+        let language = self.prefs.language;
+        self.editor_transition().edit_named(language, command, name)
     }
     /// Several edits applied one after another and recorded as one undo step named `name`
     /// (agents' compound changes, such as a pocket cut, stitched and sewn). `names` names the
@@ -1268,141 +1271,16 @@ impl Atelier {
         names: &[(String, String)],
         name: &'static str,
     ) -> bool {
-        let mut edit: Option<authoring::Edit> = None;
-        for command in commands {
-            let base = edit
-                .as_ref()
-                .map_or(&self.project.template, |e| &e.template);
-            match authoring::apply(base, command) {
-                Ok(mut next) => {
-                    if let Some(previous) = &edit {
-                        next.reset_simulation |= previous.reset_simulation;
-                    }
-                    edit = Some(next);
-                }
-                Err(e) => return self.install_named(Err(e), name, names),
-            }
-        }
-        let applied = edit.ok_or_else(|| "Nothing to change".to_owned());
-        self.install_named(applied, name, names)
-    }
-    fn install_named(
-        &mut self,
-        applied: Result<authoring::Edit, String>,
-        name: &'static str,
-        names: &[(String, String)],
-    ) -> bool {
-        match applied {
-            Ok(mut edit) => {
-                for (id, new_name) in names {
-                    if let Some(p) = edit.template.panels.iter_mut().find(|p| &p.id == id) {
-                        p.name = new_name.clone();
-                    }
-                }
-                // Pieces a cut, a copy or a merge made get names of their own and free space
-                // on the board.
-                if names.is_empty() {
-                    fashioncraft::agent_build::name_new_pieces(
-                        &self.project.template,
-                        &mut edit.template,
-                    );
-                }
-                let new: Vec<String> = edit
-                    .template
-                    .panels
-                    .iter()
-                    .filter(|p| !self.project.template.panels.iter().any(|o| o.id == p.id))
-                    .map(|p| p.id.clone())
-                    .collect();
-                fashioncraft::agent_build::spread_on_board(&mut edit.template, &new);
-                // Copies and mirrored copies are named in the interface's language.
-                {
-                    let before: std::collections::BTreeSet<&str> = self
-                        .project
-                        .template
-                        .panels
-                        .iter()
-                        .map(|p| p.id.as_str())
-                        .collect();
-                    for p in edit
-                        .template
-                        .panels
-                        .iter_mut()
-                        .filter(|p| !before.contains(p.id.as_str()))
-                    {
-                        if let Some(local) = i18n::copy_name(self.prefs.language, &p.name) {
-                            p.name = local;
-                        }
-                    }
-                }
-                if edit.reset_simulation
-                    && (!self.project.template.pin_targets.is_empty()
-                        || !self.project.template.frozen_panels.is_empty()
-                        || !edit.template.pin_targets.is_empty()
-                        || !edit.template.frozen_panels.is_empty())
-                    && let Err(error) = super::pins_ui::validate(
-                        &edit,
-                        &edit.state_after(&self.scene.garment, &self.scene.state),
-                        Some(&self.scene.collider.surface),
-                    )
-                {
-                    self.authoring.error = Some(error.clone());
-                    self.status = error;
-                    return false;
-                }
-                self.authoring
-                    .history
-                    .record_named(self.project.template.clone(), name);
-                self.install_edit(edit);
-                true
-            }
-            Err(e) => {
-                self.authoring.error = Some(e.clone());
-                self.status = e;
-                false
-            }
-        }
+        let language = self.prefs.language;
+        self.editor_transition()
+            .edit_sequence(language, commands, names, name)
     }
     pub(super) fn undo_edit(&mut self, redo: bool) {
         self.undo_steps(redo, 1);
     }
     /// Undo (or redo) several edits at once, as picking a step in the history does.
     pub(super) fn undo_steps(&mut self, redo: bool, steps: usize) {
-        self.cancel_preview();
-        self.authoring.board.clear_preview();
-        self.authoring.replace = false;
-        self.authoring.draft.clear();
-        self.authoring.tangents.clear();
-        let previous = self.scene.garment.clone();
-        let state = &self.scene.state;
-        let avatar = &self.scene.collider.surface;
-        let had_holds = !self.project.template.pin_targets.is_empty()
-            || !self.project.template.frozen_panels.is_empty();
-        match self.authoring.history.restore_steps_checked(
-            &self.project.template,
-            redo,
-            steps,
-            |edit| {
-                if edit.reset_simulation
-                    && (had_holds
-                        || !edit.template.pin_targets.is_empty()
-                        || !edit.template.frozen_panels.is_empty())
-                {
-                    super::pins_ui::validate(
-                        edit,
-                        &edit.state_after(&previous, state),
-                        Some(avatar),
-                    )?;
-                }
-                Ok(())
-            },
-        ) {
-            Ok(edit) => {
-                self.install_edit(edit);
-                self.authoring.pre_edit_snapshot = None;
-            }
-            Err(e) => self.status = e,
-        }
+        self.editor_transition().undo_steps(redo, steps);
     }
     /// Undo the most recent history entry and restore the exact pre-edit `(garment, state)`
     /// snapshot when one was captured at the current history depth.
@@ -2484,14 +2362,187 @@ pub(super) struct EditorTransition<'a> {
     pub status: &'a mut String,
     pub dt: f64,
 }
+/// Append the canonical English bottom status-bar notice when `dropped > 0`,
+/// leaving `base` unchanged when `dropped == 0`.
+pub(super) fn status_with_archived_notice(base: impl Into<String>, dropped: usize) -> String {
+    let base = base.into();
+    match dropped {
+        0 => base,
+        1 => format!("{base} · 1 stored seam of archived pieces was removed"),
+        n => format!("{base} · {n} stored seams of archived pieces were removed"),
+    }
+}
+
 impl EditorTransition<'_> {
+    pub(super) fn edit(&mut self, language: i18n::Language, command: Command) -> bool {
+        let name = command.name();
+        self.edit_named(language, command, name)
+    }
+    pub(super) fn edit_named(
+        &mut self,
+        language: i18n::Language,
+        command: Command,
+        name: &'static str,
+    ) -> bool {
+        let applied = authoring::apply(&self.project.template, command);
+        self.install_named(language, applied, name, &[])
+    }
+    pub(super) fn edit_sequence(
+        &mut self,
+        language: i18n::Language,
+        commands: Vec<Command>,
+        names: &[(String, String)],
+        name: &'static str,
+    ) -> bool {
+        let mut edit: Option<authoring::Edit> = None;
+        for command in commands {
+            let base = edit
+                .as_ref()
+                .map_or(&self.project.template, |e| &e.template);
+            match authoring::apply(base, command) {
+                Ok(mut next) => {
+                    if let Some(previous) = &edit {
+                        next.reset_simulation |= previous.reset_simulation;
+                        next.dropped_archived_seams += previous.dropped_archived_seams;
+                    }
+                    edit = Some(next);
+                }
+                Err(e) => return self.install_named(language, Err(e), name, names),
+            }
+        }
+        let applied = edit.ok_or_else(|| "Nothing to change".to_owned());
+        self.install_named(language, applied, name, names)
+    }
+    fn install_named(
+        &mut self,
+        language: i18n::Language,
+        applied: Result<authoring::Edit, String>,
+        name: &'static str,
+        names: &[(String, String)],
+    ) -> bool {
+        match applied {
+            Ok(mut edit) => {
+                for (id, new_name) in names {
+                    if let Some(p) = edit.template.panels.iter_mut().find(|p| &p.id == id) {
+                        p.name = new_name.clone();
+                    }
+                }
+                // Pieces a cut, a copy or a merge made get names of their own and free space
+                // on the board.
+                if names.is_empty() {
+                    fashioncraft::agent_build::name_new_pieces(
+                        &self.project.template,
+                        &mut edit.template,
+                    );
+                }
+                let new: Vec<String> = edit
+                    .template
+                    .panels
+                    .iter()
+                    .filter(|p| !self.project.template.panels.iter().any(|o| o.id == p.id))
+                    .map(|p| p.id.clone())
+                    .collect();
+                fashioncraft::agent_build::spread_on_board(&mut edit.template, &new);
+                // Copies and mirrored copies are named in the interface's language.
+                {
+                    let before: std::collections::BTreeSet<&str> = self
+                        .project
+                        .template
+                        .panels
+                        .iter()
+                        .map(|p| p.id.as_str())
+                        .collect();
+                    for p in edit
+                        .template
+                        .panels
+                        .iter_mut()
+                        .filter(|p| !before.contains(p.id.as_str()))
+                    {
+                        if let Some(local) = i18n::copy_name(language, &p.name) {
+                            p.name = local;
+                        }
+                    }
+                }
+                if edit.reset_simulation
+                    && (!self.project.template.pin_targets.is_empty()
+                        || !self.project.template.frozen_panels.is_empty()
+                        || !edit.template.pin_targets.is_empty()
+                        || !edit.template.frozen_panels.is_empty())
+                    && let Err(error) = super::pins_ui::validate(
+                        &edit,
+                        &edit.state_after(&self.scene.garment, &self.scene.state),
+                        Some(&self.scene.collider.surface),
+                    )
+                {
+                    self.authoring.last_dropped_archived_seams = 0;
+                    self.authoring.error = Some(error.clone());
+                    *self.status = error;
+                    return false;
+                }
+                self.authoring
+                    .history
+                    .record_named(self.project.template.clone(), name);
+                self.install(edit);
+                true
+            }
+            Err(e) => {
+                self.authoring.last_dropped_archived_seams = 0;
+                self.authoring.error = Some(e.clone());
+                *self.status = e;
+                false
+            }
+        }
+    }
+    pub(super) fn undo_steps(&mut self, redo: bool, steps: usize) {
+        self.cancel_preview();
+        self.authoring.board.clear_preview();
+        self.authoring.replace = false;
+        self.authoring.draft.clear();
+        self.authoring.tangents.clear();
+        self.authoring.last_dropped_archived_seams = 0;
+        let previous = self.scene.garment.clone();
+        let state = &self.scene.state;
+        let avatar = &self.scene.collider.surface;
+        let had_holds = !self.project.template.pin_targets.is_empty()
+            || !self.project.template.frozen_panels.is_empty();
+        match self.authoring.history.restore_steps_checked(
+            &self.project.template,
+            redo,
+            steps,
+            |edit| {
+                if edit.reset_simulation
+                    && (had_holds
+                        || !edit.template.pin_targets.is_empty()
+                        || !edit.template.frozen_panels.is_empty())
+                {
+                    super::pins_ui::validate(
+                        edit,
+                        &edit.state_after(&previous, state),
+                        Some(avatar),
+                    )?;
+                }
+                Ok(())
+            },
+        ) {
+            Ok(edit) => {
+                self.install(edit);
+                self.authoring.pre_edit_snapshot = None;
+            }
+            Err(e) => {
+                self.authoring.last_dropped_archived_seams = 0;
+                *self.status = e;
+            }
+        }
+    }
     pub(super) fn install(&mut self, edit: Edit) {
+        let dropped = edit.dropped_archived_seams;
+        self.authoring.last_dropped_archived_seams = dropped;
         if authoring::only_appearance_changed(&self.project.template, &edit.template) {
             self.project.template = edit.template;
             *self.dirty = true;
             self.authoring.fabric_draft = None;
             self.authoring.error = None;
-            *self.status = "Draft metadata updated".into();
+            *self.status = status_with_archived_notice("Draft metadata updated", dropped);
             return;
         }
         self.authoring.dart = None;
@@ -2733,15 +2784,17 @@ impl EditorTransition<'_> {
             self.authoring.board.select_point(id.clone(), index, false);
             self.authoring.anchor = Some((id, index));
         }
-        *self.status = match (edit.reset_simulation, drape) {
-            (true, Some(true)) => "Edit applied · edited pieces keep their 3D shape · ready to simulate",
+        let base = match (edit.reset_simulation, drape) {
+            (true, Some(true)) => {
+                "Edit applied · edited pieces keep their 3D shape · ready to simulate"
+            }
             (true, Some(false)) => {
                 "Edit applied · the edited piece starts flat again: keeping its 3D shape would start inside the avatar or itself"
             }
             (true, None) => "Edit applied · unchanged panels retained · ready to simulate",
             (false, _) => "2D layout changed · 3D state preserved",
-        }
-        .into();
+        };
+        *self.status = status_with_archived_notice(base, dropped);
     }
     pub(super) fn cancel_preview(&mut self) {
         if self.authoring.preview.take().is_some() {
@@ -4579,4 +4632,1268 @@ fn tool_command(tool: Tool, rotate: bool) -> Option<super::commands::CommandId> 
         Tool::Inspect => C::ToolInspect,
         Tool::Graphic => C::ToolGraphic,
     })
+}
+
+#[cfg(test)]
+mod archived_notice_hostile {
+    use super::super::{
+        garment_display,
+        i18n::{self, Language},
+        issue_ui::IssueUi,
+        selection::{
+            DeleteResolution, resolve_delete_for, resolve_menu_delete_for, run_delete_command,
+        },
+        workspace,
+    };
+    use super::*;
+    use fashioncraft::{
+        authoring::{SpreadSide, arrange2d::SegmentEnd},
+        garment::{
+            GarmentTemplate,
+            pins::MaterialPinTarget,
+            seam::{DEFAULT_SEAM_STIFFNESS, SeamSpec, Side},
+            shapes::MirrorAxis,
+            template::Panel,
+        },
+        model::Pattern,
+    };
+
+    const SINGULAR_NOTICE: &str = "1 stored seam of archived pieces was removed";
+
+    fn plural_notice(n: usize) -> String {
+        format!("{n} stored seams of archived pieces were removed")
+    }
+
+    fn v2_rect(id: &str, origin: DVec2, width: f64, height: f64) -> Panel {
+        Panel {
+            id: id.into(),
+            name: id.into(),
+            pattern: Pattern {
+                width,
+                height,
+                nx: 1,
+                ny: 1,
+            },
+            polygon: Some(PolygonPattern {
+                points: vec![
+                    DVec2::new(0.0, 0.0),
+                    DVec2::new(width, 0.0),
+                    DVec2::new(width, height),
+                    DVec2::new(0.0, height),
+                ],
+                edges: vec![
+                    "edge_1".into(),
+                    "edge_2".into(),
+                    "edge_3".into(),
+                    "edge_4".into(),
+                ],
+                subdivisions: 0,
+                meshing: Some(MeshingSettings {
+                    target_edge_m: 0.05,
+                    ..Default::default()
+                }),
+                curves: Default::default(),
+                holes: vec![],
+                lines: vec![],
+                target_lengths: Default::default(),
+                seam_allowances: Default::default(),
+                notches: Default::default(),
+                corner_treatments: Default::default(),
+            }),
+            fabric: "cotton".into(),
+            grain_degrees: 90.0,
+            placement: Placement {
+                translation: DVec3::new(origin.x, 1.2, 0.35 + origin.y * 0.5),
+                ..Default::default()
+            },
+            pins: vec![],
+            pin_points: vec![],
+            cutting: Default::default(),
+            layout_2d: Some(origin),
+            layout_rotation_degrees: 0.0,
+        }
+    }
+
+    fn base_v2_template(mut panels: Vec<Panel>) -> GarmentTemplate {
+        let mut t = GarmentTemplate::two_panel_demo();
+        let fabric = t.fabrics[0].id.clone();
+        for p in &mut panels {
+            p.fabric = fabric.clone();
+        }
+        t.version = 2;
+        t.panels = panels;
+        t.seams.clear();
+        t.mirror_links.clear();
+        t.archive.clear();
+        t.seam_folds.clear();
+        t.seam_zippers.clear();
+        t.seam_tears.clear();
+        t.seam_strengths.clear();
+        t.inactive_seams.clear();
+        t
+    }
+
+    fn edge_ref(panel: &str, edge: &str, range: [f64; 2], reversed: bool) -> BoundaryRef {
+        BoundaryRef {
+            panel: panel.into(),
+            side: Side::Right,
+            edge: Some(edge.into()),
+            range,
+            reversed,
+        }
+    }
+
+    fn plain_seam(id: &str, a: BoundaryRef, b: BoundaryRef, allow_ease: bool) -> SeamSpec {
+        SeamSpec {
+            id: id.into(),
+            a,
+            b,
+            a_tail: vec![],
+            b_tail: vec![],
+            reverse_b: false,
+            notches: vec![],
+            stiffness: DEFAULT_SEAM_STIFFNESS,
+            allow_ease,
+        }
+    }
+
+    struct CpuHarness {
+        _dir: tempfile::TempDir,
+        authoring: AuthoringUi,
+        project: FittingProject,
+        scene: FittingScene,
+        issue: IssueUi,
+        dirty: bool,
+        generation: u64,
+        playing: bool,
+        pending: bool,
+        metrics: Option<VbdMetrics>,
+        grab: Option<Grab>,
+        drag_plane: Option<(DVec3, DVec3)>,
+        simulation_error: Option<String>,
+        status: String,
+    }
+
+    impl CpuHarness {
+        fn new(template: GarmentTemplate) -> Self {
+            Self::with_avatar_obj(template, "v 10 0 -10\nv 11 0 -10\nv 10 1 -10\nf 1 2 3\n")
+        }
+
+        fn with_avatar_obj(template: GarmentTemplate, obj: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let avatar = dir.path().join("avatar.obj");
+            std::fs::write(&avatar, obj).unwrap();
+            let mut project = FittingProject::basic(GarmentKind::Tshirt, 0, avatar);
+            project.template = template;
+            project.state = None;
+            project.mesh_signature = None;
+            let scene = project.compile().unwrap();
+            Self {
+                _dir: dir,
+                authoring: AuthoringUi::default(),
+                project,
+                scene,
+                issue: IssueUi::default(),
+                dirty: false,
+                generation: 0,
+                playing: false,
+                pending: false,
+                metrics: None,
+                grab: None,
+                drag_plane: None,
+                simulation_error: None,
+                status: String::new(),
+            }
+        }
+
+        fn transition(&mut self) -> EditorTransition<'_> {
+            EditorTransition {
+                authoring: &mut self.authoring,
+                project: &mut self.project,
+                scene: &mut self.scene,
+                issue: &mut self.issue,
+                dirty: &mut self.dirty,
+                generation: &mut self.generation,
+                playing: &mut self.playing,
+                pending: &mut self.pending,
+                metrics: &mut self.metrics,
+                grab: &mut self.grab,
+                drag_plane: &mut self.drag_plane,
+                simulation_error: &mut self.simulation_error,
+                status: &mut self.status,
+                dt: 1.0 / 60.0,
+            }
+        }
+
+        fn edit(&mut self, cmd: Command) -> bool {
+            self.transition().edit(Language::English, cmd)
+        }
+
+        fn edit_sequence(
+            &mut self,
+            commands: Vec<Command>,
+            names: &[(String, String)],
+            name: &'static str,
+        ) -> bool {
+            self.transition()
+                .edit_sequence(Language::English, commands, names, name)
+        }
+
+        fn undo(&mut self) {
+            self.transition().undo_steps(false, 1);
+        }
+
+        fn redo(&mut self) {
+            self.transition().undo_steps(true, 1);
+        }
+    }
+
+    /// AN01: Partner-editing command dropping 1 stored seam (even when creating +1 new live seam via
+    /// DartCutSew!) vs dropping N = 3 stored seams across multiple archive entries and a LinkedMirror twin.
+    /// Verifies normal edit text is preserved before " · " and untouched stored seams survive.
+    #[test]
+    fn an01_status_bar_singular_and_plural_across_live_seam_creating_and_linked_mirror_edits() {
+        // Part A: Singular (1 dropped) on DartCutSew, which simultaneously adds +1 live dart seam.
+        let mut t = base_v2_template(vec![
+            v2_rect("A1", DVec2::new(0.0, 0.0), 0.20, 0.20),
+            v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+        ]);
+        t.seams.push(plain_seam(
+            "s_drop",
+            edge_ref("A1", "edge_1", [0.0, 1.0], false),
+            edge_ref("B", "edge_1", [0.0, 1.0], false),
+            false,
+        ));
+        t.seams.push(plain_seam(
+            "s_keep",
+            edge_ref("A1", "edge_3", [0.0, 1.0], false),
+            edge_ref("B", "edge_3", [0.0, 1.0], false),
+            false,
+        ));
+        let mut h = CpuHarness::new(t);
+        assert!(h.edit(Command::ArchivePanels {
+            panels: vec!["A1".into()],
+        }));
+        assert_eq!(
+            h.status, "Edit applied · unchanged panels retained · ready to simulate",
+            "archiving pieces must append zero loss notice"
+        );
+
+        assert!(h.edit(Command::DartCutSew {
+            panel: "B".into(),
+            edge: "edge_1".into(),
+            left_t: 0.40,
+            right_t: 0.60,
+            apex: DVec2::new(0.10, 0.05),
+        }));
+        assert_eq!(
+            h.project.template.seams.len(),
+            1,
+            "DartCutSew adds +1 live dart seam; live seam gain must never cancel archived seam loss"
+        );
+        assert_eq!(
+            h.project.template.archive[0].seams.len(),
+            1,
+            "untouched archived seam s_keep must remain stored"
+        );
+        assert_eq!(h.project.template.archive[0].seams[0].id, "s_keep");
+        assert_eq!(
+            h.status,
+            format!(
+                "Edit applied · unchanged panels retained · ready to simulate · {SINGULAR_NOTICE}"
+            )
+        );
+
+        // Part B: Plural (N = 3 dropped) across archive_1 (1 seam on B) + archive_2 (2 stacked seams on B's LinkedMirror twin).
+        let mut t2 = base_v2_template(vec![
+            v2_rect("A1", DVec2::new(0.0, 0.0), 0.20, 0.12),
+            v2_rect("A2", DVec2::new(0.0, 0.30), 0.20, 0.12),
+            v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+        ]);
+        t2 = authoring::apply(
+            &t2,
+            Command::InternalLine {
+                panel: "B".into(),
+                points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        t2 = authoring::apply(
+            &t2,
+            Command::LinkedMirror {
+                panel: "B".into(),
+                axis: MirrorAxis::X,
+            },
+        )
+        .unwrap()
+        .template;
+        let twin_id = t2.mirror_links[0].b.clone();
+        t2.seams.push(plain_seam(
+            "s_b",
+            edge_ref("A1", "edge_2", [0.0, 1.0], false),
+            edge_ref("B", "line_1", [0.0, 1.0], false),
+            false,
+        ));
+        t2.seams.push(plain_seam(
+            "s_twin_1",
+            edge_ref("A2", "edge_2", [0.0, 1.0], false),
+            edge_ref(&twin_id, "line_1", [0.0, 1.0], false),
+            false,
+        ));
+        t2.seams.push(plain_seam(
+            "s_twin_2",
+            edge_ref("A2", "edge_4", [0.0, 1.0], false),
+            edge_ref(&twin_id, "line_1", [0.0, 1.0], false),
+            false,
+        ));
+        let mut h2 = CpuHarness::new(t2);
+        assert!(h2.edit(Command::ArchivePanels {
+            panels: vec!["A1".into()],
+        }));
+        assert!(h2.edit(Command::ArchivePanels {
+            panels: vec!["A2".into()],
+        }));
+        assert!(!h2.status.contains("stored seam"));
+
+        assert!(h2.edit(Command::RemoveLine {
+            panel: "B".into(),
+            line: "line_1".into(),
+        }));
+        assert_eq!(
+            h2.status,
+            format!(
+                "Edit applied · unchanged panels retained · ready to simulate · {}",
+                plural_notice(3)
+            )
+        );
+    }
+
+    /// AN02: Command::RestoreArchived with 1 internal seam (in entry.pieces) + 3 crossing seams (in entry.seams):
+    /// - All 3 crossing + 1 internal return -> 0 lost, zero notice.
+    /// - 2 crossing + 1 internal return while 1 crossing fails trial.compile() -> 1 lost (NOT 3, and NOT 0 masked by internal seam!).
+    /// - 1 crossing + 1 internal return while 1 fails !refs_exist (deleted partner) and 1 fails trial.compile() -> 2 lost.
+    #[test]
+    fn an02_restore_archived_all_returned_zero_vs_partial_drop_not_masked_by_internal_seams() {
+        let build_archived = || -> (GarmentTemplate, String) {
+            let mut t = base_v2_template(vec![
+                v2_rect("A1", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_rect("A2", DVec2::new(0.0, 0.30), 0.20, 0.20),
+                v2_rect("B1", DVec2::new(0.35, 0.0), 0.20, 0.20),
+                v2_rect("B2", DVec2::new(0.65, 0.0), 0.20, 0.20),
+            ]);
+            t.seams.push(plain_seam(
+                "s_internal",
+                edge_ref("A1", "edge_3", [0.0, 1.0], false),
+                edge_ref("A2", "edge_1", [0.0, 1.0], false),
+                false,
+            ));
+            t.seams.push(plain_seam(
+                "s_c1",
+                edge_ref("A1", "edge_1", [0.0, 1.0], false),
+                edge_ref("B1", "edge_1", [0.0, 1.0], false),
+                false,
+            ));
+            t.seams.push(plain_seam(
+                "s_c2",
+                edge_ref("A1", "edge_2", [0.0, 1.0], false),
+                edge_ref("B1", "edge_4", [0.0, 1.0], false),
+                false,
+            ));
+            t.seams.push(plain_seam(
+                "s_c3",
+                edge_ref("A2", "edge_2", [0.0, 1.0], false),
+                edge_ref("B2", "edge_4", [0.0, 1.0], false),
+                false,
+            ));
+            let arch = authoring::apply(
+                &t,
+                Command::ArchivePanels {
+                    panels: vec!["A1".into(), "A2".into()],
+                },
+            )
+            .unwrap();
+            assert_eq!(arch.dropped_archived_seams, 0);
+            let aid = arch.template.archive[0].id.clone();
+            (arch.template, aid)
+        };
+
+        // Case 2A: All 3 crossing + 1 internal come back -> 0 lost, no notice.
+        {
+            let (arch, aid) = build_archived();
+            let mut h = CpuHarness::new(arch);
+            assert!(h.edit(Command::RestoreArchived { id: aid }));
+            assert_eq!(h.project.template.seams.len(), 4);
+            assert_eq!(
+                h.status,
+                "Edit applied · unchanged panels retained · ready to simulate"
+            );
+        }
+
+        // Case 2B: Resize B1.edge_1 (allow_ease=false) -> 2 crossing + 1 internal return (+3 live), 1 dropped!
+        {
+            let (arch, aid) = build_archived();
+            let mut h = CpuHarness::new(arch);
+            assert!(h.edit(Command::SetLength {
+                panel: "B1".into(),
+                edge: "edge_1".into(),
+                length_m: 0.30,
+                moving: SegmentEnd::End,
+            }));
+            assert!(!h.status.contains("stored seam"));
+            assert!(h.edit(Command::RestoreArchived { id: aid }));
+            assert_eq!(h.project.template.seams.len(), 3);
+            assert_eq!(
+                h.status,
+                format!(
+                    "Edit applied · unchanged panels retained · ready to simulate · {SINGULAR_NOTICE}"
+                )
+            );
+        }
+
+        // Case 2C: Resize B1.edge_1 AND delete B2 -> 1 crossing + 1 internal return (+2 live), 2 dropped!
+        {
+            let (arch, aid) = build_archived();
+            let mut h = CpuHarness::new(arch);
+            assert!(h.edit(Command::SetLength {
+                panel: "B1".into(),
+                edge: "edge_1".into(),
+                length_m: 0.30,
+                moving: SegmentEnd::End,
+            }));
+            assert!(h.edit(Command::RemovePanel { panel: "B2".into() }));
+            assert!(
+                !h.status.contains("stored seam"),
+                "RemovePanel keeps B2 reserved in archive until RestoreArchived"
+            );
+            assert!(h.edit(Command::RestoreArchived { id: aid }));
+            assert_eq!(h.project.template.seams.len(), 2);
+            assert_eq!(
+                h.status,
+                format!(
+                    "Edit applied · unchanged panels retained · ready to simulate · {}",
+                    plural_notice(2)
+                )
+            );
+        }
+    }
+
+    /// AN03: All custom-status UI callers (CutAndSew, SlashSpread, ReplaceOutline, ConvertToHole,
+    /// ConvertToInternalShape, CutAndExtend, UnfoldPiece, CleanUpPoints, OptimizeCurvePoints,
+    /// MergeAlongSeam, SplitSegment, RunScript) and the 2-step ExtendLineEnds loop must append
+    /// the archived-seam notice to their custom base status instead of clobbering it.
+    #[test]
+    fn an03_custom_status_ui_callers_append_notice_instead_of_clobbering_it() {
+        // Verify helper formatting for 0, 1, and N >= 2 across custom base strings.
+        assert_eq!(
+            status_with_archived_notice("Cut in two and sewn along the cut", 0),
+            "Cut in two and sewn along the cut"
+        );
+        assert_eq!(
+            status_with_archived_notice("Cut in two and sewn along the cut", 1),
+            format!("Cut in two and sewn along the cut · {SINGULAR_NOTICE}")
+        );
+        assert_eq!(
+            status_with_archived_notice("Line prolonged to edge_1, with a new point there", 2),
+            format!(
+                "Line prolonged to edge_1, with a new point there · {}",
+                plural_notice(2)
+            )
+        );
+
+        // 1. CutAndExtend, CutAndSew, SlashSpread, Unfold on a real archived-seam fixture:
+        let make_line_arch = || -> GarmentTemplate {
+            let mut t = base_v2_template(vec![
+                v2_rect("A1", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+            ]);
+            t = authoring::apply(
+                &t,
+                Command::InternalLine {
+                    panel: "B".into(),
+                    points: vec![DVec2::new(0.10, 0.04), DVec2::new(0.10, 0.16)],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            )
+            .unwrap()
+            .template;
+            t.seams.push(plain_seam(
+                "s_edge",
+                edge_ref("A1", "edge_1", [0.0, 1.0], false),
+                edge_ref("B", "edge_1", [0.0, 1.0], false),
+                false,
+            ));
+            authoring::apply(
+                &t,
+                Command::ArchivePanels {
+                    panels: vec!["A1".into()],
+                },
+            )
+            .unwrap()
+            .template
+        };
+
+        for (cmd, custom_base) in [
+            (
+                Command::CutAndExtend {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    at_start: true,
+                    edge: "edge_1".into(),
+                    at_m: 0.10,
+                },
+                "Line prolonged to edge_1, with a new point there".to_owned(),
+            ),
+            (
+                Command::CutAndSew {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                },
+                "Cut in two and sewn along the cut".to_owned(),
+            ),
+            (
+                Command::SlashSpread {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    degrees: 15.0,
+                    side: SpreadSide::Right,
+                },
+                "Wedge opened along the line".to_owned(),
+            ),
+            (
+                Command::Unfold {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                },
+                "Unfolded into the whole piece".to_owned(),
+            ),
+            (
+                Command::SplitBoundary {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                    at_m: 0.10,
+                },
+                "Point added at the middle of the segment (100.0 mm from each end)".to_owned(),
+            ),
+        ] {
+            let mut h = CpuHarness::new(make_line_arch());
+            assert!(h.edit(cmd));
+            assert_eq!(h.authoring.last_dropped_archived_seams, 1);
+            let final_status =
+                status_with_archived_notice(&custom_base, h.authoring.last_dropped_archived_seams);
+            assert_eq!(final_status, format!("{custom_base} · {SINGULAR_NOTICE}"));
+        }
+
+        // 2. CleanUpPoints removing a collinear point on B.edge_1 -> "Removed 1 point · 1 stored seam..."
+        {
+            let mut t = base_v2_template(vec![
+                v2_rect("A1", DVec2::new(0.0, 0.0), 0.10, 0.20),
+                v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+            ]);
+            t = authoring::apply(
+                &t,
+                Command::SplitBoundary {
+                    panel: "B".into(),
+                    edge: "edge_1".into(),
+                    at_m: 0.10,
+                },
+            )
+            .unwrap()
+            .template;
+            t.seams.push(plain_seam(
+                "s_half",
+                edge_ref("A1", "edge_1", [0.0, 1.0], false),
+                edge_ref("B", "edge_1", [0.0, 1.0], false),
+                false,
+            ));
+            t = authoring::apply(
+                &t,
+                Command::ArchivePanels {
+                    panels: vec!["A1".into()],
+                },
+            )
+            .unwrap()
+            .template;
+            let mut h = CpuHarness::new(t);
+            assert!(h.edit(Command::CleanUpPoints {
+                panels: vec!["B".into()],
+                overlap_m: 0.002,
+                straight_degrees: Some(5.0),
+            }));
+            assert_eq!(h.authoring.last_dropped_archived_seams, 1);
+            let msg = status_with_archived_notice(
+                format!("Removed {}", garment_display::counted(1, "point", "points")),
+                h.authoring.last_dropped_archived_seams,
+            );
+            assert_eq!(msg, format!("Removed 1 point · {SINGULAR_NOTICE}"));
+        }
+
+        // 3. MergeAlongSeam: 1 archived seam on dissolved edge pruned + 1 archived seam on surviving edge remapped -> 1 dropped!
+        {
+            let mut tm = base_v2_template(vec![
+                v2_rect("A1", DVec2::new(0.0, 0.0), 0.20, 0.20),
+                v2_rect("B1", DVec2::new(0.35, 0.0), 0.20, 0.20),
+                v2_rect("B2", DVec2::new(0.60, 0.0), 0.20, 0.20),
+            ]);
+            tm.seams.push(SeamSpec {
+                id: "s_merge".into(),
+                a: edge_ref("B1", "edge_2", [0.0, 1.0], false),
+                b: edge_ref("B2", "edge_4", [0.0, 1.0], false),
+                a_tail: vec![],
+                b_tail: vec![],
+                reverse_b: true,
+                notches: vec![],
+                stiffness: DEFAULT_SEAM_STIFFNESS,
+                allow_ease: false,
+            });
+            tm.seams.push(plain_seam(
+                "s_dissolved",
+                edge_ref("A1", "edge_1", [0.0, 1.0], false),
+                edge_ref("B2", "edge_4", [0.0, 1.0], false),
+                false,
+            ));
+            tm.seams.push(plain_seam(
+                "s_remap",
+                edge_ref("A1", "edge_3", [0.0, 1.0], false),
+                edge_ref("B2", "edge_3", [0.0, 1.0], false),
+                false,
+            ));
+            tm = authoring::apply(
+                &tm,
+                Command::ArchivePanels {
+                    panels: vec!["A1".into()],
+                },
+            )
+            .unwrap()
+            .template;
+            let mut h = CpuHarness::new(tm);
+            assert!(h.edit(Command::MergeAlongSeam {
+                seam: "s_merge".into(),
+            }));
+            assert_eq!(
+                h.authoring.last_dropped_archived_seams, 1,
+                "remapped archived seam s_remap must not be counted as dropped"
+            );
+        }
+
+        // 4. RunScript modifying only template.archive (reset_simulation == false!):
+        {
+            let arch = make_line_arch();
+            let mut scripted = arch.clone();
+            scripted.archive[0].seams.clear();
+            let mut h = CpuHarness::new(arch);
+            assert!(h.edit(Command::RunScript {
+                template: Box::new(scripted),
+            }));
+            assert_eq!(h.authoring.last_dropped_archived_seams, 1);
+            assert_eq!(
+                h.status,
+                format!("2D layout changed · 3D state preserved · {SINGULAR_NOTICE}"),
+                "reset_simulation == false branch in EditorTransition::install must still append notice"
+            );
+        }
+
+        // 5. Two-step ExtendLineEnds pattern ([true, false]): step 1 extends start (drops 1 archived seam),
+        //    step 2 tries to extend end which already sits on edge_3 (returns Err) -> total dropped stays 1!
+        {
+            let mut t = base_v2_template(vec![
+                v2_rect("A1", DVec2::new(0.0, 0.0), 0.16, 0.20),
+                v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+            ]);
+            t = authoring::apply(
+                &t,
+                Command::InternalLine {
+                    panel: "B".into(),
+                    points: vec![DVec2::new(0.10, 0.04), DVec2::new(0.10, 0.20)],
+                    tangents: vec![DVec2::ZERO; 2],
+                },
+            )
+            .unwrap()
+            .template;
+            t.seams.push(plain_seam(
+                "s_line",
+                edge_ref("A1", "edge_1", [0.0, 1.0], false),
+                edge_ref("B", "line_1", [0.0, 1.0], false),
+                false,
+            ));
+            t = authoring::apply(
+                &t,
+                Command::ArchivePanels {
+                    panels: vec!["A1".into()],
+                },
+            )
+            .unwrap()
+            .template;
+            let mut h = CpuHarness::new(t);
+            let mut total_dropped = 0usize;
+            let mut saved_ok_status = String::new();
+            for at_start in [true, false] {
+                if h.edit(Command::ExtendLine {
+                    panel: "B".into(),
+                    line: "line_1".into(),
+                    at_start,
+                }) {
+                    total_dropped += h.authoring.last_dropped_archived_seams;
+                    saved_ok_status = h.status.clone();
+                }
+            }
+            assert_eq!(total_dropped, 1);
+            assert!(saved_ok_status.ends_with(&format!(" · {SINGULAR_NOTICE}")));
+        }
+    }
+
+    /// AN04: Undo and Redo traps:
+    /// 1. ArchivePanels (2 seams) -> Undo (archive shrinks 2 -> 0!) -> Redo: 0 notice on all 3 steps.
+    /// 2. Partner SplitBoundary dropping 2 stored seams -> Undo (restores 2 seams) -> Redo: Undo & Redo emit 0 false notice.
+    /// 3. DeleteArchived (2 crossing + 1 internal seam) -> Undo -> Redo (archive shrinks 3 -> 0 with 0 live seams gained!): 0 notice on all 3 steps!
+    /// 4. Multi-step undo_steps(false/true, 2): 0 false notice.
+    #[test]
+    fn an04_undo_and_redo_never_emit_false_dropped_seam_counts() {
+        let mut t = base_v2_template(vec![
+            v2_rect("A1", DVec2::new(0.0, 0.0), 0.20, 0.20),
+            v2_rect("A2", DVec2::new(0.0, 0.30), 0.20, 0.20),
+            v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+        ]);
+        t.seams.push(plain_seam(
+            "s_int",
+            edge_ref("A1", "edge_3", [0.0, 1.0], false),
+            edge_ref("A2", "edge_1", [0.0, 1.0], false),
+            false,
+        ));
+        t.seams.push(plain_seam(
+            "s_c1",
+            edge_ref("A1", "edge_1", [0.0, 1.0], false),
+            edge_ref("B", "edge_1", [0.0, 1.0], false),
+            false,
+        ));
+        t.seams.push(plain_seam(
+            "s_c2",
+            edge_ref("A2", "edge_3", [0.0, 1.0], false),
+            edge_ref("B", "edge_1", [0.0, 1.0], false),
+            false,
+        ));
+
+        let mut h = CpuHarness::new(t);
+
+        // 1. ArchivePanels -> Undo -> Redo
+        assert!(h.edit(Command::ArchivePanels {
+            panels: vec!["A1".into(), "A2".into()],
+        }));
+        assert!(!h.status.contains("stored seam"));
+        h.undo();
+        assert!(
+            h.project.template.archive.is_empty() && h.project.template.seams.len() == 3,
+            "Undo of ArchivePanels restores live panels and seams"
+        );
+        assert!(
+            !h.status.contains("stored seam"),
+            "Undo of ArchivePanels must NEVER claim stored seams were removed: {}",
+            h.status
+        );
+        h.redo();
+        assert!(!h.status.contains("stored seam"));
+
+        // 2. Partner SplitBoundary dropping 2 stored seams -> Undo -> Redo
+        assert!(h.edit(Command::SplitBoundary {
+            panel: "B".into(),
+            edge: "edge_1".into(),
+            at_m: 0.10,
+        }));
+        assert!(h.status.ends_with(&format!(" · {}", plural_notice(2))));
+        h.undo();
+        assert_eq!(h.project.template.archive[0].seams.len(), 2);
+        assert!(
+            !h.status.contains("stored seam"),
+            "Undo of seam-dropping edit must not report a seam loss: {}",
+            h.status
+        );
+        h.redo();
+        assert_eq!(h.project.template.archive[0].seams.len(), 0);
+        assert!(
+            !h.status.contains("stored seam"),
+            "Redo via History::restore_steps_checked must have dropped_archived_seams == 0: {}",
+            h.status
+        );
+        h.undo();
+        assert_eq!(h.project.template.archive[0].seams.len(), 2);
+
+        // 3. DeleteArchived (holding 2 crossing + 1 internal seam) -> Undo -> Redo
+        let aid = h.project.template.archive[0].id.clone();
+        assert!(h.edit(Command::DeleteArchived { id: aid }));
+        assert!(
+            !h.status.contains("stored seam"),
+            "explicit DeleteArchived must report 0 lost seams: {}",
+            h.status
+        );
+        h.undo();
+        assert_eq!(h.project.template.archive[0].seams.len(), 2);
+        assert!(!h.status.contains("stored seam"));
+        h.redo();
+        assert!(h.project.template.archive.is_empty());
+        assert!(
+            !h.status.contains("stored seam"),
+            "Redo of DeleteArchived must NEVER falsely report dropped archived seams: {}",
+            h.status
+        );
+
+        // 4. Multi-step undo_steps(false, 2) and undo_steps(true, 2)
+        h.transition().undo_steps(false, 2);
+        assert!(!h.status.contains("stored seam"));
+        h.transition().undo_steps(true, 2);
+        assert!(!h.status.contains("stored seam"));
+    }
+
+    /// AN05: Multi-command edit_sequence accumulation & failure atomicity:
+    /// - [drop 1, drop 2] -> 3 total.
+    /// - [drop 2, BoardTransform(0)] -> 2 total (last step's 0 never overwrites).
+    /// - [ArchivePanels(2 seams from empty archive), SplitBoundary(drop 1)] -> 1 total (defeats net before/after archive diff!).
+    /// - Failed single edit, failed step 2 in edit_sequence, and pins_ui::validate rejection -> error status only, 0 notice.
+    #[test]
+    fn an05_edit_sequence_sums_counts_across_steps_and_failed_edits_emit_zero_notice() {
+        let mut t = base_v2_template(vec![
+            v2_rect("A1", DVec2::new(0.0, 0.0), 0.20, 0.20),
+            v2_rect("A2", DVec2::new(0.0, 0.30), 0.20, 0.20),
+            v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+        ]);
+        t.seams.push(plain_seam(
+            "s_e1",
+            edge_ref("A1", "edge_1", [0.0, 1.0], false),
+            edge_ref("B", "edge_1", [0.0, 1.0], false),
+            false,
+        ));
+        t.seams.push(plain_seam(
+            "s_e3_a",
+            edge_ref("A1", "edge_3", [0.0, 1.0], false),
+            edge_ref("B", "edge_3", [0.0, 1.0], false),
+            false,
+        ));
+        t.seams.push(plain_seam(
+            "s_e3_b",
+            edge_ref("A2", "edge_3", [0.0, 1.0], false),
+            edge_ref("B", "edge_3", [0.0, 1.0], false),
+            false,
+        ));
+
+        // 1. [ArchivePanels([A1, A2]), SplitBoundary(B.edge_1)] starting from empty archive -> 1 lost!
+        {
+            let mut h = CpuHarness::new(t.clone());
+            assert!(h.edit_sequence(
+                vec![
+                    Command::ArchivePanels {
+                        panels: vec!["A1".into(), "A2".into()],
+                    },
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                ],
+                &[],
+                "Archive then split",
+            ));
+            assert_eq!(h.project.template.archive[0].seams.len(), 2);
+            assert!(
+                h.status.ends_with(&format!(" · {SINGULAR_NOTICE}")),
+                "step 1 archived 3 seams and step 2 dropped 1: must report 1, got: {}",
+                h.status
+            );
+        }
+
+        // 2. [SplitBoundary(drops 1), SplitBoundary(drops 2), BoardTransform(drops 0)] -> 3 total!
+        let arch = authoring::apply(
+            &t,
+            Command::ArchivePanels {
+                panels: vec!["A1".into(), "A2".into()],
+            },
+        )
+        .unwrap()
+        .template;
+        {
+            let mut h = CpuHarness::new(arch.clone());
+            assert!(h.edit_sequence(
+                vec![
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_3".into(),
+                        at_m: 0.10,
+                    },
+                    Command::BoardTransform {
+                        panel: "B".into(),
+                        origin: DVec2::new(0.50, 0.10),
+                        rotation_degrees: 15.0,
+                    },
+                ],
+                &[],
+                "Compound split and layout",
+            ));
+            assert!(
+                h.status.ends_with(&format!(" · {}", plural_notice(3))),
+                "trailing BoardTransform(0) must neither clear reset_simulation nor overwrite 1+2=3 count: {}",
+                h.status
+            );
+        }
+
+        // 3. Failed step 2 in edit_sequence after step 1 dropped 1 seam -> atomic rollback, error status only!
+        {
+            let mut h = CpuHarness::new(arch.clone());
+            assert!(!h.edit_sequence(
+                vec![
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "edge_1".into(),
+                        at_m: 0.10,
+                    },
+                    Command::SplitBoundary {
+                        panel: "B".into(),
+                        edge: "nonexistent_edge".into(),
+                        at_m: 0.10,
+                    },
+                ],
+                &[],
+                "Failing compound edit",
+            ));
+            assert_eq!(
+                h.project.template.archive[0].seams.len(),
+                3,
+                "failed edit_sequence must leave template.archive untouched"
+            );
+            assert!(!h.status.contains("stored seam"));
+            assert!(h.status.contains("Boundary not found"));
+        }
+
+        // 4. pins_ui::validate rejection in install_named when authoring::apply succeeded with dropped == 1:
+        {
+            // Avatar triangle pierces panel B at (0.45, 1.10, 0.35), and B carries an authored pin_target so pins_ui::validate runs!
+            let piercing_obj = "v 0.45 0.90 0.00\nv 0.45 1.30 0.00\nv 0.45 1.10 0.70\nf 1 2 3\n";
+            let mut pinned = arch;
+            let b_world = pinned.panels[0]
+                .placement
+                .transform(DVec3::new(0.0, 0.0, 0.0));
+            pinned.pin_targets.push(MaterialPinTarget {
+                panel: "B".into(),
+                uv: DVec2::new(0.0, 0.0),
+                world: b_world,
+            });
+            let mut h = CpuHarness::with_avatar_obj(pinned, piercing_obj);
+            assert!(!h.edit(Command::SplitBoundary {
+                panel: "B".into(),
+                edge: "edge_1".into(),
+                at_m: 0.10,
+            }));
+            assert_eq!(
+                h.project.template.archive[0].seams.len(),
+                3,
+                "rejected pin validation must leave archived seams intact"
+            );
+            assert!(
+                !h.status.contains("stored seam"),
+                "rejected pin validation must show OGC error only, got: {}",
+                h.status
+            );
+        }
+    }
+
+    /// AN06: Localization & singular/plural check across EVERY language in Language::ALL
+    /// (English, Spanish, Simplified Chinese), verifying compound i18n::status rendering,
+    /// count interpolation, workspace font glyph coverage, and fc_i18n_tools.py --strict-complete.
+    #[test]
+    fn an06_localization_singular_plural_compound_status_and_strict_complete_check() {
+        assert_eq!(
+            Language::ALL,
+            [Language::English, Language::Spanish, Language::Chinese],
+            "update this test if a new Language variant is added"
+        );
+
+        let bases = [
+            "Edit applied · edited pieces keep their 3D shape · ready to simulate",
+            "Edit applied · the edited piece starts flat again: keeping its 3D shape would start inside the avatar or itself",
+            "Edit applied · unchanged panels retained · ready to simulate",
+            "2D layout changed · 3D state preserved",
+            "Cut in two and sewn along the cut",
+            "Line prolonged to edge_1, with a new point there",
+            "Removed 2 points",
+        ];
+
+        let ctx = egui::Context::default();
+        workspace::style(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        let font = egui::FontId::proportional(13.0);
+
+        for base in bases {
+            // 0 dropped -> exact base localization, zero notice suffix.
+            let s0 = status_with_archived_notice(base, 0);
+            assert_eq!(s0, base);
+            for lang in Language::ALL {
+                let tx0 = i18n::status(lang, &s0);
+                assert!(!tx0.contains("stored seam"));
+            }
+
+            // 1 dropped (singular) & 2, 12 dropped (plural) across all 3 languages:
+            for count in [1usize, 2, 12] {
+                let compound = status_with_archived_notice(base, count);
+                let en = i18n::status(Language::English, &compound);
+                if count == 1 {
+                    assert_eq!(en, format!("{base} · {SINGULAR_NOTICE}"));
+                    assert!(!en.contains("stored seams"));
+                } else {
+                    assert_eq!(en, format!("{base} · {}", plural_notice(count)));
+                }
+
+                for lang in [Language::Spanish, Language::Chinese] {
+                    let tx_base = i18n::status(lang, base);
+                    let tx = i18n::status(lang, &compound);
+                    assert_ne!(tx.as_ref(), compound, "{lang:?} fell back to English: {tx}");
+                    assert!(
+                        tx.starts_with(&format!("{tx_base} · ")),
+                        "{lang:?} must translate base prefix before ' · ': base={tx_base:?}, full={tx:?}"
+                    );
+                    let notice_part = tx.strip_prefix(&format!("{tx_base} · ")).unwrap();
+                    for forbidden in [
+                        "stored seam",
+                        "archived pieces",
+                        "was removed",
+                        "were removed",
+                        "{}",
+                    ] {
+                        assert!(
+                            !notice_part.contains(forbidden),
+                            "{lang:?} leaked untranslated/raw token {forbidden:?} in {notice_part:?}"
+                        );
+                    }
+                    let count_str = count.to_string();
+                    assert!(
+                        notice_part.contains(&count_str),
+                        "{lang:?} missing count {count_str} in {notice_part:?}"
+                    );
+                    if lang == Language::Spanish {
+                        if count == 1 {
+                            assert!(
+                                notice_part.contains("costura")
+                                    && !notice_part.contains("costuras"),
+                                "Spanish singular must use 'costura', got: {notice_part:?}"
+                            );
+                        } else {
+                            assert!(
+                                notice_part.contains("costuras"),
+                                "Spanish plural must use 'costuras', got: {notice_part:?}"
+                            );
+                        }
+                    }
+                    if lang == Language::Chinese {
+                        assert!(
+                            notice_part
+                                .chars()
+                                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                            "Chinese notice must contain CJK characters: {notice_part:?}"
+                        );
+                        if workspace::has_chinese_font() {
+                            assert!(
+                                ctx.fonts_mut(|f| f.has_glyphs(&font, tx.as_ref())),
+                                "missing font glyph in Chinese status: {tx:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Strict completeness gate via fc_i18n_tools.py --strict-complete:
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let check = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "scripts/zh_cn/fc_i18n_tools.py",
+                "check",
+                ".",
+                "scripts/zh_cn/zh",
+                "--strict-complete",
+            ])
+            .current_dir(repo)
+            .output()
+            .expect("python3 must run fc_i18n_tools.py");
+        let stdout = String::from_utf8_lossy(&check.stdout);
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        assert!(
+            check.status.success(),
+            "fc_i18n_tools.py --strict-complete failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("0 new entries falling back to English"),
+            "unexpected English fallback in strict i18n check: {stdout}"
+        );
+    }
+
+    /// AN07: 2D board, 3D shared-edge selection, and keyboard/menu/context-menu Delete paths
+    /// (RemoveLine, RemovePoint, RemoveSeam, RemovePanels -> RestoreArchived, blocked delete, and 3D StyleLine).
+    #[test]
+    fn an07_2d_board_3d_shared_edge_and_keyboard_delete_entry_paths() {
+        let mut t = base_v2_template(vec![
+            v2_rect("A1", DVec2::new(0.0, 0.0), 0.12, 0.20),
+            v2_rect("B", DVec2::new(0.35, 0.0), 0.20, 0.20),
+            v2_rect("C", DVec2::new(0.65, 0.0), 0.20, 0.20),
+        ]);
+        t = authoring::apply(
+            &t,
+            Command::SplitBoundary {
+                panel: "B".into(),
+                edge: "edge_1".into(),
+                at_m: 0.10,
+            },
+        )
+        .unwrap()
+        .template;
+        t = authoring::apply(
+            &t,
+            Command::InternalLine {
+                panel: "B".into(),
+                points: vec![DVec2::new(0.04, 0.10), DVec2::new(0.16, 0.10)],
+                tangents: vec![DVec2::ZERO; 2],
+            },
+        )
+        .unwrap()
+        .template;
+        t.seams.push(plain_seam(
+            "s_arch_line",
+            edge_ref("A1", "edge_1", [0.0, 1.0], false),
+            edge_ref("B", "line_1", [0.0, 1.0], false),
+            false,
+        ));
+        t.seams.push(plain_seam(
+            "s_arch_point",
+            edge_ref("A1", "edge_3", [0.0, 1.0], false),
+            edge_ref("B", "edge_1", [0.0, 1.0], true),
+            true,
+        ));
+        t.seams.push(plain_seam(
+            "s_arch_c",
+            edge_ref("A1", "edge_2", [0.0, 1.0], false),
+            edge_ref("C", "edge_4", [0.0, 1.0], false),
+            false,
+        ));
+        t.seams.push(plain_seam(
+            "s_live_bc",
+            edge_ref("B", "edge_2", [0.0, 1.0], false),
+            edge_ref("C", "edge_2", [0.0, 1.0], false),
+            false,
+        ));
+        t = authoring::apply(
+            &t,
+            Command::ArchivePanels {
+                panels: vec!["A1".into()],
+            },
+        )
+        .unwrap()
+        .template;
+
+        let mut h = CpuHarness::new(t);
+
+        let run_resolved_delete =
+            |h: &mut CpuHarness, res: DeleteResolution| -> Result<(), String> {
+                let cmd = match res {
+                    DeleteResolution::Command(c) => *c,
+                    DeleteResolution::Blocked(reason) => {
+                        h.status = reason.clone();
+                        return Err(reason);
+                    }
+                    DeleteResolution::Nothing => {
+                        h.status = "Nothing to delete".into();
+                        return Err(h.status.clone());
+                    }
+                };
+                let mut remove_seam = |h: &mut CpuHarness, seam: String| {
+                    let ok = h.edit(Command::RemoveSeam { seam });
+                    if ok {
+                        h.status = status_with_archived_notice(
+                            "Seam deleted · cloth state preserved · Ctrl+Z to undo",
+                            h.authoring.last_dropped_archived_seams,
+                        );
+                    }
+                    ok
+                };
+                let mut apply_other = |h: &mut CpuHarness, c: Command| h.edit(c);
+                run_delete_command(
+                    cmd,
+                    h,
+                    &mut remove_seam,
+                    &mut apply_other,
+                    |h| &mut h.authoring,
+                    |h| &h.status,
+                )
+            };
+
+        // 1. Blocked delete on unsewn outer edge (2D/3D shared authoring.edge): refusal only, 0 notice.
+        h.authoring.tool = Tool::Edit;
+        h.authoring.edge = Some(edge_ref("B", "edge_3", [0.0, 1.0], false));
+        let blocked = resolve_delete_for(
+            &h.project.template,
+            &h.authoring,
+            true,
+            true,
+            Language::English,
+        );
+        assert!(run_resolved_delete(&mut h, blocked).is_err());
+        assert!(!h.status.contains("stored seam"));
+
+        // 2. Delete unsewn internal line B.line_1 -> drops s_arch_line (1 notice).
+        h.authoring.edge = Some(edge_ref("B", "line_1", [0.0, 1.0], false));
+        let del_line = resolve_delete_for(
+            &h.project.template,
+            &h.authoring,
+            true,
+            true,
+            Language::English,
+        );
+        run_resolved_delete(&mut h, del_line).unwrap();
+        assert!(h.status.ends_with(&format!(" · {SINGULAR_NOTICE}")));
+
+        // 3. Delete live seam s_live_bc -> 0 archived seams dropped, zero notice.
+        h.authoring.edge = Some(edge_ref("B", "edge_2", [0.0, 1.0], false));
+        let del_seam =
+            resolve_menu_delete_for(&h.project.template, &h.authoring, Language::English);
+        run_resolved_delete(&mut h, del_seam).unwrap();
+        assert!(!h.status.contains("stored seam"));
+
+        // 4. Delete collinear point 1 on B (merges edge_1 + edge_1_2) -> drops s_arch_point (1 notice).
+        h.authoring.edge = None;
+        h.authoring.selection.seam = None;
+        h.authoring.anchor = Some(("B".into(), 1));
+        let del_pt = resolve_delete_for(
+            &h.project.template,
+            &h.authoring,
+            true,
+            true,
+            Language::English,
+        );
+        run_resolved_delete(&mut h, del_pt).unwrap();
+        assert!(h.status.ends_with(&format!(" · {SINGULAR_NOTICE}")));
+
+        // 5. 3D StyleLine bend on C.edge_4 keeps boundary identity -> 0 dropped at edit time.
+        assert!(h.edit(Command::StyleLine {
+            moves: vec![],
+            bends: vec![("C".into(), "edge_4".into(), DVec2::new(-0.01, 0.0))],
+            scales: vec![],
+        }));
+        assert!(!h.status.contains("stored seam"));
+
+        // 6. Delete board partner C via selection -> 0 dropped at delete time, then 1 dropped on RestoreArchived!
+        h.authoring.focus_body_drag();
+        h.authoring.selected = Some("C".into());
+        h.authoring.selection.panels.clear();
+        h.authoring.selection.panels.insert("C".into());
+        let del_panel =
+            resolve_menu_delete_for(&h.project.template, &h.authoring, Language::English);
+        run_resolved_delete(&mut h, del_panel).unwrap();
+        assert!(!h.status.contains("stored seam"));
+
+        let aid = h.project.template.archive[0].id.clone();
+        assert!(h.edit(Command::RestoreArchived { id: aid }));
+        assert!(h.status.ends_with(&format!(" · {SINGULAR_NOTICE}")));
+    }
 }

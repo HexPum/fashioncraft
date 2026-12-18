@@ -122,7 +122,10 @@ impl Atelier {
         };
         if self.edit(Command::Unfold { panel, edge }) {
             self.authoring.edge = None;
-            self.status = i18n::tr(ui_lang, "Unfolded into the whole piece").into();
+            self.status = super::authoring_ui::status_with_archived_notice(
+                "Unfolded into the whole piece",
+                self.authoring.last_dropped_archived_seams,
+            );
             return true;
         }
         false
@@ -663,9 +666,12 @@ impl Atelier {
             let before = self.point_count();
             if self.edit(command) && cleaning {
                 let removed = before.saturating_sub(self.point_count());
-                self.status = format!(
-                    "Removed {}",
-                    super::garment_display::counted(removed, "point", "points")
+                self.status = super::authoring_ui::status_with_archived_notice(
+                    format!(
+                        "Removed {}",
+                        super::garment_display::counted(removed, "point", "points")
+                    ),
+                    self.authoring.last_dropped_archived_seams,
                 );
             }
         }

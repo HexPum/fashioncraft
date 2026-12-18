@@ -1077,6 +1077,10 @@ const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "Line prolonged to {}, with a new point there",
         "Línea prolongada hasta {}, con un punto nuevo allí",
     ),
+    (
+        "{} stored seams of archived pieces were removed",
+        "se eliminaron {} costuras guardadas de piezas archivadas",
+    ),
 ];
 
 /// The values `text` puts where `template` has `{}`, when it fits the template.
@@ -1103,6 +1107,13 @@ fn fill_in<'a>(template: &str, text: &'a str) -> Option<Vec<&'a str>> {
     (rest.is_empty() && values.iter().all(|v| !v.is_empty())).then_some(values)
 }
 
+fn is_archived_seam_notice(text: &str) -> bool {
+    text == "1 stored seam of archived pieces was removed"
+        || text
+            .strip_suffix(" stored seams of archived pieces were removed")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn status_direct(language: Language, text: &str) -> Option<String> {
     if let Some(t) = translated(language, text) {
         return Some(t.to_owned());
@@ -1114,6 +1125,11 @@ fn status_direct(language: Language, text: &str) -> Option<String> {
             .collect();
         templates.sort_by_key(|(template, _)| std::cmp::Reverse(own_words(template)));
         for (template, translation) in templates {
+            if *template == "{} stored seams of archived pieces were removed"
+                && text.contains(" · ")
+            {
+                continue;
+            }
             if let Some(out) = weave(template, translation, text, &chinese::template_value) {
                 return Some(out);
             }
@@ -1121,6 +1137,9 @@ fn status_direct(language: Language, text: &str) -> Option<String> {
         return None;
     }
     for (template, translation) in STATUS_TEMPLATES {
+        if *template == "{} stored seams of archived pieces were removed" && text.contains(" · ") {
+            continue;
+        }
         let spanish_boundary = |v: &str| boundary_display_name(Language::Spanish, v);
         let value_fn: &dyn Fn(&str) -> String = if *template == "AI agent ({}): {}" {
             &spanish_agent_value
@@ -1142,6 +1161,12 @@ pub(super) fn status(language: Language, text: &str) -> std::borrow::Cow<'_, str
     if language == Language::English {
         return text.into();
     }
+    if let Some((prefix, suffix)) = text.rsplit_once(" · ")
+        && is_archived_seam_notice(suffix)
+        && let Some(tx_suffix) = status_direct(language, suffix)
+    {
+        return format!("{} · {tx_suffix}", status(language, prefix)).into();
+    }
     if let Some(out) = status_direct(language, text) {
         return out.into();
     }
@@ -1154,6 +1179,11 @@ pub(super) fn status(language: Language, text: &str) -> std::borrow::Cow<'_, str
             .map(|p| piece_display_name(language, p.trim()))
             .collect();
         return format!("{tx_prefix} ({})", tx_pieces.join(", ")).into();
+    }
+    if let Some((prefix, suffix)) = text.rsplit_once(" · ")
+        && let Some(tx_suffix) = status_direct(language, suffix)
+    {
+        return format!("{} · {tx_suffix}", status(language, prefix)).into();
     }
     text.into()
 }
@@ -6310,6 +6340,9 @@ fn ux_spanish(text: &str) -> Option<&'static str> {
             "Selecciona una costura en la lista de costuras para borrarla"
         }
         "+ Add layer" => "+ Añadir capa",
+        "1 stored seam of archived pieces was removed" => {
+            "se eliminó 1 costura guardada de piezas archivadas"
+        }
         "Switch to Edit to delete the selected point" => {
             "Cambia a Editar para borrar el punto seleccionado"
         }

@@ -366,7 +366,10 @@ impl Atelier {
         };
         if self.edit(command) {
             self.authoring.edge = None;
-            self.status = i18n::tr(ui_lang, "Wedge opened along the line").into();
+            self.status = super::authoring_ui::status_with_archived_notice(
+                "Wedge opened along the line",
+                self.authoring.last_dropped_archived_seams,
+            );
             return true;
         }
         false
@@ -386,7 +389,10 @@ impl Atelier {
         };
         if self.edit(Command::ReplaceOutline { panel, line }) {
             self.authoring.edge = None;
-            self.status = i18n::tr(ui_lang, "Outline replaced by the shape").into();
+            self.status = super::authoring_ui::status_with_archived_notice(
+                "Outline replaced by the shape",
+                self.authoring.last_dropped_archived_seams,
+            );
             return true;
         }
         false
@@ -406,7 +412,10 @@ impl Atelier {
         };
         if self.edit(Command::CutAndSew { panel, line }) {
             self.authoring.edge = None;
-            self.status = i18n::tr(ui_lang, "Cut in two and sewn along the cut").into();
+            self.status = super::authoring_ui::status_with_archived_notice(
+                "Cut in two and sewn along the cut",
+                self.authoring.last_dropped_archived_seams,
+            );
             return true;
         }
         false
@@ -457,11 +466,10 @@ impl Atelier {
             })
         {
             self.authoring.edge = None;
-            self.status = i18n::tr(
-                ui_lang,
+            self.status = super::authoring_ui::status_with_archived_notice(
                 "Hole cut · fill it back in from the piece inspector",
-            )
-            .into();
+                self.authoring.last_dropped_archived_seams,
+            );
             return;
         }
         if line.closed && line.points.len() >= 3 {
@@ -783,7 +791,10 @@ impl Atelier {
         }) {
             return Err(self.status.clone());
         }
-        self.status = format!("Line prolonged to {edge}, with a new point there");
+        self.status = super::authoring_ui::status_with_archived_notice(
+            format!("Line prolonged to {edge}, with a new point there"),
+            self.authoring.last_dropped_archived_seams,
+        );
         Ok(())
     }
 }

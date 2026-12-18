@@ -105,8 +105,10 @@ impl Atelier {
                 if self.edit(Command::RunScript {
                     template: Box::new(garment),
                 }) {
-                    self.status =
-                        i18n::tr(ui_lang, "Script applied as one edit; Undo takes it back").into();
+                    self.status = super::authoring_ui::status_with_archived_notice(
+                        "Script applied as one edit; Undo takes it back",
+                        self.authoring.last_dropped_archived_seams,
+                    );
                 } else {
                     output.push_str(&format!(
                         "\n{}: {}\n",

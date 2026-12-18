@@ -1,5 +1,20 @@
 # Repository handoff
 
+## v0.2.9 Piece 1: bottom status-bar notice for removed stored seams of archived pieces (`t3/v029-archived-notice`) — 17 December 2026
+
+Added pure-CPU accounting and a localized bottom status-bar notice whenever an edit removes stored seams belonging to archived pieces, on `t3/v029-archived-notice` branched from `b59771d`:
+
+- **Core accounting (`src/authoring.rs`, `src/agent_build.rs`, `tests/archived_notice_hostile.rs` — `AN08`–`AN13`):**
+  - Added `Edit.dropped_archived_seams: usize` and `authoring::count_dropped_archived_seams(before, after, command)` (counting both crossing seams in `entry.seams` and internal archived seams in `entry.pieces.seam_count()`).
+  - `ArchivePanels` and `DeleteArchived` always report `0`; `RestoreArchived` reports `removed_from_archive.saturating_sub(restored_to_live)` (exact dropped crossing seams without masking by internal seams); all other commands report `stored_before.saturating_sub(stored_after)` so live-seam-creating edits (`DartCutSew`, `CutAndSew`, `SplitBoundary`) never cancel archived seam loss.
+  - `History::restore_steps_checked` (`Undo` / `Redo`) and non-boundary `Edit` constructors always set `dropped_archived_seams: 0`; `agent_build::compose` sums `dropped_archived_seams` across composed commands.
+  - Kept `src/authoring.rs` and `src/authoring/*.rs` strictly independent of `egui`, `eframe`, `wgpu`, `atelier`, and `i18n` (`AN13`).
+- **Bottom status-bar notice across UI edit paths & all languages (`src/atelier/authoring_ui.rs`, `src/atelier.rs`, `src/atelier/{drafting_ui,segments_ui,seams_ui,shapes_ui,trims_ui,script_ui,i18n,chinese}.rs`, `scripts/zh_cn/zh/v029_archived_notice.tsv`, `AN01`–`AN07`):**
+  - Appends `" · 1 stored seam of archived pieces was removed"` (singular) or `" · {N} stored seams of archived pieces were removed"` (plural) to normal edit status in `EditorTransition::install` (no modal, dialog, or new panel; `0` dropped leaves status unchanged) and tracks `AuthoringUi.last_dropped_archived_seams` so all 11 post-`self.edit(...)` custom-status UI callers (`SlashSpread`, `ReplaceOutline`, `CutAndSew`, `ConvertToHole`, `CutAndExtend`, `UnfoldPiece`, `CleanUpPoints`, `OptimizeCurvePoints`, `MergeAlongSeam`, `ConvertToInternalShape`, `SplitSegment`, `RunScript`) and the two-step `Id::ExtendLineEnds` loop preserve the notice rather than clobbering it.
+  - Delegated `Atelier::{edit, edit_named, edit_sequence, undo_steps}` through `EditorTransition`, summing `dropped_archived_seams` in `edit_sequence` and resetting to `0` on failed edits, `pins_ui::validate` rejections, and `Undo`/`Redo`.
+  - Localized singular and plural notices across English, Spanish, and Simplified Chinese (`fc_i18n_tools.py check --strict-complete` clean with `0` English fallbacks) and updated `i18n::status` to translate trailing `" · "` clauses recursively while keeping whole-string lookups first.
+  - Non-GUI paths (`HeadlessSession` in `src/agent_headless.rs` and `session_protocol::Session` in `src/session_protocol.rs`) still compute `Edit.dropped_archived_seams` in core `authoring::apply` / `agent_build::compose` but have no GUI window or bottom status bar.
+
 ## v0.2.9 Track A + Track B join and correction round (`t3/v029-joined`) — 17 December 2026
 
 Joined Track A (`t3/v029-trackA-fix` at `02df0a4`) and Track B (`t3/v029-crossing-lines` at `2732e37`) via a true 2-parent merge (`3509004`), added join parity/hostile coverage (`7c3fb2b`, `09cb749`), and closed all review findings (`B-1`, `B-2`, `L-1`) from `review-v029-joined-carbon.md` without rebasing or moving either source branch, while keeping `src/garment/curves.rs` unchanged (`0` diff lines from merge-base `cba3e23`) and `0` new non-test `.unwrap()`/`.expect()`/`panic!()`/`catch_unwind`:

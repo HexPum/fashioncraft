@@ -1304,15 +1304,34 @@ impl Atelier {
                     .and_then(|e| Some((e.panel.clone(), e.edge.clone()?)))
                     .ok_or("Select an internal line first")?;
                 let mut extended = false;
+                let mut dropped = 0usize;
+                let mut last_ok_base: Option<String> = None;
                 for at_start in [true, false] {
-                    extended |= self.edit(fashioncraft::authoring::Command::ExtendLine {
+                    if self.edit(fashioncraft::authoring::Command::ExtendLine {
                         panel: panel.clone(),
                         line: line.clone(),
                         at_start,
-                    });
+                    }) {
+                        extended = true;
+                        let step_dropped = self.authoring.last_dropped_archived_seams;
+                        dropped += step_dropped;
+                        let base = if step_dropped > 0 {
+                            self.status
+                                .rsplit_once(" · ")
+                                .map_or(self.status.as_str(), |(prefix, _)| prefix)
+                                .to_owned()
+                        } else {
+                            self.status.clone()
+                        };
+                        last_ok_base = Some(base);
+                    }
                 }
                 if !extended {
                     return Err(self.status.clone());
+                }
+                self.authoring.last_dropped_archived_seams = dropped;
+                if let Some(base) = last_ok_base {
+                    self.status = authoring_ui::status_with_archived_notice(base, dropped);
                 }
             }
             Id::UnfoldPiece => {

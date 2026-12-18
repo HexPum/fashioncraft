@@ -5104,6 +5104,7 @@ pub(super) fn chinese(text: &str) -> Option<&'static str> {
         "Nothing to delete" => "没有可删除的内容",
         "Texture (this piece only)" => "贴图（仅此裁片）",
         "Repeat and turn apply only to the selected piece" => "重复和旋转仅应用于所选裁片",
+        "1 stored seam of archived pieces was removed" => "已移除已归档裁片的 1 条已保存缝线",
         "+ Add layer" => "+ 添加缝合层",
         _ => return None,
     })
@@ -5293,6 +5294,10 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
     (
         "{} of {} seams differ by more than 1 mm: {}",
         "有 {} 条缝线（共 {} 条）相差超过 1 mm：{}",
+    ),
+    (
+        "{} stored seams of archived pieces were removed",
+        "已移除已归档裁片的 {} 条已保存缝线",
     ),
 ];
 
