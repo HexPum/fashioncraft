@@ -1861,7 +1861,12 @@ fn cs14_gpu_positions_w_reports_nonfinite_and_1e30_sentinels_but_allows_singular
     assert_state_bits_eq(&s_1e30, &before_1e30, "CS14 GPU 1e30 sentinel rollback");
 }
 
-// CS15 (Commits 1..4 — CPU): Working garments keep their exact b59771d positions, bit for bit!
+// CS15 (Commits 1..4 — CPU): Representative regimes where `h.inverse()` of the shifted local
+// Hessian is finite (with finite determinant) preserve their exact `b59771d` trajectories bit for
+// bit. (When IEEE-754 cancellation in the Gershgorin shift `1e-8 - lower + 0.01 * inertia` yields
+// an exactly singular shifted Hessian around `~1e15–1e17`, `b59771d` left that vertex unmoved for
+// that sweep whereas `884bdb7` moves it along the `solve_spd(h, -g)` / `-g / trace(h)` descent
+// fallback, so trajectories in that singular-shift regime intentionally differ.)
 #[test]
 fn cs15_working_garments_preserve_exact_b59771d_positions_bit_for_bit() {
     // Fixture 1: Nonmatching two_panel_demo (anisotropic grain 0/45 deg, pins, seam, gravity).
@@ -1987,9 +1992,11 @@ fn cs15_working_garments_preserve_exact_b59771d_positions_bit_for_bit() {
         }
     }
 
-    // Exact IEEE-754 SHA-256 bit-fingerprints at base commit `b59771d`: measured to match
-    // identically on both Linux x86_64 and macOS aarch64 for H1–H3; other untested targets
-    // remain gated here and still run the finiteness and `MIN_INITIAL_FACE_CROSS_SQ` checks above.
+    // Exact IEEE-754 SHA-256 bit-fingerprints at base commit `b59771d` on representative regimes
+    // where `h.inverse()` of the shifted local Hessian is finite (with finite determinant):
+    // measured to match identically on both Linux x86_64 and macOS aarch64 for H1–H3; other
+    // untested targets remain gated here and still run finiteness and `MIN_INITIAL_FACE_CROSS_SQ`
+    // checks above.
     #[cfg(any(
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64"),
@@ -1997,15 +2004,15 @@ fn cs15_working_garments_preserve_exact_b59771d_positions_bit_for_bit() {
     {
         assert_eq!(
             h1, "08e077e9c1a402461a60181bff260e4cf3634a32cdff52d47035bd59ceb83097",
-            "CS15 Fixture 1 (two_panel_demo) drifted from b59771d bit-for-bit trajectory"
+            "CS15 Fixture 1 (two_panel_demo, finite shifted h.inverse()) drifted from b59771d bit-for-bit trajectory"
         );
         assert_eq!(
             h2, "b5ea082972a11c14dfa8448b50b2c7a8abbd800628bfd206d88bcb511e3c2ff9",
-            "CS15 Fixture 2 (solidified + damped + friction + floor) drifted from b59771d"
+            "CS15 Fixture 2 (solidified + damped + friction + floor, finite shifted h.inverse()) drifted from b59771d"
         );
         assert_eq!(
             h3, "ffe603cffbb2d7fb4a226d5926256a001933aaa204a04ccfb640bbbc9747a889",
-            "CS15 Fixture 3 (SeamFold + split-substep fall) drifted from b59771d"
+            "CS15 Fixture 3 (SeamFold + split-substep fall, finite shifted h.inverse()) drifted from b59771d"
         );
     }
     let _ = (&h1, &h2, &h3);
