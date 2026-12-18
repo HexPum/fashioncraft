@@ -1,5 +1,13 @@
 # Repository handoff
 
+## v0.2.9 community fixes (`t3/v029-comunidad` from `803163a`) — 18 December 2026
+
+No physics, solver or file-format change.
+
+- **Windows installer (`#77`; `packaging/windows/fashioncraft.wxs`, `tests/windows_installer.rs`):** the app's fonts folder was declared with the Id `FontsFolder`, a Windows Installer system folder property, so it resolved to `C:\Windows\Fonts`. A per-user install cannot write there and upgrading failed with "Access denied". The folder is now `AppFontsFolder` (still `<install>\assets\fonts`, where the app reads the font) and its component has a new GUID. A CPU test rejects any nested `<Directory>` that reuses a system folder Id. **Not yet verified on Windows** (clean install, upgrade from 0.2.7 and 0.2.8, the in-app updater). A machine where the 0.2.8 upgrade already failed may need the old install removed first.
+- **Hole edges in 2D Edit (`#78`, contributed):** pressing or dragging the edge of a hole now selects it and the seam under the cursor, as for internal lines, so Delete no longer removes a seam selected earlier, possibly on another piece. Right-clicking a hole edge still does not select it. Test: `board::tests::dragging_hole_edge_selects_it_and_clears_stale_seam`.
+- **Pleats window (`#68`, `#69`, `#76`, contributed):** "Single pleat" has its own title and no longer overwrites the count of the Pleats window; the window has Cancel, Apply and "Lay pleats" (lays and closes). Enter lays and closes and Esc closes **only while the pointer is over the window**: the window stays open while the segment is picked on the board, where Enter closes a shape or ends a line and Esc cancels a draft. Tests in `pleats_ui::tests`, including `keys_pressed_off_the_window_reach_the_board`.
+
 ## v0.2.9 `final-fix2` (`M1`–`M3`, `L1`, `H1`) (`t3/v029-final-fix2` from `884bdb7`) — 18 December 2026
 
 Closes the final review findings on `t3/v029-final-fix2` from `884bdb7` with **zero physics or `local_step` / `gpu_vbd` runtime changes**:
@@ -946,7 +954,7 @@ project as it was then.
   - A concave corner graded only on the cut line (layer 1) can snap to an adjacent curve sample. A probe measured 0.725 mm, with its allowances lost.
   - A layer-1 rule off the outer cut ring is projected onto the sew outline without a note.
 - **Limitations of the Delete rounds** (separate review of `c73f851`):
-  - Fixed after v0.2.8: dragging the edge of a hole (`Part::Path` on a hole) left an earlier boundary and seam selected, even from another piece, and Delete then removed that seam. `focus_edit_drag_for_part` now treats hole edges like internal lines (`board::is_inner_boundary`): pressing one selects it and the seam under the cursor. Test: `board::tests::dragging_hole_edge_selects_it_and_clears_stale_seam`.
+  - Dragging the edge of a hole (`Part::Path` on a hole) leaves an earlier boundary and seam selected, even from another piece. Delete then removes that seam. Ctrl+Z restores it. Fixed in v0.2.9 (see "v0.2.9 community fixes").
   - Dragging an already selected internal line keeps an open 2D context menu or seam card. While the menu is open, it blocks Delete and the other shortcuts until Esc or a click elsewhere.
 - **Resuming reverted work in v0.2.9:** the reverted commits stay ancestors of this branch. Merging `t3/v028-dxf-r7` or `t3/v028-d2-r4` as they are would apply only their last delta. Revert `d8c2a99` or `da07fd6` first, or rebuild those branches on the new base.
 - **Verification (13 December 2026, macOS arm64, CPU, at `7d79a7c`):**

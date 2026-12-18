@@ -65,7 +65,7 @@ impl Atelier {
         let title = t(self.authoring.pleats.title());
         let mut open = true;
         let mut action = None;
-        egui::Window::new(title)
+        let shown = egui::Window::new(title)
             .id(egui::Id::new("pleats_window"))
             .open(&mut open)
             .default_width(280.)
@@ -117,8 +117,12 @@ impl Atelier {
                 ui.separator();
                 action = dialog_buttons(ui, ui_lang, target.is_some());
             });
+        // The window stays open while the segment is picked on the board, where Enter closes a
+        // shape or ends a line and Esc cancels a draft: the keys are the window's only while the
+        // pointer is over it.
+        let over_window = shown.is_some_and(|w| w.response.contains_pointer());
         if action.is_none() {
-            action = dialog_keys(ctx, target.is_some());
+            action = window_keys(ctx, target.is_some(), over_window);
         }
         let lay = matches!(action, Some(DialogAction::Apply | DialogAction::Ok));
         if matches!(action, Some(DialogAction::Ok | DialogAction::Cancel)) {
@@ -153,6 +157,16 @@ enum DialogAction {
     Ok,
     /// Close the window without laying pleats.
     Cancel,
+}
+
+/// The window's keys, only while the pointer is over it: elsewhere Enter and Esc stay the
+/// board's.
+fn window_keys(ctx: &egui::Context, can_lay: bool, over_window: bool) -> Option<DialogAction> {
+    if over_window {
+        dialog_keys(ctx, can_lay)
+    } else {
+        None
+    }
 }
 
 /// Enter lays the pleats and closes the window, Esc closes it; not while a field is typed in.
@@ -202,7 +216,7 @@ fn dialog_buttons(
 
 #[cfg(test)]
 mod tests {
-    use super::{DialogAction, PleatsUi, dialog_buttons, dialog_keys, i18n};
+    use super::{DialogAction, PleatsUi, dialog_buttons, dialog_keys, i18n, window_keys};
     use eframe::egui;
 
     /// One frame of the buttons and keys: what they asked for, and each label with its centre.
@@ -288,6 +302,38 @@ mod tests {
             key(&ctx, egui::Key::Escape, true),
             Some(DialogAction::Cancel)
         );
+    }
+
+    /// With the pointer on the board, Enter and Esc stay the board's (closing a shape, ending
+    /// a line, cancelling a draft) and lay nothing.
+    #[test]
+    fn keys_pressed_off_the_window_reach_the_board() {
+        let ctx = egui::Context::default();
+        for key in [egui::Key::Enter, egui::Key::Escape] {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut action = None;
+            let mut left = false;
+            ctx.run_ui(
+                egui::RawInput {
+                    events: vec![event(true), event(false)],
+                    ..Default::default()
+                },
+                |ui| {
+                    action = window_keys(ui.ctx(), true, false);
+                    left = ui.input(|i| i.key_pressed(key));
+                },
+            )
+            .textures_delta
+            .clear();
+            assert_eq!(action, None, "{key:?} laid or closed pleats off the window");
+            assert!(left, "{key:?} was taken from the board");
+        }
     }
 
     #[test]
