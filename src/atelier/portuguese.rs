@@ -5546,9 +5546,9 @@ pub(super) fn portuguese(text: &str) -> Option<&'static str> {
         }
         "+ Add layer" => "+ Adicionar camada",
         "1 stored seam of archived pieces was removed" => {
-            "1 costura salva de peças arquivadas foi removida"
+            "1 costura armazenada de peças arquivadas foi removida"
         }
-        "Lay the pleats and close the window" => "Aplicar as pregas e fechar a janela",
+        "Lay the pleats and close the window" => "Dispor as pregas e fechar a janela",
         "Non-finite VBD local energy, gradient, or Hessian; state unchanged" => {
             "Energia local, gradiente ou Hessiana do VBD não finitos; estado inalterado"
         }
@@ -5772,11 +5772,11 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
     ),
     (
         "OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement",
-        "Face degenerada do OGC em {} em ({}, {}) cm; passo rejeitado — desfaça ou redefina a disposição",
+        "Face degenerada no OGC em {}, na posição ({}, {}) cm; etapa rejeitada — desfaça ou redefina a disposição",
     ),
     (
         "{} stored seams of archived pieces were removed",
-        "{} costuras salvas de peças arquivadas foram removidas",
+        "{} costuras armazenadas de peças arquivadas foram removidas",
     ),
 ];
 

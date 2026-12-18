@@ -336,6 +336,45 @@ mod tests {
         }
     }
 
+    /// The window reads the pointer as over it only inside its own rectangle, as the board
+    /// relies on: a real `egui::Window`, two frames per position (egui hit-tests against the
+    /// previous frame's layout).
+    #[test]
+    fn the_window_knows_when_the_pointer_is_over_it() {
+        let ctx = egui::Context::default();
+        let over_at = |pos: egui::Pos2| {
+            let mut over = false;
+            for _ in 0..3 {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![egui::Event::PointerMoved(pos)],
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(800., 600.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let shown = egui::Window::new("Pleats")
+                            .id(egui::Id::new("pleats_window"))
+                            .fixed_pos([100., 100.])
+                            .fixed_size([200., 120.])
+                            .show(ui.ctx(), |ui| {
+                                ui.label("pleats");
+                            });
+                        over = shown.is_some_and(|w| w.response.contains_pointer());
+                    },
+                )
+                .textures_delta
+                .clear();
+            }
+            over
+        };
+        assert!(over_at(egui::pos2(180., 160.)), "pointer inside the window");
+        assert!(!over_at(egui::pos2(600., 500.)), "pointer on the board");
+        assert!(over_at(egui::pos2(150., 140.)), "back inside the window");
+    }
+
     #[test]
     fn without_a_segment_only_cancel_acts() {
         let ctx = egui::Context::default();

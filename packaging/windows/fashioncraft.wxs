@@ -15,7 +15,9 @@
     <!-- Files in the user's profile: each component keeps its key path in HKCU and removes its
          folders on uninstall, as Windows Installer requires there (ICE38, ICE64). Components with
          files and a registry key path need a fixed GUID (WiX cannot generate one, WIX0230); never
-         change these, or upgrades leave the old files behind. -->
+         change these, or upgrades leave the old files behind. The one exception is a component
+         whose folder changes, which the component rules require to get a new GUID (the fonts
+         component did in 0.2.9, #77). -->
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="FashionCraft">
