@@ -1062,6 +1062,10 @@ const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "Intersección inicial OGC entre las caras {} y {}; restablece o recoloca antes de simular",
     ),
     (
+        "OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement",
+        "Cara degenerada OGC en {} en ({}, {}) cm; paso rechazado — deshaz o restablece la colocación",
+    ),
+    (
         "All {} seams match within 1 mm",
         "Las {} costuras coinciden dentro de 1 mm",
     ),
@@ -7761,6 +7765,114 @@ mod tests {
                     .chars()
                     .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
             "ZH status did not localize edge name: {zh_status}"
+        );
+    }
+
+    #[test]
+    fn cs08b_degenerate_face_status_translates_in_en_es_zh() {
+        use fashioncraft::{
+            garment::{CompiledGarment, template::PanelRange},
+            model::{Material, Mesh, State, Triangle},
+            vbd::{VbdSettings, VbdSolver},
+        };
+        use glam::{DMat2, DVec2, DVec3};
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            sync::Arc,
+        };
+
+        // Trigger the actual Commit 2 pre-commit refusal message from VbdSolver::step!
+        let (base_m, height_m) = (0.0127, 0.00244);
+        let uv = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(base_m, 0.0),
+            DVec2::new(0.5 * base_m, height_m),
+        ];
+        let x = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(base_m, 0.0, 0.0),
+            DVec3::new(0.5 * base_m, height_m, 0.0),
+        ];
+        let dm = DMat2::from_cols(uv[1] - uv[0], uv[2] - uv[0]);
+        let area = 0.5 * dm.determinant().abs();
+        let mat = Material::default();
+        let mass = area * mat.density / 3.0;
+        let mut boundaries = BTreeMap::new();
+        boundaries.insert("base".into(), vec![0, 1]);
+        boundaries.insert("right".into(), vec![1, 2]);
+        boundaries.insert("left".into(), vec![2, 0]);
+        let g = Arc::new(CompiledGarment {
+            mesh: Mesh {
+                uv: uv.clone(),
+                triangles: vec![Triangle {
+                    vertices: [0, 1, 2],
+                    rest: [uv[0], uv[1], uv[2]],
+                    inv_dm: dm.inverse(),
+                    area,
+                    material: 0,
+                }],
+                hinges: vec![],
+                rest_area: vec![area / 3.0; 3],
+                masses: vec![mass; 3],
+                pins: vec![None; 3],
+            },
+            initial_state: State {
+                x: x.clone(),
+                v: vec![DVec3::ZERO; 3],
+                time: 0.0,
+            },
+            arrangement_positions: x,
+            legacy_pins: vec![None; 3],
+            authored_holds: vec![false; 3],
+            inert: vec![false; 3],
+            layers: vec![],
+            solid: vec![],
+            pressure: vec![],
+            lines: vec![],
+            materials: vec![mat],
+            vertex_material: vec![0; 3],
+            seams: vec![],
+            junction_vertices: BTreeSet::new(),
+            extra_seam_exclusions: vec![],
+            panels: vec![PanelRange {
+                id: "sleeve-left".into(),
+                vertices: 0..3,
+                triangles: 0..1,
+                material: 0,
+                boundaries,
+            }],
+            warnings: vec![],
+        });
+        let mut state = g.initial_state.clone();
+        let dt = 1.0 / 256.0;
+        state.v[2] = DVec3::new(0.0, -height_m / dt, 0.0);
+        let mut solver = VbdSolver::new(g, None, &state).unwrap();
+        let settings = VbdSettings {
+            dt,
+            iterations: 16,
+            damping: 0.0,
+            gravity: DVec3::ZERO,
+            max_substeps: 1,
+            ..Default::default()
+        };
+        let en_err = solver
+            .step(&mut state, &settings, None)
+            .expect_err("must refuse collapsed face");
+
+        assert_eq!(status(Language::English, &en_err).as_ref(), en_err);
+        let es = status(Language::Spanish, &en_err);
+        let zh = status(Language::Chinese, &en_err);
+        assert!(
+            !es.is_empty() && es.as_ref() != en_err,
+            "Spanish status fell back to English for: {en_err:?}"
+        );
+        assert!(
+            !zh.is_empty() && zh.as_ref() != en_err && zh != es,
+            "Chinese status fell back to English for: {en_err:?} -> {zh:?}"
+        );
+        assert!(
+            zh.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "Chinese status lacks CJK characters: {zh:?}"
         );
     }
 }

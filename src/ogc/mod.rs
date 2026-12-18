@@ -24,4 +24,4 @@ mod world;
 pub use incidence::ContactIncidence;
 pub use simd::CpuContactKernel;
 pub use world::{ContactSet, DetectionProfile, OgcSettings, OgcWorld};
-pub(crate) use world::{OgcWorldSnapshot, initial_face_is_degenerate};
+pub(crate) use world::{MIN_INITIAL_FACE_CROSS_SQ, OgcWorldSnapshot, initial_face_is_degenerate};

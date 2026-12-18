@@ -937,6 +937,63 @@ impl VbdSolver {
         }
         value
     }
+    /// Format a degenerate-face rejection naming the piece, 2D rest centroid in cm, and plain
+    /// recovery actions while preserving the `"OGC degenerate face"` substring.
+    fn degenerate_face_error(&self, triangle_index: usize) -> String {
+        let piece = self
+            .garment
+            .panels
+            .iter()
+            .find(|p| p.triangles.contains(&triangle_index))
+            .map_or("garment", |p| p.id.as_str());
+        let tri = &self.garment.mesh.triangles[triangle_index];
+        let uv = (self.garment.mesh.uv[tri.vertices[0]]
+            + self.garment.mesh.uv[tri.vertices[1]]
+            + self.garment.mesh.uv[tri.vertices[2]])
+            / 3.0;
+        let clean_cm = |m: f64| {
+            let cm = m * 100.0;
+            if cm.abs() < 0.05 { 0.0 } else { cm }
+        };
+        format!(
+            "OGC degenerate face on {piece} at ({:.1}, {:.1}) cm; step rejected — undo or reset the arrangement",
+            clean_cm(uv.x),
+            clean_cm(uv.y),
+        )
+    }
+
+    /// Pre-commit finiteness and face-area check shared by CPU (`VbdSolver::step_once`) and GPU
+    /// (`GpuVbd::step_inner`).
+    ///
+    /// Runs before any mutation of `state` (`x`, `v`, `time`): verifies `new_x`, derived
+    /// velocities `(new_x - state.x) / dt`, and `state.time + dt` are finite, and verifies every
+    /// triangle satisfies `|(x1 - x0) × (x2 - x0)|² > 1e-24`.
+    pub(crate) fn validate_pre_commit(
+        &self,
+        state: &State,
+        new_x: &[DVec3],
+        dt: f64,
+    ) -> Result<(), String> {
+        let n = self.garment.mesh.uv.len();
+        if new_x.len() < n || !(state.time + dt).is_finite() {
+            return Err("Non-finite VBD result; state unchanged".into());
+        }
+        for (i, &position) in new_x.iter().take(n).enumerate() {
+            let velocity = (position - state.x[i]) / dt;
+            if !position.is_finite() || !velocity.is_finite() {
+                return Err("Non-finite VBD result; state unchanged".into());
+            }
+        }
+        for (ti, tri) in self.garment.mesh.triangles.iter().enumerate() {
+            let [a, b, c] = tri.vertices.map(|i| new_x[i]);
+            let cross_sq = (b - a).cross(c - a).length_squared();
+            if !(cross_sq > crate::ogc::MIN_INITIAL_FACE_CROSS_SQ) {
+                return Err(self.degenerate_face_error(ti));
+            }
+        }
+        Ok(())
+    }
+
     /// State is committed only after a finite step. Fixed geometry never moves.
     pub fn step(
         &mut self,
@@ -1165,6 +1222,7 @@ impl VbdSolver {
         if (0..n).any(|i| !contacts.contains(i, x[i], 1e-10)) {
             return Err("OGC trust-region invariant failed".into());
         }
+        self.validate_pre_commit(state, &x, dt)?;
         for (i, position) in x.iter().take(n).enumerate() {
             state.v[i] = (*position - state.x[i]) / dt;
             state.x[i] = *position;
@@ -1189,6 +1247,36 @@ impl VbdSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_pre_commit_rejects_velocity_and_time_overflow_from_finite_positions() {
+        let g = Arc::new(
+            crate::garment::GarmentTemplate::two_panel_demo()
+                .compile()
+                .unwrap(),
+        );
+        let state = g.initial_state.clone();
+        let solver = VbdSolver::new(g, None, &state).unwrap();
+
+        // Finite `new_x` and finite `state.x` whose derived velocity `(new_x - state.x) / dt`
+        // overflows `f64::MAX`.
+        let mut far_x = state.x.clone();
+        far_x[0] = DVec3::new(1.0e304, 0.0, 0.0);
+        assert!(
+            solver.validate_pre_commit(&state, &far_x, 1.0e-6).is_err(),
+            "derived velocity overflow from finite positions must be rejected before commit"
+        );
+
+        // Finite `state.time` whose `state.time + dt` overflows `f64::MAX`.
+        let mut late_state = state.clone();
+        late_state.time = f64::MAX;
+        assert!(
+            solver
+                .validate_pre_commit(&late_state, &state.x, 1.0e308)
+                .is_err(),
+            "time + dt overflow must be rejected before commit"
+        );
+    }
 
     #[test]
     fn set_garment_synchronizes_stitch_stiffnesses_and_step_result() {

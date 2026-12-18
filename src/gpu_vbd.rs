@@ -770,6 +770,7 @@ impl GpuVbd {
         } else {
             Default::default()
         };
+        solver.validate_pre_commit(state, &current, dt)?;
         for (i, position) in current[..n].iter().enumerate() {
             if g.mesh.pins[i].is_none() {
                 state.v[i] = (*position - state.x[i]) / dt;

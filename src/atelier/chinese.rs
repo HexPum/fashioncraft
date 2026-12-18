@@ -5294,6 +5294,10 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "{} of {} seams differ by more than 1 mm: {}",
         "有 {} 条缝线（共 {} 条）相差超过 1 mm：{}",
     ),
+    (
+        "OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement",
+        "{} 在 ({}, {}) cm 处出现 OGC 退化三角面；该步已拒绝，请撤销或重置排布",
+    ),
 ];
 
 /// Messages of the interface that carry values, past the Spanish status templates: the
