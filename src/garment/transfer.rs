@@ -149,6 +149,140 @@ pub fn superimpose_positions(
         .collect()
 }
 
+/// How far past the clearance a piece's sewn points may lie from its partner's and still
+/// count as on its seam (m). Superimpose then lays the piece where it is, as v0.2.7 did: a
+/// piece the app placed on its seam (a band collar standing on its neckline, within 9 mm), or
+/// one laid by an earlier press (its seam open by the clearance), is not moved again.
+pub const SEAM_REACH: f64 = 0.01;
+
+/// How Superimpose (Over, Under) brought a piece to its seam before laying it on the surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SeamApproach {
+    /// Moved rigidly by this translation, no rotation, so its sewn points meet the partner's.
+    Brought(DVec3),
+    /// Its sewn points already lie within the clearance plus [`SEAM_REACH`] of the partner's
+    /// (this is the translation it would have taken); not moved.
+    AlreadyOnSeam(DVec3),
+    /// No compiled seam joins it to the target pieces: laid where it is, as v0.2.7 did.
+    NoSewnPoints,
+    /// Its seam runs against the partner's there (the piece faces the other way, turned more
+    /// than a quarter turn from its target): a translation would cross the seam's ends and
+    /// leave it inside out to its seam, so it is laid where it is, as v0.2.7 did. This is
+    /// the translation it would have taken.
+    TurnedAway(DVec3),
+    /// Its sewn points need different moves (sewn to two places, one already closed): the
+    /// translation would open some sewn pair by more than [`SEAM_REACH`], so it is laid where
+    /// it is, as v0.2.7 did. This is the translation it would have taken.
+    WouldOpenSeam(DVec3),
+}
+
+/// Geometric median of `points` (Weiszfeld iterations from their mean): the point with the
+/// least summed distance to them, which a few stray points cannot drag far.
+fn geometric_median(points: &[DVec3]) -> DVec3 {
+    let mut m = points.iter().sum::<DVec3>() / points.len().max(1) as f64;
+    for _ in 0..100 {
+        let (mut sum, mut weight) = (DVec3::ZERO, 0.);
+        for p in points {
+            let w = 1. / p.distance(m).max(1e-9);
+            sum += *p * w;
+            weight += w;
+        }
+        let next = sum / weight;
+        let step = next.distance(m);
+        m = next;
+        if step < 1e-12 {
+            break;
+        }
+    }
+    m
+}
+
+/// Superimpose (Over, Under) for piece `panel` of `garment`, its cloth at `x`, onto the pieces
+/// `partners` it is sewn to: first brought along its seam, then laid on their surface by
+/// [`superimpose_positions`] (`axis`, `over`, `offset` as there). The bring is one rigid
+/// translation, the geometric median of the steps from each of the piece's sewn points to the
+/// partner point sewn to it, so the piece keeps its shape and side and cannot flip. It is
+/// skipped when that step is within `offset` + [`SEAM_REACH`]: the piece is already on its
+/// seam; when the piece's seam runs against the partner's ([`SeamApproach::TurnedAway`]);
+/// and when it would open any sewn pair by more than [`SEAM_REACH`]
+/// ([`SeamApproach::WouldOpenSeam`]). A skipped piece is laid exactly as v0.2.7 laid it.
+/// Returns the piece's new positions, in vertex order, and how it was brought; `None`
+/// when the piece is not in the garment or its partners have no triangles to lie on.
+pub fn superimpose_along_seams(
+    garment: &super::CompiledGarment,
+    x: &[DVec3],
+    panel: &str,
+    partners: &std::collections::BTreeSet<&str>,
+    axis: DVec3,
+    over: bool,
+    offset: f64,
+) -> Option<(Vec<DVec3>, SeamApproach)> {
+    let range = &garment.panels.iter().find(|r| r.id == panel)?.vertices;
+    let theirs: Vec<_> = garment
+        .panels
+        .iter()
+        .filter(|p| partners.contains(p.id.as_str()))
+        .collect();
+    let triangles: Vec<[usize; 3]> = theirs
+        .iter()
+        .flat_map(|p| garment.mesh.triangles[p.triangles.clone()].iter())
+        .map(|t| t.vertices)
+        .collect();
+    if triangles.is_empty() {
+        return None;
+    }
+    let inside = |side: &[(usize, f64); 2], r: &std::ops::Range<usize>| {
+        r.contains(&side[0].0) && side.iter().all(|&(v, w)| w == 0. || r.contains(&v))
+    };
+    let at = |side: &[(usize, f64); 2]| side.iter().map(|&(v, w)| x[v] * w).sum::<DVec3>();
+    // Sewn pairs seam by seam, in seam order: (the piece's point, the partner's point).
+    let sewn: Vec<Vec<(DVec3, DVec3)>> = garment
+        .seams
+        .iter()
+        .map(|s| {
+            s.pairs
+                .iter()
+                .flat_map(|[a, b]| [(a, b), (b, a)])
+                .filter(|(mine, other)| {
+                    inside(mine, range) && theirs.iter().any(|p| inside(other, &p.vertices))
+                })
+                .map(|(mine, other)| (at(mine), at(other)))
+                .collect()
+        })
+        .collect();
+    let steps: Vec<DVec3> = sewn.iter().flatten().map(|(m, o)| *o - *m).collect();
+    let approach = if steps.is_empty() {
+        SeamApproach::NoSewnPoints
+    } else {
+        let step = geometric_median(&steps);
+        // Along each seam, whether the piece's sewn edge runs with the partner's or against it.
+        let along: f64 = sewn
+            .iter()
+            .flat_map(|s| s.windows(2))
+            .map(|w| (w[1].0 - w[0].0).dot(w[1].1 - w[0].1))
+            .sum();
+        let opens = sewn
+            .iter()
+            .flatten()
+            .any(|(m, o)| (*o - *m - step).length() > (*o - *m).length() + SEAM_REACH);
+        if step.length() <= offset + SEAM_REACH {
+            SeamApproach::AlreadyOnSeam(step)
+        } else if along < 0. {
+            SeamApproach::TurnedAway(step)
+        } else if opens {
+            SeamApproach::WouldOpenSeam(step)
+        } else {
+            SeamApproach::Brought(step)
+        }
+    };
+    let mut moved = x[range.clone()].to_vec();
+    if let SeamApproach::Brought(step) = approach {
+        moved.iter_mut().for_each(|p| *p += step);
+    }
+    let laid = superimpose_positions(&moved, x, &triangles, axis, over, offset);
+    Some((laid, approach))
+}
+
 /// Fold arrangement: the part of `panel` on one side of the straight line through its
 /// material points `line` (left of it, looking from the first point to the second; right of it
 /// when `other_side`) turned about that line as it lies in `x`, so the piece starts folded

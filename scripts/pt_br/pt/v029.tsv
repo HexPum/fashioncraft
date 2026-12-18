@@ -9,3 +9,8 @@ status	Line prolonged to {}, with a new point there	Linha prolongada até {}, co
 status	Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged (vertex {})	Energia local, gradiente ou Hessiana do VBD na GPU não finitos; estado inalterado (vértice {})
 status	OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement	Face degenerada no OGC em {}, na posição ({}, {}) cm; etapa rejeitada — desfaça ou redefina a disposição
 status	{} stored seams of archived pieces were removed	{} costuras armazenadas de peças arquivadas foram removidas
+status	{} laid over the pieces they are sewn to	Sobreposição acima das peças costuradas: {}
+status	{} laid under the pieces they are sewn to	Sobreposição abaixo das peças costuradas: {}
+status	not brought along a seam, no sewn points: {}	sem aproximar da costura, sem pontos costurados: {}
+status	not brought along a seam, turned away from it: {}	sem aproximar da costura, virada no sentido contrário: {}
+status	not brought along a seam, it would open a sewn part: {}	sem aproximar da costura, abriria uma parte já costurada: {}

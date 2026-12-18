@@ -899,6 +899,26 @@ pub(super) fn tr_any(language: Language, text: &str) -> &str {
 /// is in the translation, in the same order.
 const STATUS_TEMPLATES: &[(&str, &str)] = &[
     (
+        "{} laid over the pieces they are sewn to",
+        "Superposición encima de sus piezas cosidas: {}",
+    ),
+    (
+        "{} laid under the pieces they are sewn to",
+        "Superposición debajo de sus piezas cosidas: {}",
+    ),
+    (
+        "not brought along a seam, no sewn points: {}",
+        "sin acercar a su costura, sin puntos cosidos: {}",
+    ),
+    (
+        "not brought along a seam, turned away from it: {}",
+        "sin acercar a su costura, girada en sentido contrario: {}",
+    ),
+    (
+        "not brought along a seam, it would open a sewn part: {}",
+        "sin acercar a su costura, abriría una parte ya cosida: {}",
+    ),
+    (
         "Piece traced on the body ({} % stretch on average) · simulate to settle",
         "Pieza trazada sobre el cuerpo ({} % de estiramiento medio) · simula para asentarla",
     ),
@@ -8075,6 +8095,43 @@ mod tests {
             zh.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
             "Chinese status lacks CJK characters: {zh:?}"
         );
+    }
+
+    #[test]
+    fn superimpose_status_lines_translate_whole_in_es_zh_and_pt() {
+        use super::super::activation_ui::superimpose_status;
+        let english_words = [
+            "laid", "pieces", "piece", "simulate", "brought", "seam", "sewn", "turned", "open",
+        ];
+        for over in [true, false] {
+            for (moved, not_brought) in [
+                (1, [0, 0, 0]),
+                (3, [0, 0, 0]),
+                (1, [1, 0, 0]),
+                (2, [0, 1, 0]),
+                (2, [0, 0, 1]),
+                (5, [1, 2, 2]),
+            ] {
+                let en = superimpose_status(moved, over, not_brought);
+                assert_eq!(status(Language::English, &en).as_ref(), en);
+                for language in [Language::Spanish, Language::Chinese, Language::Portuguese] {
+                    let out = status(language, &en);
+                    let left: Vec<_> = english_words
+                        .iter()
+                        .filter(|w| out.split(|c: char| !c.is_alphabetic()).any(|t| t == **w))
+                        .collect();
+                    assert!(
+                        left.is_empty(),
+                        "{language:?}: {en:?} -> {out:?} keeps {left:?}"
+                    );
+                    assert_eq!(
+                        out.matches(" · ").count(),
+                        en.matches(" · ").count(),
+                        "{language:?}: {out:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -5778,6 +5778,26 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "{} stored seams of archived pieces were removed",
         "{} costuras armazenadas de peças arquivadas foram removidas",
     ),
+    (
+        "{} laid over the pieces they are sewn to",
+        "Sobreposição acima das peças costuradas: {}",
+    ),
+    (
+        "{} laid under the pieces they are sewn to",
+        "Sobreposição abaixo das peças costuradas: {}",
+    ),
+    (
+        "not brought along a seam, no sewn points: {}",
+        "sem aproximar da costura, sem pontos costurados: {}",
+    ),
+    (
+        "not brought along a seam, turned away from it: {}",
+        "sem aproximar da costura, virada no sentido contrário: {}",
+    ),
+    (
+        "not brought along a seam, it would open a sewn part: {}",
+        "sem aproximar da costura, abriria uma parte já costurada: {}",
+    ),
 ];
 
 /// Other messages with values, keyed by their format string, the longest first.
