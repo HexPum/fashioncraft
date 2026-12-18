@@ -196,8 +196,10 @@ fn far_obstacle(offset_z: f64) -> SurfaceMesh {
     }
 }
 
-// CS01 (Commit 1 — CPU): Split-substep partial-commit rollback (12.7 mm x 2.44 mm reference
-// reproducer) AND warmed solver history preservation (catches naive Default::default() resets).
+// CS01 (Commit 1 — CPU): Split-substep refusal rollback (12.7 mm x 2.44 mm reference reproducer,
+// which after Commit 2 refuses pre-commit on substep 0) AND warmed solver history preservation
+// (catches naive Default::default() resets). True substep-0-commit -> substep-1-refuse coverage is
+// pinned by `cs01b_*`, `cs01c_*`, and `cs12b_*` below.
 #[test]
 fn cs01_split_substep_failure_restores_state_and_warm_solver_history_bit_for_bit() {
     // Part A: Cold 12.7 mm x 2.44 mm 1-triangle reference reproducer (2/256 s split into 2 parts).
@@ -254,9 +256,9 @@ fn cs01_split_substep_failure_restores_state_and_warm_solver_history_bit_for_bit
     }
     assert_state_bits_eq(&state_a, &state_b, "CS01-PartB pre-refusal warm twin");
 
-    // Run the collapsing 2-substep fixture against the warmed solver_a so substep 0 mutates
-    // `prediction`, `motion`, `contact_refresh_audit`, and `world.candidates` before substep 1
-    // refuses; rollback must restore solver_a's warm 3-step history bit-for-bit.
+    // Run the collapsing 2-substep fixture against the warmed solver_a (refuses pre-commit on
+    // substep 0 after Commit 2); rollback must preserve solver_a's warm 3-step history bit-for-bit.
+    // (See `cs01c_*` below for a fixture where substep 0 genuinely commits before substep 1 fails.)
     let mut doomed = g.initial_state.clone();
     doomed.time = state_a.time;
     doomed.v[2] = DVec3::new(0.0, -0.00244 * 256.0, 0.0);
@@ -282,6 +284,258 @@ fn cs01_split_substep_failure_restores_state_and_warm_solver_history_bit_for_bit
             &ma,
             &mb,
             &format!("CS01-PartB warm twin metrics round {round}"),
+        );
+    }
+}
+
+/// Helper for a soft pinned triangle with exact dyadic height `9/2048 m` (4.39453125 mm) so that
+/// `dt = 2/256 s`, `v[2].y = -9/16 m/s` (`-0.5625 m/s`) splits into 2 parts where each substep
+/// displacement (`9/4096 m = 2.197 mm`) stays strictly inside the `2.70 mm` OGC ball (`0.45 * 6 mm`)
+/// with zero clipping on both CPU and GPU: substep 0 genuinely commits at `y = 9/4096 m` (exact in
+/// both `f64` and `f32`) and substep 1 collapses to `y = 0` (`|cross|^2 <= 1e-24`).
+fn substep1_degenerate_face_fixture() -> (Arc<CompiledGarment>, State, VbdSettings) {
+    let mut raw = (*single_triangle_garment(0.0127, 9.0 / 2048.0, "substep1_tri")).clone();
+    raw.materials[0].warp = 1e-12;
+    raw.materials[0].weft = 1e-12;
+    raw.materials[0].shear = 1e-12;
+    raw.mesh.pins[0] = Some(raw.initial_state.x[0]);
+    raw.mesh.pins[1] = Some(raw.initial_state.x[1]);
+    let g = Arc::new(raw);
+    let mut state = g.initial_state.clone();
+    state.v[2] = DVec3::new(0.0, -9.0 / 16.0, 0.0);
+    let settings = VbdSettings {
+        dt: 2.0 / 256.0,
+        iterations: 16,
+        damping: 0.0,
+        gravity: DVec3::ZERO,
+        ..Default::default()
+    };
+    (g, state, settings)
+}
+
+// CS01b (M1 — CPU): Genuine multi-substep rollback where substep 0 commits (proved via probe clone)
+// and substep 1 refuses with an OGC degenerate-face error; verifies State, contact_refresh_audit,
+// OgcWorld::fixed_moved, and OgcWorld::candidates are all restored bit-for-bit.
+#[test]
+fn cs01b_multi_substep_substep0_commits_then_substep1_degenerate_face_refusal_rolls_back_bit_for_bit()
+ {
+    let (g, mut state, split_settings) = substep1_degenerate_face_fixture();
+    let before = state.clone();
+
+    // Probe clone proof: substep 0 alone genuinely commits (`Ok`, advances time and positions).
+    {
+        let mut s_probe = before.clone();
+        let mut solver_probe =
+            VbdSolver::new(g.clone(), Some(&far_obstacle(0.0)), &s_probe).unwrap();
+        assert_eq!(solver_probe.parts(&s_probe, &split_settings), 2);
+        solver_probe
+            .step(&mut s_probe, &split_settings.part(2), None)
+            .expect("probe substep 0 must genuinely commit");
+        assert!(
+            s_probe.time > before.time,
+            "probe substep 0 must advance time"
+        );
+        assert_ne!(
+            s_probe.x, before.x,
+            "probe substep 0 must move vertex positions"
+        );
+        let cross_sq = (s_probe.x[1] - s_probe.x[0])
+            .cross(s_probe.x[2] - s_probe.x[0])
+            .length_squared();
+        assert!(
+            cross_sq > 1e-12,
+            "probe substep 0 must remain well above degenerate threshold (got {cross_sq:.3e})"
+        );
+    }
+
+    // Full 2-part step on solver with seeded audit buffer and obstacle move flag.
+    let mut solver = VbdSolver::new(g.clone(), Some(&far_obstacle(0.0)), &state).unwrap();
+    assert!(!solver.world.take_fixed_moved());
+    solver.set_obstacle(&state.x, &far_obstacle(0.002)).unwrap();
+    solver.contact_refresh_audit = Some(vec![0.5, -0.125]);
+    assert_eq!(solver.parts(&state, &split_settings), 2);
+
+    let err = solver
+        .step(&mut state, &split_settings, None)
+        .expect_err("substep 1 degenerate face must refuse full 2-part step");
+    assert!(
+        err.contains("OGC degenerate face"),
+        "expected OGC degenerate face error, got: {err}"
+    );
+    assert_state_bits_eq(&state, &before, "CS01b substep-1 degenerate rollback");
+    assert_eq!(
+        solver.contact_refresh_audit.as_deref(),
+        Some(&[0.5, -0.125][..]),
+        "CS01b must restore contact_refresh_audit after substep-0 commit + substep-1 Err"
+    );
+    assert!(
+        solver.world.take_fixed_moved(),
+        "CS01b must restore OgcWorld::fixed_moved after substep-0 commit + substep-1 Err"
+    );
+
+    // Subsequent valid step must match a brand-new solver bit-for-bit, including
+    // `broad_phase_rebuilds == 1` (proving `OgcWorld::candidates` built during substep 0 rolled back).
+    let mut good_reused = g.initial_state.clone();
+    good_reused.v[2] = DVec3::new(0.0, 0.05, 0.02);
+    let mut good_fresh = good_reused.clone();
+    let mut fresh_solver =
+        VbdSolver::new(g.clone(), Some(&far_obstacle(0.002)), &good_fresh).unwrap();
+    let calm = VbdSettings {
+        dt: 1.0 / 240.0,
+        iterations: 16,
+        ..Default::default()
+    };
+    let m_reused = solver.step(&mut good_reused, &calm, None).unwrap();
+    let m_fresh = fresh_solver.step(&mut good_fresh, &calm, None).unwrap();
+    assert_eq!(
+        m_reused.broad_phase_rebuilds, 1,
+        "OgcWorld::candidates must be restored to pre-step state so broad_phase_rebuilds == 1"
+    );
+    assert_state_bits_eq(&good_reused, &good_fresh, "CS01b reused vs fresh");
+    assert_metrics_deterministic_bits_eq(&m_reused, &m_fresh, "CS01b reused vs fresh metrics");
+}
+
+// CS01c (M1 — CPU): Pins both `Prediction` and `MotionMonitor` restore inside `StepRollback::restore`
+// across a genuine substep-0-commit -> substep-1-refuse split step. Omitting either `self.prediction`
+// or `self.motion` restore changes the next accepted step's State or VbdMetrics relative to an
+// untouched warm twin.
+#[test]
+fn cs01c_multi_substep_rollback_pins_prediction_and_motion_monitor_history() {
+    let mut t = GarmentTemplate::two_panel_demo();
+    t.panels.truncate(1);
+    t.seams.clear();
+    t.fabrics[0].properties.warp = 15.0;
+    t.fabrics[0].properties.weft = 15.0;
+    let p = &mut t.panels[0];
+    p.pattern = Pattern {
+        width: 0.12,
+        height: 0.12,
+        nx: 2,
+        ny: 2,
+    };
+    let mut raw = t.compile().unwrap();
+    // Pick a pinned vertex and a free vertex on the same vertical edge; attach two slack
+    // tension-only springs that remain inactive during calm gravity drape and substep 0, then
+    // overflow the local Hessian on substep 1 when pulled past `rest`.
+    let pinned_v = raw
+        .mesh
+        .pins
+        .iter()
+        .position(Option::is_some)
+        .expect("panel must have a pinned top vertex");
+    // Pick the farthest free vertex directly below `pinned_v` (bottom edge, 0.12 m away).
+    let free_v = (0..raw.mesh.uv.len())
+        .filter(|&i| raw.mesh.pins[i].is_none())
+        .max_by(|&a, &b| {
+            let da = raw.initial_state.x[a].distance(raw.initial_state.x[pinned_v]);
+            let db = raw.initial_state.x[b].distance(raw.initial_state.x[pinned_v]);
+            da.total_cmp(&db)
+        })
+        .expect("panel must have a free vertex");
+    let init_dist = raw.initial_state.x[free_v].distance(raw.initial_state.x[pinned_v]);
+    let spring_rest = init_dist + 0.0050;
+    for _ in 0..2 {
+        raw.lines.push(CompiledLine {
+            vertices: [pinned_v, free_v],
+            rest: spring_rest,
+            stiffness: 1.5e308,
+        });
+    }
+    let g = Arc::new(raw);
+
+    // Warm twin solvers on a supported, damped elastic drape (4 iterations so Prediction's starting
+    // guess directly governs the final iterate, and actual acceleration != gravity so factor < 1).
+    let good_settings = VbdSettings {
+        dt: 1.0 / 120.0,
+        iterations: 4,
+        damping: 0.2,
+        gravity: DVec3::new(0.0, -9.81, 0.0),
+        ..Default::default()
+    };
+    let mut state_a = g.initial_state.clone();
+    let mut state_b = g.initial_state.clone();
+    let mut solver_a = VbdSolver::new(g.clone(), None, &state_a).unwrap();
+    let mut solver_b = VbdSolver::new(g.clone(), None, &state_b).unwrap();
+    for step in 0..4 {
+        let ma = solver_a.step(&mut state_a, &good_settings, None).unwrap();
+        let mb = solver_b.step(&mut state_b, &good_settings, None).unwrap();
+        assert_state_bits_eq(&state_a, &state_b, &format!("CS01c warm step {step}"));
+        assert_metrics_deterministic_bits_eq(&ma, &mb, &format!("CS01c warm metrics {step}"));
+    }
+    assert!(
+        state_a.x[free_v].distance(state_a.x[pinned_v]) < spring_rest - 0.001,
+        "slack spring must remain well below rest during calm warm-up"
+    );
+
+    // Construct a 2-part split step that genuinely commits substep 0 (mutating both `prediction`
+    // and `motion` with a collective velocity impulse) and refuses on substep 1 when the spring engages.
+    let dir = (state_a.x[free_v] - state_a.x[pinned_v]).normalize();
+    let apply_impulse = |s: &mut State| {
+        for (i, v) in s.v.iter_mut().enumerate() {
+            if g.mesh.pins[i].is_none() {
+                *v = dir * 0.65;
+            }
+        }
+    };
+    let mut doomed = state_a.clone();
+    apply_impulse(&mut doomed);
+    let doomed_before = doomed.clone();
+    let split_settings = VbdSettings {
+        dt: 2.0 / 256.0,
+        iterations: 4,
+        damping: 0.2,
+        gravity: DVec3::new(0.0, -9.81, 0.0),
+        ..Default::default()
+    };
+    assert_eq!(solver_a.parts(&doomed, &split_settings), 2);
+
+    // Probe clone proof: substep 0 alone genuinely commits on a warmed twin!
+    {
+        let mut s_probe = g.initial_state.clone();
+        let mut solver_probe = VbdSolver::new(g.clone(), None, &s_probe).unwrap();
+        for _ in 0..4 {
+            solver_probe
+                .step(&mut s_probe, &good_settings, None)
+                .unwrap();
+        }
+        apply_impulse(&mut s_probe);
+        let probe_before = s_probe.clone();
+        solver_probe
+            .step(&mut s_probe, &split_settings.part(2), None)
+            .expect("CS01c probe substep 0 must genuinely commit");
+        assert!(s_probe.time > probe_before.time);
+        assert_ne!(s_probe.x, probe_before.x);
+        assert!(
+            s_probe.x[free_v].distance(s_probe.x[pinned_v]) < spring_rest,
+            "CS01c probe substep 0 must stay below spring rest"
+        );
+    }
+
+    // Run full 2-part step on solver_a: substep 0 commits, substep 1 refuses with non-finite Hessian.
+    let err = solver_a
+        .step(&mut doomed, &split_settings, None)
+        .expect_err("CS01c substep 1 must refuse when tension spring overflows Hessian");
+    assert!(
+        err.contains("Non-finite VBD local energy"),
+        "CS01c expected non-finite local energy error, got: {err}"
+    );
+    assert_state_bits_eq(&doomed, &doomed_before, "CS01c doomed state rollback");
+
+    // Resume solver_a on state_a vs untouched twin solver_b on state_b.
+    // Skipping `self.prediction` restore changes `state_a.x`/`state_a.v`;
+    // skipping `self.motion` restore resets `observed_seconds`/`highpass_rms_m`/`speed_rms_m_s`.
+    for round in 0..2 {
+        let ma = solver_a.step(&mut state_a, &good_settings, None).unwrap();
+        let mb = solver_b.step(&mut state_b, &good_settings, None).unwrap();
+        assert_state_bits_eq(
+            &state_a,
+            &state_b,
+            &format!("CS01c post-rollback state round {round}"),
+        );
+        assert_metrics_deterministic_bits_eq(
+            &ma,
+            &mb,
+            &format!("CS01c post-rollback metrics round {round}"),
         );
     }
 }
@@ -393,7 +647,8 @@ fn cs03_refused_steps_preserve_fixed_moved_flag_and_audit_buffers() {
             .is_err()
     );
 
-    // 2. Split-substep refusal (substep 0 succeeds, substep 1 refuses).
+    // 2. Split-substep refusal (refuses pre-commit on substep 0 after Commit 2; genuine
+    // substep-0-commit + substep-1-refuse `fixed_moved` & audit rollback is also pinned by CS01b).
     state.v[2] = DVec3::new(0.0, -0.00244 * 256.0, 0.0);
     let split_settings = VbdSettings {
         dt: 2.0 / 256.0,
@@ -442,7 +697,8 @@ fn cs04_gpu_refused_step_restores_state_fixed_moved_and_invalidates_prepared_cac
     let gpu = GpuVbd::new(device.clone(), queue.clone());
     let gpu_fresh = GpuVbd::new(device, queue);
 
-    // 1. Split-substep rollback + `take_fixed_moved()` preservation on GPU Err.
+    // 1. Split-substep rollback + `take_fixed_moved()` preservation on GPU Err (refuses on
+    // substep 0 pre-commit after Commit 2; sub-check 3 below pins substep-0 commit -> substep-1 Err).
     let g_tri = single_triangle_garment(0.0127, 0.00244, "tri_piece");
     let mut state_tri = g_tri.initial_state.clone();
     state_tri.v[2] = DVec3::new(0.0, -0.00244 * 256.0, 0.0);
@@ -516,6 +772,74 @@ fn cs04_gpu_refused_step_restores_state_fixed_moved_and_invalidates_prepared_cac
             .unwrap();
     }
     assert_state_bits_eq(&run_b, &run_b_fresh, "CS04 GPU prepared cache invalidation");
+
+    // 3. Genuine GPU substep-0 commit -> substep-1 degenerate-face refusal rollback (`M1`):
+    // proves `capture_commit_state = true` rollback restores State, `fixed_moved`, and invalidates
+    // `prepared` after a real committed GPU substep 0.
+    let (g_sub, mut s_sub, split_sub) = substep1_degenerate_face_fixture();
+    let before_sub = s_sub.clone();
+    {
+        let mut s_probe = before_sub.clone();
+        let mut solver_probe =
+            VbdSolver::new(g_sub.clone(), Some(&far_obstacle(0.0)), &s_probe).unwrap();
+        assert_eq!(solver_probe.parts(&s_probe, &split_sub), 2);
+        gpu_fresh
+            .step(&mut solver_probe, &mut s_probe, &split_sub.part(2), None)
+            .expect("CS04 Sub-check 3: GPU probe substep 0 must genuinely commit");
+        assert!(s_probe.time > before_sub.time);
+        assert_ne!(s_probe.x, before_sub.x);
+    }
+
+    let mut solver_sub = VbdSolver::new(g_sub.clone(), Some(&far_obstacle(0.0)), &s_sub).unwrap();
+    solver_sub
+        .set_obstacle(&s_sub.x, &far_obstacle(0.002))
+        .unwrap();
+    let err_sub = gpu
+        .step(&mut solver_sub, &mut s_sub, &split_sub, None)
+        .expect_err("CS04 Sub-check 3: GPU substep 1 must refuse degenerate face");
+    assert!(
+        err_sub.contains("OGC degenerate face"),
+        "CS04 Sub-check 3: expected OGC degenerate face error, got: {err_sub}"
+    );
+    assert_state_bits_eq(
+        &s_sub,
+        &before_sub,
+        "CS04 Sub-check 3 GPU substep-1 rollback",
+    );
+    assert!(
+        solver_sub.world.take_fixed_moved(),
+        "CS04 Sub-check 3: GPU substep-1 refusal must restore OgcWorld::fixed_moved"
+    );
+
+    // Subsequent valid GPU steps on the rolled-back solver/gpu must match a fresh twin bit-for-bit.
+    let mut warm_reused = g_sub.initial_state.clone();
+    warm_reused.v[2] = DVec3::new(0.0, 0.05, 0.02);
+    let mut warm_fresh = warm_reused.clone();
+    let mut solver_sub_fresh =
+        VbdSolver::new(g_sub, Some(&far_obstacle(0.002)), &warm_fresh).unwrap();
+    let calm = VbdSettings {
+        dt: 1.0 / 240.0,
+        iterations: 16,
+        ..Default::default()
+    };
+    for round in 0..3 {
+        let mr = gpu
+            .step(&mut solver_sub, &mut warm_reused, &calm, None)
+            .unwrap();
+        let mf = gpu_fresh
+            .step(&mut solver_sub_fresh, &mut warm_fresh, &calm, None)
+            .unwrap();
+        assert_state_bits_eq(
+            &warm_reused,
+            &warm_fresh,
+            &format!("CS04 Sub-check 3 GPU post-rollback round {round}"),
+        );
+        assert_metrics_deterministic_bits_eq(
+            &mr,
+            &mf,
+            &format!("CS04 Sub-check 3 GPU post-rollback metrics round {round}"),
+        );
+    }
 }
 
 // CS05 (Commit 2 — CPU): Pre-commit `|(x1 - x0) x (x2 - x0)|^2 <= 1e-24` check BEFORE committing
@@ -1059,19 +1383,17 @@ fn cs11_friction_pins_solidified_damped_and_moving_kinematic_body_drape_cleanly(
     }
 }
 
-// CS12 (Commit 3 + Commit 1 — CPU): Non-finite energy/gradient/Hessian inside `local_step` on
-// substep 1 of a 2-substep call MUST return `Err(...)` (never silently freezing vertices!) and
-// MUST trigger Commit 1's bit-for-bit rollback of substep 0!
+// CS12 (Commit 3 + Commit 1 — CPU): Non-finite energy/gradient/Hessian inside `local_step`
+// MUST return `Err(...)` (never silently freezing vertices!) and restore `state` bit-for-bit.
+// (Here `0.050 + 0.00244 = 0.05244 > 0.052`, so substep 0 itself hits the non-finite Hessian;
+// `cs12b_*` below pins the genuine substep-0-commits -> substep-1-overflows path.)
 #[test]
 fn cs12_mid_solve_nonfinite_local_energy_returns_err_and_rolls_back_earlier_substeps() {
     let mut raw = (*single_triangle_garment(0.05, 0.05, "line_overflow_piece")).clone();
     // Initial distance between vertex 0 `(0, 0, 0)` and vertex 1 `(0.05, 0, 0)` is `0.050 m`.
-    // Add two parallel tension-only springs (`rest = 0.052 m`, `stiffness = 1.5e308`):
-    // - Substep 0 (`dt_part = 1/256 s`): `x[1].x` moves from `0.050` to `~0.0518 < 0.052`, so
-    //   `line_energy == 0.0` and Substep 0 SUCCEEDS completely!
-    // - Substep 1 (`dt_part = 1/256 s`): `x[1].x` warm-starts past `0.052 m`, activating both
-    //   springs (`1.5e308 + 1.5e308 = +INFINITY` Hessian inside `local_step` while `state.x` and
-    //   `state.v` entering Substep 1 were 100% finite!).
+    // Two parallel tension-only springs (`rest = 0.052 m`, `stiffness = 1.5e308`) activate as soon
+    // as warm-start moves `x[1].x` past `0.052 m` (`1.5e308 + 1.5e308 = +INFINITY` Hessian inside
+    // `local_step` while entry `state.x` and `state.v` are 100% finite).
     for _ in 0..2 {
         raw.lines.push(CompiledLine {
             vertices: [0, 1],
@@ -1105,6 +1427,84 @@ fn cs12_mid_solve_nonfinite_local_energy_returns_err_and_rolls_back_earlier_subs
         &before,
         "CS12 substep-1 local_step non-finite rollback",
     );
+}
+
+// CS12b (M1 — CPU): Genuine substep-0-commits (slack spring, verified via probe clone) ->
+// substep-1 tension-activated non-finite local energy/Hessian refusal + bit-identical rollback.
+#[test]
+fn cs12b_multi_substep_substep0_commits_slack_then_substep1_tension_nonfinite_rolls_back_bit_for_bit()
+ {
+    let mut raw = (*single_triangle_garment(0.05, 0.05, "line_substep1_overflow")).clone();
+    raw.materials[0].warp = 1e-9;
+    raw.materials[0].weft = 1e-9;
+    raw.materials[0].shear = 1e-9;
+    for _ in 0..2 {
+        raw.lines.push(CompiledLine {
+            vertices: [0, 1],
+            rest: 0.053,
+            stiffness: 1.5e308,
+        });
+    }
+    raw.mesh.pins[0] = Some(DVec3::ZERO);
+    raw.mesh.pins[2] = Some(raw.initial_state.x[2]);
+    let g = Arc::new(raw);
+    let mut state = g.initial_state.clone();
+    state.v[1] = DVec3::new(0.00244 * 256.0, 0.0, 0.0);
+    let before = state.clone();
+
+    let settings = VbdSettings {
+        dt: 2.0 / 256.0,
+        iterations: 16,
+        damping: 0.0,
+        gravity: DVec3::ZERO,
+        ..Default::default()
+    };
+
+    // Probe clone proof: substep 0 alone stays slack (`|x1 - x0| < 0.053`) and genuinely commits.
+    {
+        let mut s_probe = before.clone();
+        let mut solver_probe = VbdSolver::new(g.clone(), None, &s_probe).unwrap();
+        assert_eq!(solver_probe.parts(&s_probe, &settings), 2);
+        solver_probe
+            .step(&mut s_probe, &settings.part(2), None)
+            .expect("CS12b probe substep 0 must stay slack and genuinely commit");
+        assert!(s_probe.time > before.time);
+        assert_ne!(s_probe.x, before.x);
+        assert!(
+            (s_probe.x[1] - s_probe.x[0]).length() < 0.053,
+            "CS12b probe substep 0 must remain slack below rest=0.053"
+        );
+    }
+
+    let mut solver = VbdSolver::new(g.clone(), None, &state).unwrap();
+    assert_eq!(solver.parts(&state, &settings), 2);
+    let err = solver
+        .step(&mut state, &settings, None)
+        .expect_err("CS12b substep 1 must refuse non-finite local energy/Hessian");
+    assert!(
+        err.contains("Non-finite VBD local energy"),
+        "CS12b expected non-finite local energy error, got: {err}"
+    );
+    assert_state_bits_eq(
+        &state,
+        &before,
+        "CS12b substep-1 tension non-finite rollback",
+    );
+
+    // Subsequent valid calm step must match a brand-new solver bit-for-bit.
+    let mut good_reused = g.initial_state.clone();
+    let mut good_fresh = good_reused.clone();
+    let mut fresh_solver = VbdSolver::new(g, None, &good_fresh).unwrap();
+    let calm = VbdSettings {
+        dt: 1.0 / 240.0,
+        iterations: 16,
+        gravity: DVec3::ZERO,
+        ..Default::default()
+    };
+    let m_reused = solver.step(&mut good_reused, &calm, None).unwrap();
+    let m_fresh = fresh_solver.step(&mut good_fresh, &calm, None).unwrap();
+    assert_state_bits_eq(&good_reused, &good_fresh, "CS12b reused vs fresh");
+    assert_metrics_deterministic_bits_eq(&m_reused, &m_fresh, "CS12b reused vs fresh metrics");
 }
 
 // CS13 (Commit 4 — CPU Naga + Source Audit + Host Decoder, ZERO GPU):
