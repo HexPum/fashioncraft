@@ -5657,13 +5657,18 @@ mod archived_notice_hostile {
     }
 
     /// AN06: Localization & singular/plural check across EVERY language in Language::ALL
-    /// (English, Spanish, Simplified Chinese), verifying compound i18n::status rendering,
+    /// (English, Spanish, Simplified Chinese, Brazilian Portuguese), verifying compound i18n::status rendering,
     /// count interpolation, workspace font glyph coverage, and fc_i18n_tools.py --strict-complete.
     #[test]
     fn an06_localization_singular_plural_compound_status_and_strict_complete_check() {
         assert_eq!(
             Language::ALL,
-            [Language::English, Language::Spanish, Language::Chinese],
+            [
+                Language::English,
+                Language::Spanish,
+                Language::Chinese,
+                Language::Portuguese
+            ],
             "update this test if a new Language variant is added"
         );
 
@@ -5703,7 +5708,7 @@ mod archived_notice_hostile {
                     assert_eq!(en, format!("{base} · {}", plural_notice(count)));
                 }
 
-                for lang in [Language::Spanish, Language::Chinese] {
+                for lang in [Language::Spanish, Language::Chinese, Language::Portuguese] {
                     let tx_base = i18n::status(lang, base);
                     let tx = i18n::status(lang, &compound);
                     assert_ne!(tx.as_ref(), compound, "{lang:?} fell back to English: {tx}");
@@ -5729,17 +5734,17 @@ mod archived_notice_hostile {
                         notice_part.contains(&count_str),
                         "{lang:?} missing count {count_str} in {notice_part:?}"
                     );
-                    if lang == Language::Spanish {
+                    if matches!(lang, Language::Spanish | Language::Portuguese) {
                         if count == 1 {
                             assert!(
                                 notice_part.contains("costura")
                                     && !notice_part.contains("costuras"),
-                                "Spanish singular must use 'costura', got: {notice_part:?}"
+                                "{lang:?} singular must use 'costura', got: {notice_part:?}"
                             );
                         } else {
                             assert!(
                                 notice_part.contains("costuras"),
-                                "Spanish plural must use 'costuras', got: {notice_part:?}"
+                                "{lang:?} plural must use 'costuras', got: {notice_part:?}"
                             );
                         }
                     }

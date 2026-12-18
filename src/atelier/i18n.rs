@@ -1176,6 +1176,11 @@ fn status_direct(language: Language, text: &str) -> Option<String> {
             .collect();
         templates.sort_by_key(|(template, _)| std::cmp::Reverse(own_words(template)));
         for (template, translation) in templates {
+            if *template == "{} stored seams of archived pieces were removed"
+                && text.contains(" · ")
+            {
+                continue;
+            }
             if let Some(out) = weave(template, translation, text, &portuguese::template_value) {
                 return Some(out);
             }

@@ -3035,7 +3035,6 @@ pub(super) fn chinese(text: &str) -> Option<&'static str> {
         "Inverted box" => "倒箱式褶",
         "Close each pleat at the segment" => "在缝线处收拢每个褶裥",
         "Lay pleats" => "设置褶裥",
-        "Lay the pleats and close the window" => "设置褶裥并关闭窗口",
         "pleats laid · simulate to fold them" => "褶裥已设置 · 模拟使其成型",
         "Free sewing: sew parts of segments" => "自由缝纫：缝合线段的一部分",
         "M:N segment sewing: several segments per side" => "M:N 线段缝纫：每侧多条线段",
@@ -5110,6 +5109,7 @@ pub(super) fn chinese(text: &str) -> Option<&'static str> {
             "VBD 局部能量、梯度或海森矩阵为非有限值；状态未更改"
         }
         "+ Add layer" => "+ 添加缝合层",
+        "Lay the pleats and close the window" => "设置褶裥并关闭窗口",
         _ => return None,
     })
 }

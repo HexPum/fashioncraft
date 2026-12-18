@@ -4985,7 +4985,7 @@ pub(super) fn portuguese(text: &str) -> Option<&'static str> {
         "set_color" => "definir_cor",
         "set_avatar" => "definir_avatar",
         "set_pose" => "definir_pose",
-        "grading" => "graduacao",
+        "grading" => "graduação",
         "size_chart" => "tabela_de_medidas",
         "simulate" => "simular",
         "render" => "renderizar",
@@ -5544,6 +5544,14 @@ pub(super) fn portuguese(text: &str) -> Option<&'static str> {
         "Topstitching and decorative zippers go along one selected segment. For a working zipper, sew the two edges, select the seam, and enable Zipper in its properties." => {
             "Pespontos e zíperes decorativos seguem um segmento selecionado. Para um zíper funcional, costure as duas bordas, selecione a costura e ative Zíper em suas propriedades."
         }
+        "+ Add layer" => "+ Adicionar camada",
+        "1 stored seam of archived pieces was removed" => {
+            "1 costura salva de peças arquivadas foi removida"
+        }
+        "Lay the pleats and close the window" => "Aplicar as pregas e fechar a janela",
+        "Non-finite VBD local energy, gradient, or Hessian; state unchanged" => {
+            "Energia local, gradiente ou Hessiana do VBD não finitos; estado inalterado"
+        }
         _ => return None,
     })
 }
@@ -5749,6 +5757,26 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
     (
         "{} of {} seams differ by more than 1 mm: {}",
         "{} de {} costuras diferem em mais de 1 mm: {}",
+    ),
+    (
+        "GPU VBD hit singular contact/bending sentinel; state unchanged (vertex {})",
+        "O VBD na GPU atingiu um valor-sentinela singular de contato ou flexão; estado inalterado (vértice {})",
+    ),
+    (
+        "Line prolonged to {}, with a new point there",
+        "Linha prolongada até {}, com um novo ponto ali",
+    ),
+    (
+        "Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged (vertex {})",
+        "Energia local, gradiente ou Hessiana do VBD na GPU não finitos; estado inalterado (vértice {})",
+    ),
+    (
+        "OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement",
+        "Face degenerada do OGC em {} em ({}, {}) cm; passo rejeitado — desfaça ou redefina a disposição",
+    ),
+    (
+        "{} stored seams of archived pieces were removed",
+        "{} costuras salvas de peças arquivadas foram removidas",
     ),
 ];
 

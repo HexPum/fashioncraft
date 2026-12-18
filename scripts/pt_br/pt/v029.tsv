@@ -1,0 +1,11 @@
+# Brazilian Portuguese interface texts added in v0.2.9 (drafted by the maintainers; to be checked by the translator).
+# One line per text: kind<TAB>English<TAB>Portuguese.
+key	+ Add layer	+ Adicionar camada
+key	1 stored seam of archived pieces was removed	1 costura salva de peças arquivadas foi removida
+key	Lay the pleats and close the window	Aplicar as pregas e fechar a janela
+key	Non-finite VBD local energy, gradient, or Hessian; state unchanged	Energia local, gradiente ou Hessiana do VBD não finitos; estado inalterado
+status	GPU VBD hit singular contact/bending sentinel; state unchanged (vertex {})	O VBD na GPU atingiu um valor-sentinela singular de contato ou flexão; estado inalterado (vértice {})
+status	Line prolonged to {}, with a new point there	Linha prolongada até {}, com um novo ponto ali
+status	Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged (vertex {})	Energia local, gradiente ou Hessiana do VBD na GPU não finitos; estado inalterado (vértice {})
+status	OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement	Face degenerada do OGC em {} em ({}, {}) cm; passo rejeitado — desfaça ou redefina a disposição
+status	{} stored seams of archived pieces were removed	{} costuras salvas de peças arquivadas foram removidas

@@ -2804,7 +2804,7 @@ key	set_fabric_parameters	definir_parametros_tecido
 key	set_color	definir_cor
 key	set_avatar	definir_avatar
 key	set_pose	definir_pose
-key	grading	graduacao
+key	grading	graduação
 key	size_chart	tabela_de_medidas
 key	simulate	simular
 key	render	renderizar
