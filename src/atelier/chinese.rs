@@ -5299,6 +5299,10 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "{} stored seams of archived pieces were removed",
         "已移除已归档裁片的 {} 条已保存缝线",
     ),
+    (
+        "OGC degenerate face on {} at ({}, {}) cm; step rejected — undo or reset the arrangement",
+        "{} 在 ({}, {}) cm 处出现 OGC 退化三角面；该步已拒绝，请撤销或重置排布",
+    ),
 ];
 
 /// Messages of the interface that carry values, past the Spanish status templates: the

@@ -2026,6 +2026,9 @@ pub(super) fn name_faces_in(
     x: &[DVec3],
     message: &str,
 ) -> String {
+    let Some((_, after)) = message.split_once("between faces ") else {
+        return message.to_owned();
+    };
     let owner = |face: usize| {
         garment
             .panels
@@ -2033,7 +2036,7 @@ pub(super) fn name_faces_in(
             .find(|p| p.triangles.contains(&face))
             .map_or_else(|| "the avatar".to_owned(), |p| p.id.clone())
     };
-    let faces: Vec<usize> = message
+    let faces: Vec<usize> = after
         .split(|c: char| !c.is_ascii_digit())
         .filter_map(|w| w.parse().ok())
         .collect();

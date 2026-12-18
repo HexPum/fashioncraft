@@ -3,7 +3,7 @@
 use crate::{
     model::State,
     ogc::potential::Kind,
-    vbd::{GpuStepProfile, Grab, VbdMetrics, VbdSettings, VbdSolver},
+    vbd::{GpuStepProfile, Grab, StepRollback, VbdMetrics, VbdSettings, VbdSolver},
 };
 use eframe::wgpu;
 mod cache;
@@ -293,21 +293,36 @@ impl GpuVbd {
         {
             return Err("Experimental contact laws are CPU-only".into());
         }
+        settings.validate()?;
         let start = Instant::now();
         // A step whose motion its contacts cannot allow at once is split, as on the CPU.
         let parts = solver.parts(state, settings);
         let part = settings.part(parts);
+        let rollback = StepRollback::capture(solver, state, parts > 1);
         // The body (the avatar) moved since the last GPU step, as it does while a take is
         // recorded or a pose changes. Only the first part follows it there: the later parts
         // start from contacts found after it moved.
-        let moved = solver.world.take_fixed_moved();
-        let mut metrics = self.step_inner(solver, state, &part, grab, moved)?;
-        for _ in 1..parts {
-            let next = self.step_inner(solver, state, &part, grab, false)?;
-            metrics.detection_ms += next.detection_ms;
-            metrics.detection_updates += next.detection_updates;
-            metrics.broad_phase_rebuilds += next.broad_phase_rebuilds;
-        }
+        let result = (|| -> Result<VbdMetrics, String> {
+            let moved = solver.world.take_fixed_moved();
+            let mut metrics = self.step_inner(solver, state, &part, grab, moved)?;
+            for _ in 1..parts {
+                let next = self.step_inner(solver, state, &part, grab, false)?;
+                metrics.detection_ms += next.detection_ms;
+                metrics.detection_updates += next.detection_updates;
+                metrics.broad_phase_rebuilds += next.broad_phase_rebuilds;
+            }
+            Ok(metrics)
+        })();
+        let mut metrics = match result {
+            Ok(m) => m,
+            Err(err) => {
+                rollback.restore(solver, state);
+                // Clear cached garment identity so a retry with the same Arc cannot skip
+                // re-uploading resident rest terms after an interrupted garment swap.
+                *self.prepared.borrow_mut() = None;
+                return Err(err);
+            }
+        };
         metrics.dt_s = settings.dt;
         let elapsed = start.elapsed().as_secs_f64() * 1000.;
         if let Some(profile) = &mut metrics.gpu_profile {
@@ -663,6 +678,7 @@ impl GpuVbd {
                 let sweeps = if refresh { 1 } else { remaining };
                 let (values, gpu_ms) =
                     self.sweep(&resources, &dispatch, predict, sweeps, &mut profile)?;
+                check_gpu_positions_w(&values)?;
                 predict = false;
                 remaining -= sweeps;
                 if let Some(ms) = gpu_ms {
@@ -728,7 +744,7 @@ impl GpuVbd {
                     settings,
                     grab,
                     &precision,
-                );
+                )?;
                 for &i in &precision {
                     let p = world_x[i];
                     if !contacts.contains(i, p, 1e-12) {
@@ -755,6 +771,7 @@ impl GpuVbd {
         } else {
             Default::default()
         };
+        solver.validate_pre_commit(state, &current, dt)?;
         for (i, position) in current[..n].iter().enumerate() {
             if g.mesh.pins[i].is_none() {
                 state.v[i] = (*position - state.x[i]) / dt;
@@ -1040,6 +1057,24 @@ fn roundoff_margin(local_center: DVec3) -> f64 {
     16. * f32::EPSILON as f64 * local_center.abs().max_element().max(1.)
 }
 
+/// Inspect the sticky status channel `positions[v].w` read back from `vbd.wgsl`:
+/// `0.0` active, `1.0` pinned/CPU-refined, `2.0` non-finite local input/derivative,
+/// `3.0` singular `1e30` contact/bending sentinel.
+fn check_gpu_positions_w(values: &[[f32; 4]]) -> Result<(), String> {
+    for (i, p) in values.iter().enumerate() {
+        let w = p[3];
+        if !w.is_finite() || w > 1.5 {
+            let reason = if w == 3.0 {
+                "GPU VBD hit singular contact/bending sentinel; state unchanged"
+            } else {
+                "Non-finite GPU VBD local energy, gradient, or Hessian; state unchanged"
+            };
+            return Err(format!("{reason} (vertex {i})"));
+        }
+    }
+    Ok(())
+}
+
 /// Rest geometry/material packing and static incidence survive time steps. The
 /// retained Arc prevents in-place mutation and pointer reuse; remeshing or a new
 /// garment automatically invalidates the cache.
@@ -1119,5 +1154,19 @@ impl Prepared {
             ranges,
             incident,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_gpu_positions_w;
+
+    #[test]
+    fn check_gpu_positions_w_accepts_active_and_pinned_and_rejects_sentinels() {
+        assert!(check_gpu_positions_w(&[[0.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 1.0]]).is_ok());
+        assert!(check_gpu_positions_w(&[[0.0, 0.0, 0.0, 2.0]]).is_err());
+        assert!(check_gpu_positions_w(&[[0.0, 0.0, 0.0, 3.0]]).is_err());
+        assert!(check_gpu_positions_w(&[[0.0, 0.0, 0.0, f32::NAN]]).is_err());
+        assert!(check_gpu_positions_w(&[[0.0, 0.0, 0.0, f32::INFINITY]]).is_err());
     }
 }

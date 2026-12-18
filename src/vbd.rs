@@ -432,6 +432,71 @@ pub struct VbdSolver {
     /// sets one, so every contact takes the scene's.
     fabric_friction: Vec<Option<f64>>,
 }
+/// Shared atomic rollback snapshot for both CPU [`VbdSolver::step`] and GPU [`crate::gpu_vbd::GpuVbd::step`].
+///
+/// Captures all solver-internal state that can be mutated before or during a substep so any `Err`
+/// restores `state` and `solver` bit-for-bit. When `capture_commit_state` is `false` (unsplit
+/// `parts <= 1` steps), `state`, `prediction`, and `motion` are not cloned because single-part
+/// steps only mutate them in their infallible final commit block.
+pub(crate) struct StepRollback {
+    state: Option<State>,
+    prediction: Option<prediction::Prediction>,
+    motion: Option<crate::motion::MotionMonitor>,
+    world: crate::ogc::OgcWorldSnapshot,
+    solid_rotation: Vec<glam::DQuat>,
+    solid_target: Vec<Option<DVec3>>,
+    external: Vec<DVec3>,
+    damping_shift: Vec<DVec3>,
+    friction: Vec<Option<friction::FrictionTerm>>,
+    contact_refresh_audit: Option<Vec<f64>>,
+    contact_refresh_capture: Option<crate::ogc::diagnostics::RefreshEvent>,
+}
+
+impl StepRollback {
+    pub(crate) fn capture(
+        solver: &mut VbdSolver,
+        state: &State,
+        capture_commit_state: bool,
+    ) -> Self {
+        let contact_refresh_audit = solver.contact_refresh_audit.as_mut().map(std::mem::take);
+        Self {
+            state: capture_commit_state.then(|| state.clone()),
+            prediction: capture_commit_state.then(|| solver.prediction.clone()),
+            motion: capture_commit_state.then(|| solver.motion.clone()),
+            world: solver.world.snapshot(),
+            solid_rotation: solver.solid_rotation.clone(),
+            solid_target: std::mem::take(&mut solver.solid_target),
+            external: std::mem::take(&mut solver.external),
+            damping_shift: std::mem::take(&mut solver.damping_shift),
+            friction: std::mem::take(&mut solver.friction),
+            contact_refresh_audit,
+            contact_refresh_capture: std::mem::take(&mut solver.contact_refresh_capture),
+        }
+    }
+
+    pub(crate) fn restore(self, solver: &mut VbdSolver, state: &mut State) {
+        if let Some(saved) = self.state {
+            *state = saved;
+        }
+        if let Some(prediction) = self.prediction {
+            solver.prediction = prediction;
+        }
+        if let Some(motion) = self.motion {
+            solver.motion = motion;
+        }
+        solver.world.restore(self.world);
+        solver.solid_rotation = self.solid_rotation;
+        solver.solid_target = self.solid_target;
+        solver.external = self.external;
+        solver.damping_shift = self.damping_shift;
+        solver.friction = self.friction;
+        if let Some(audit) = self.contact_refresh_audit {
+            solver.contact_refresh_audit = Some(audit);
+        }
+        solver.contact_refresh_capture = self.contact_refresh_capture;
+    }
+}
+
 impl VbdSolver {
     /// Move the obstacle (the avatar, with the floor when it has one) to `obstacle`, the same
     /// mesh in a new position, while the cloth is at `x`. Small moves are pushed through the
@@ -872,6 +937,63 @@ impl VbdSolver {
         }
         value
     }
+    /// Format a degenerate-face rejection naming the piece, 2D rest centroid in cm, and plain
+    /// recovery actions while preserving the `"OGC degenerate face"` substring.
+    fn degenerate_face_error(&self, triangle_index: usize) -> String {
+        let piece = self
+            .garment
+            .panels
+            .iter()
+            .find(|p| p.triangles.contains(&triangle_index))
+            .map_or("garment", |p| p.id.as_str());
+        let tri = &self.garment.mesh.triangles[triangle_index];
+        let uv = (self.garment.mesh.uv[tri.vertices[0]]
+            + self.garment.mesh.uv[tri.vertices[1]]
+            + self.garment.mesh.uv[tri.vertices[2]])
+            / 3.0;
+        let clean_cm = |m: f64| {
+            let cm = m * 100.0;
+            if cm.abs() < 0.05 { 0.0 } else { cm }
+        };
+        format!(
+            "OGC degenerate face on {piece} at ({:.1}, {:.1}) cm; step rejected — undo or reset the arrangement",
+            clean_cm(uv.x),
+            clean_cm(uv.y),
+        )
+    }
+
+    /// Pre-commit finiteness and face-area check shared by CPU (`VbdSolver::step_once`) and GPU
+    /// (`GpuVbd::step_inner`).
+    ///
+    /// Runs before any mutation of `state` (`x`, `v`, `time`): verifies `new_x`, derived
+    /// velocities `(new_x - state.x) / dt`, and `state.time + dt` are finite, and verifies every
+    /// triangle satisfies `|(x1 - x0) × (x2 - x0)|² > 1e-24`.
+    pub(crate) fn validate_pre_commit(
+        &self,
+        state: &State,
+        new_x: &[DVec3],
+        dt: f64,
+    ) -> Result<(), String> {
+        let n = self.garment.mesh.uv.len();
+        if new_x.len() < n || !(state.time + dt).is_finite() {
+            return Err("Non-finite VBD result; state unchanged".into());
+        }
+        for (i, &position) in new_x.iter().take(n).enumerate() {
+            let velocity = (position - state.x[i]) / dt;
+            if !position.is_finite() || !velocity.is_finite() {
+                return Err("Non-finite VBD result; state unchanged".into());
+            }
+        }
+        for (ti, tri) in self.garment.mesh.triangles.iter().enumerate() {
+            let [a, b, c] = tri.vertices.map(|i| new_x[i]);
+            let cross_sq = (b - a).cross(c - a).length_squared();
+            if cross_sq.is_nan() || cross_sq <= crate::ogc::MIN_INITIAL_FACE_CROSS_SQ {
+                return Err(self.degenerate_face_error(ti));
+            }
+        }
+        Ok(())
+    }
+
     /// State is committed only after a finite step. Fixed geometry never moves.
     pub fn step(
         &mut self,
@@ -881,35 +1003,54 @@ impl VbdSolver {
     ) -> Result<VbdMetrics, String> {
         settings.validate()?;
         let parts = self.parts(state, settings);
-        if parts <= 1 {
-            return self.step_once(state, settings, grab);
-        }
-        let part = settings.part(parts);
-        let mut total: Option<VbdMetrics> = None;
-        for _ in 0..parts {
-            let m = self.step_once(state, &part, grab)?;
-            total = Some(match total {
-                None => m,
-                Some(mut t) => {
-                    t.step_ms += m.step_ms;
-                    t.detection_ms += m.detection_ms;
-                    t.solve_ms += m.solve_ms;
-                    t.detection_updates += m.detection_updates;
-                    t.broad_phase_rebuilds += m.broad_phase_rebuilds;
-                    VbdMetrics {
-                        step_ms: t.step_ms,
-                        detection_ms: t.detection_ms,
-                        solve_ms: t.solve_ms,
-                        detection_updates: t.detection_updates,
-                        broad_phase_rebuilds: t.broad_phase_rebuilds,
-                        ..m
+        let rollback = StepRollback::capture(self, state, parts > 1);
+        let result = if parts <= 1 {
+            self.step_once(state, settings, grab)
+        } else {
+            let part = settings.part(parts);
+            let mut total: Option<VbdMetrics> = None;
+            let mut failed = None;
+            for _ in 0..parts {
+                match self.step_once(state, &part, grab) {
+                    Ok(m) => {
+                        total = Some(match total {
+                            None => m,
+                            Some(mut t) => {
+                                t.step_ms += m.step_ms;
+                                t.detection_ms += m.detection_ms;
+                                t.solve_ms += m.solve_ms;
+                                t.detection_updates += m.detection_updates;
+                                t.broad_phase_rebuilds += m.broad_phase_rebuilds;
+                                VbdMetrics {
+                                    step_ms: t.step_ms,
+                                    detection_ms: t.detection_ms,
+                                    solve_ms: t.solve_ms,
+                                    detection_updates: t.detection_updates,
+                                    broad_phase_rebuilds: t.broad_phase_rebuilds,
+                                    ..m
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
                     }
                 }
-            });
+            }
+            match failed {
+                Some(e) => Err(e),
+                None => {
+                    let mut total = total.expect("at least two parts");
+                    total.dt_s = settings.dt;
+                    Ok(total)
+                }
+            }
+        };
+        if result.is_err() {
+            rollback.restore(self, state);
         }
-        let mut total = total.expect("at least two parts");
-        total.dt_s = settings.dt;
-        Ok(total)
+        result
     }
 
     /// How many parts a step of `settings` is split into: enough that no free vertex's
@@ -1048,10 +1189,9 @@ impl VbdSolver {
             for color in &colors {
                 let updates: Vec<_> = color
                     .par_iter()
-                    .map(|v| {
-                        let v = *v;
+                    .map(|&v| -> Result<_, String> {
                         if self.garment.mesh.pins[v].is_some() {
-                            return (v, x[v], false, 0.0);
+                            return Ok((v, x[v], false, 0.0));
                         }
                         let (accepted, truncated, residual) = self.local_step(
                             v,
@@ -1060,10 +1200,10 @@ impl VbdSolver {
                             settings,
                             grab,
                             (target[v], inertia[v]),
-                        );
-                        (v, accepted, truncated, residual)
+                        )?;
+                        Ok((v, accepted, truncated, residual))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()?;
                 for (v, p, c, r) in updates {
                     x[v] = p;
                     clipped += usize::from(c);
@@ -1081,6 +1221,7 @@ impl VbdSolver {
         if (0..n).any(|i| !contacts.contains(i, x[i], 1e-10)) {
             return Err("OGC trust-region invariant failed".into());
         }
+        self.validate_pre_commit(state, &x, dt)?;
         for (i, position) in x.iter().take(n).enumerate() {
             state.v[i] = (*position - state.x[i]) / dt;
             state.x[i] = *position;
@@ -1105,6 +1246,36 @@ impl VbdSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_pre_commit_rejects_velocity_and_time_overflow_from_finite_positions() {
+        let g = Arc::new(
+            crate::garment::GarmentTemplate::two_panel_demo()
+                .compile()
+                .unwrap(),
+        );
+        let state = g.initial_state.clone();
+        let solver = VbdSolver::new(g, None, &state).unwrap();
+
+        // Finite `new_x` and finite `state.x` whose derived velocity `(new_x - state.x) / dt`
+        // overflows `f64::MAX`.
+        let mut far_x = state.x.clone();
+        far_x[0] = DVec3::new(1.0e304, 0.0, 0.0);
+        assert!(
+            solver.validate_pre_commit(&state, &far_x, 1.0e-6).is_err(),
+            "derived velocity overflow from finite positions must be rejected before commit"
+        );
+
+        // Finite `state.time` whose `state.time + dt` overflows `f64::MAX`.
+        let mut late_state = state.clone();
+        late_state.time = f64::MAX;
+        assert!(
+            solver
+                .validate_pre_commit(&late_state, &state.x, 1.0e308)
+                .is_err(),
+            "time + dt overflow must be rejected before commit"
+        );
+    }
 
     #[test]
     fn set_garment_synchronizes_stitch_stiffnesses_and_step_result() {

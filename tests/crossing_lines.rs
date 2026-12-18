@@ -4476,32 +4476,139 @@ fn ogc_refused_panel_rule_and_garment_level_retry() {
     };
 
     // 1. Two panels, unsewn AND sewn with `allow_ease: true`: rescues via arrangement, zero
-    //    OGC-refused triangles, `VbdSolver::new` accepts, and one VBD step runs (fails on 4041f9b).
-    for (label, with_seam) in [("unsewn", false), ("allow_ease", true)] {
-        let tmpl = make_two_panel(with_seam, true, 0.15);
+    //    OGC-refused triangles, and `VbdSolver::new` accepts (fails on 4041f9b).
+    //    - Unsewn: one VBD step runs cleanly.
+    //    - Original `allow_ease` fixture (`p1` at `(0.5, 0.0, 0.0)`): `b59771d` silently
+    //      committed a crushed face (`|cross|^2 = 6.88e-25 < 1e-24`) on Step 0 here and failed on
+    //      Step 1; pre-commit validation now refuses Step 0 with a localized `p0` diagnostic and
+    //      leaves `state` bit-identical.
+    //    - Gentle `allow_ease` variant (same rescued mesh, `p1` facing `p0` across a 5 mm `+Z`
+    //      draping gap): runs 10 steps cleanly with every triangle above `1e-24` and finite state.
+    let step_settings = VbdSettings {
+        dt: 1.0 / 240.0,
+        iterations: 2,
+        ..Default::default()
+    };
+    {
+        let tmpl = make_two_panel(false, true, 0.15);
         let compiled = tmpl
             .compile()
-            .unwrap_or_else(|e| panic!("{label}: compile failed: {e}"));
+            .unwrap_or_else(|e| panic!("unsewn: compile failed: {e}"));
         assert_eq!(
             count_ogc_refused(&compiled.mesh),
             0,
-            "{label}: rescued arrangement mesh must have 0 OGC-refused triangles"
+            "unsewn: rescued arrangement mesh must have 0 OGC-refused triangles"
         );
         let mut state = compiled.initial_state.clone();
         let mut solver = VbdSolver::new(std::sync::Arc::new(compiled), None, &state)
-            .unwrap_or_else(|e| panic!("{label}: VbdSolver::new failed: {e}"));
+            .unwrap_or_else(|e| panic!("unsewn: VbdSolver::new failed: {e}"));
         solver
-            .step(
-                &mut state,
-                &VbdSettings {
-                    dt: 1.0 / 240.0,
-                    iterations: 2,
-                    ..Default::default()
-                },
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{label}: VBD step failed: {e}"));
+            .step(&mut state, &step_settings, None)
+            .unwrap_or_else(|e| panic!("unsewn: VBD step failed: {e}"));
         assert!(state.x.iter().all(|p| p.is_finite()));
+    }
+    {
+        let tmpl = make_two_panel(true, true, 0.15);
+        let compiled = tmpl
+            .compile()
+            .unwrap_or_else(|e| panic!("allow_ease: compile failed: {e}"));
+        assert_eq!(
+            count_ogc_refused(&compiled.mesh),
+            0,
+            "allow_ease: rescued arrangement mesh must have 0 OGC-refused triangles"
+        );
+        let mut state = compiled.initial_state.clone();
+        let mut solver = VbdSolver::new(std::sync::Arc::new(compiled), None, &state)
+            .unwrap_or_else(|e| panic!("allow_ease: VbdSolver::new failed: {e}"));
+        let before = state.clone();
+        let err = solver
+            .step(&mut state, &step_settings, None)
+            .expect_err("allow_ease: large 50 cm coplanar seam pull must be refused before commit");
+        assert!(
+            err.contains("OGC degenerate face") && err.contains("p0"),
+            "allow_ease: expected localized p0 degenerate-face error, got: {err}"
+        );
+        assert_eq!(
+            state.time.to_bits(),
+            before.time.to_bits(),
+            "allow_ease: state.time must be bit-identical after refusal"
+        );
+        assert_eq!(state.x.len(), before.x.len());
+        assert_eq!(state.v.len(), before.v.len());
+        for (i, (after_x, before_x)) in state.x.iter().zip(&before.x).enumerate() {
+            assert_eq!(
+                [
+                    after_x.x.to_bits(),
+                    after_x.y.to_bits(),
+                    after_x.z.to_bits()
+                ],
+                [
+                    before_x.x.to_bits(),
+                    before_x.y.to_bits(),
+                    before_x.z.to_bits()
+                ],
+                "allow_ease: state.x[{i}] must be bit-identical after refusal"
+            );
+        }
+        for (i, (after_v, before_v)) in state.v.iter().zip(&before.v).enumerate() {
+            assert_eq!(
+                [
+                    after_v.x.to_bits(),
+                    after_v.y.to_bits(),
+                    after_v.z.to_bits()
+                ],
+                [
+                    before_v.x.to_bits(),
+                    before_v.y.to_bits(),
+                    before_v.z.to_bits()
+                ],
+                "allow_ease: state.v[{i}] must be bit-identical after refusal"
+            );
+        }
+    }
+    {
+        let mut tmpl = make_two_panel(true, true, 0.15);
+        // Align `mate` with `l2` in XY and separate `p1` by a 5 mm physical draping gap in `+Z`.
+        tmpl.panels[1].placement.translation = DVec3::new(0.0, 0.0, 0.005);
+        let compiled = std::sync::Arc::new(
+            tmpl.compile()
+                .unwrap_or_else(|e| panic!("allow_ease_gentle: compile failed: {e}")),
+        );
+        assert_eq!(
+            count_ogc_refused(&compiled.mesh),
+            0,
+            "allow_ease_gentle: rescued arrangement mesh must have 0 OGC-refused triangles"
+        );
+        let mut state = compiled.initial_state.clone();
+        let mut solver = VbdSolver::new(compiled.clone(), None, &state)
+            .unwrap_or_else(|e| panic!("allow_ease_gentle: VbdSolver::new failed: {e}"));
+        let gentle_settings = VbdSettings::default();
+        for step_idx in 0..10 {
+            solver
+                .step(&mut state, &gentle_settings, None)
+                .unwrap_or_else(|e| panic!("allow_ease_gentle: VBD step {step_idx} failed: {e}"));
+            assert!(
+                state.x.iter().all(|p| p.is_finite()) && state.v.iter().all(|v| v.is_finite()),
+                "allow_ease_gentle: non-finite state after step {step_idx}"
+            );
+            for (ti, tri) in compiled.mesh.triangles.iter().enumerate() {
+                let a = state.x[tri.vertices[0]];
+                let b = state.x[tri.vertices[1]];
+                let c = state.x[tri.vertices[2]];
+                let cross_sq = (b - a).cross(c - a).length_squared();
+                assert!(
+                    cross_sq > 1e-24,
+                    "allow_ease_gentle: triangle {ti} crushed to |cross|^2 = {cross_sq:e} on step {step_idx}"
+                );
+            }
+        }
+        assert!(state.x.iter().all(|p| p.is_finite()) && state.v.iter().all(|v| v.is_finite()));
+        assert!(compiled.mesh.triangles.iter().all(|tri| {
+            let a = state.x[tri.vertices[0]];
+            let b = state.x[tri.vertices[1]];
+            let c = state.x[tri.vertices[2]];
+            (b - a).cross(c - a).length_squared() > 1e-24
+        }));
     }
 
     // 2. Synthetic multi-near-miss panel (several `< 10 µm` line pairs, legacy mesh has many

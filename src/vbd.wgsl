@@ -17,6 +17,9 @@ const I=mat3x3f(vec3f(1,0,0),vec3f(0,1,0),vec3f(0,0,1));
 struct Result { e:f32,g:vec3f,h:mat3x3f }
 fn outer(a:vec3f,b:vec3f)->mat3x3f{return mat3x3f(a*b.x,a*b.y,a*b.z);}
 fn skew(v:vec3f)->mat3x3f{return mat3x3f(vec3f(0,v.z,-v.y),vec3f(-v.z,0,v.x),vec3f(v.y,-v.x,0));}
+fn is_nonfinite_f32(x:f32)->bool{return (bitcast<u32>(x)&0x7f800000u)==0x7f800000u;}
+fn is_nonfinite_vec3(v:vec3f)->bool{return is_nonfinite_f32(v.x)||is_nonfinite_f32(v.y)||is_nonfinite_f32(v.z);}
+fn is_nonfinite_mat3(m:mat3x3f)->bool{return is_nonfinite_vec3(m[0])||is_nonfinite_vec3(m[1])||is_nonfinite_vec3(m[2]);}
 fn point(id:u32,v:u32,p:vec3f)->vec3f {if id==v{return p;}return positions[id].xyz;}
 // Axial value, first and second derivatives with the same smooth strain split.
 fn axial(s:f32,k:f32,c:f32,delta:f32)->vec3f {
@@ -252,11 +255,27 @@ fn iterate(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) l
     if group.x>=config.count{return;}let v=order[config.offset+group.x];let old=positions[v].xyz;
     assemble(v,lane);
     if lane==0u {
-        let h=hessians[0];let g=gradients[0];
-        let a=cross(h[1],h[2]);let b=cross(h[2],h[0]);let c=cross(h[0],h[1]);let det=dot(h[0],a);
-        finished=select(0u,1u,det<=1e-20 || positions[v].w>0.5);
-        direction=-vec3f(dot(a,g),dot(b,g),dot(c,g))/max(det,1e-20);
-        initial_energy=energies[0];
+        let flag=positions[v].w;
+        if flag>0.5 || is_nonfinite_f32(flag) {
+            finished=1u;
+        } else {
+            let h=hessians[0];let g=gradients[0];let e=energies[0];let t=targets[v];
+            let bad_nf=is_nonfinite_vec3(old)||is_nonfinite_vec3(t.xyz)||is_nonfinite_f32(t.w)
+                ||is_nonfinite_f32(e)||is_nonfinite_vec3(g)||is_nonfinite_mat3(h);
+            if bad_nf {
+                positions[v]=vec4f(old,2.0);
+                finished=1u;
+            } else if e>=1e29 {
+                positions[v]=vec4f(old,3.0);
+                finished=1u;
+            } else {
+                let a=cross(h[1],h[2]);let b=cross(h[2],h[0]);let c=cross(h[0],h[1]);let det=dot(h[0],a);
+                finished=select(0u,1u,det<=1e-20 || abs(det)<=1e-20 || is_nonfinite_f32(det));
+                direction=-vec3f(dot(a,g),dot(b,g),dot(c,g))/max(det,1e-20);
+                if is_nonfinite_vec3(direction) {finished=1u;}
+                initial_energy=e;
+            }
+        }
     }
     if workgroupUniformLoad(&finished)!=0u {return;}
     var alpha=1.0;
