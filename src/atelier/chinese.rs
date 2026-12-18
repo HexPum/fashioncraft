@@ -5314,6 +5314,26 @@ pub(super) const STATUS_TEMPLATES: &[(&str, &str)] = &[
         "GPU VBD hit singular contact/bending sentinel; state unchanged (vertex {})",
         "GPU VBD 触发了接触或弯曲奇异哨兵值；状态未更改（顶点 {}）",
     ),
+    (
+        "{} laid over the pieces they are sewn to",
+        "已将 {} 叠放在与其缝合的裁片外侧",
+    ),
+    (
+        "{} laid under the pieces they are sewn to",
+        "已将 {} 叠放在与其缝合的裁片内侧",
+    ),
+    (
+        "not brought along a seam, no sewn points: {}",
+        "未沿缝线移近，没有缝合点：{}",
+    ),
+    (
+        "not brought along a seam, turned away from it: {}",
+        "未沿缝线移近，裁片朝向相反：{}",
+    ),
+    (
+        "not brought along a seam, it would open a sewn part: {}",
+        "未沿缝线移近，否则会拉开已缝合的部分：{}",
+    ),
 ];
 
 /// Messages of the interface that carry values, past the Spanish status templates: the

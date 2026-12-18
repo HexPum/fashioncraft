@@ -256,7 +256,9 @@ impl Atelier {
             surface.vertices.iter().sum::<DVec3>() / surface.vertices.len() as f64
         };
         let mut candidate = self.scene.state.clone();
-        let (mut moved, mut unsewn) = (0, 0);
+        // Pieces laid where they were, not brought along a seam: with no sewn points there,
+        // turned away from their seam, and whose bring would open another sewn part.
+        let (mut moved, mut unsewn, mut turned, mut opening) = (0, 0, 0, 0);
         for id in ids {
             let Some(range) = garment.panels.iter().find(|p| &p.id == id) else {
                 continue;
@@ -299,8 +301,11 @@ impl Atelier {
                 candidate.v[v] = DVec3::ZERO;
             }
             moved += 1;
-            if approach == transfer::SeamApproach::NoSewnPoints {
-                unsewn += 1;
+            match approach {
+                transfer::SeamApproach::NoSewnPoints => unsewn += 1,
+                transfer::SeamApproach::TurnedAway(_) => turned += 1,
+                transfer::SeamApproach::WouldOpenSeam(_) => opening += 1,
+                transfer::SeamApproach::Brought(_) | transfer::SeamApproach::AlreadyOnSeam(_) => {}
             }
         }
         if moved == 0 {
@@ -320,16 +325,7 @@ impl Atelier {
         self.generation += 1;
         self.metrics = None;
         self.grab = None;
-        let what = super::garment_display::counted(moved, "piece", "pieces");
-        self.status = format!(
-            "{what} laid {} the pieces they are sewn to · simulate to settle",
-            if over { "over" } else { "under" }
-        );
-        if unsewn > 0 {
-            // Laid where they were, as before: say so rather than move them silently.
-            let what = super::garment_display::counted(unsewn, "piece", "pieces");
-            self.status += &format!(" · not brought along a seam, no sewn points: {what}");
-        }
+        self.status = superimpose_status(moved, over, [unsewn, turned, opening]);
     }
 }
 
@@ -537,4 +533,32 @@ enum Action {
     Superimpose(bool),
     Strengthen(bool),
     Solidify(bool),
+}
+
+/// The status line after Superimpose Over or Under laid `moved` pieces, `not_brought` of them
+/// left where they were rather than brought along a seam: with no sewn points on the pieces
+/// they are sewn to, turned away from their seam, and whose bring would open another sewn
+/// part. Each part is one translatable status template.
+pub(super) fn superimpose_status(moved: usize, over: bool, not_brought: [usize; 3]) -> String {
+    use super::garment_display::counted;
+    let what = counted(moved, "piece", "pieces");
+    let mut status = if over {
+        format!("{what} laid over the pieces they are sewn to · simulate to settle")
+    } else {
+        format!("{what} laid under the pieces they are sewn to · simulate to settle")
+    };
+    let [unsewn, turned, opening] = not_brought;
+    if unsewn > 0 {
+        let what = counted(unsewn, "piece", "pieces");
+        status += &format!(" · not brought along a seam, no sewn points: {what}");
+    }
+    if turned > 0 {
+        let what = counted(turned, "piece", "pieces");
+        status += &format!(" · not brought along a seam, turned away from it: {what}");
+    }
+    if opening > 0 {
+        let what = counted(opening, "piece", "pieces");
+        status += &format!(" · not brought along a seam, it would open a sewn part: {what}");
+    }
+    status
 }

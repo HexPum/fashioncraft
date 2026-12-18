@@ -1,0 +1,6 @@
+# v0.2.9 Superimpose Over/Under status: laid on the sewn pieces, and pieces not brought along a seam
+status	{} laid over the pieces they are sewn to	已将 {} 叠放在与其缝合的裁片外侧
+status	{} laid under the pieces they are sewn to	已将 {} 叠放在与其缝合的裁片内侧
+status	not brought along a seam, no sewn points: {}	未沿缝线移近，没有缝合点：{}
+status	not brought along a seam, turned away from it: {}	未沿缝线移近，裁片朝向相反：{}
+status	not brought along a seam, it would open a sewn part: {}	未沿缝线移近，否则会拉开已缝合的部分：{}
