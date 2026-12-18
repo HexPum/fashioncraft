@@ -805,7 +805,8 @@ type Case<'a> = (
 /// cuff, the second and third presses bring nothing (the piece is on its seam) and are exactly
 /// v0.2.7's projection of the previous result. That projection is unchanged and is not quite
 /// idempotent where the nearest face switches between facets of a coarse tube; its own motion
-/// is measured and reported here, and bounded on the facing.
+/// is measured here, bounded by 0.5 mm on the facing and, on the cuff, by the motion of
+/// v0.2.7's own second press from the same start.
 #[test]
 fn pressing_again_does_not_drift() {
     let centre = DVec3::new(0., 1., 0.);
@@ -848,17 +849,23 @@ fn pressing_again_does_not_drift() {
             let placed = with(x, &range, &first);
             let second =
                 transfer::superimpose_positions(&first, &placed, &tris, axis, over, OFFSET);
+            let old_repeat = max_move(&first, &second);
             eprintln!(
                 "{name}, over={over}: presses moved {:.1} mm, {:.4} mm, {:.4} mm; v0.2.7's own second press {:.4} mm",
                 moves[0] * 1e3,
                 moves[1] * 1e3,
                 moves[2] * 1e3,
-                max_move(&first, &second) * 1e3
+                old_repeat * 1e3
             );
             if name == "curved facing" {
                 assert!(
                     moves[1] <= 0.0005 && moves[2] <= 0.0005,
                     "{name}: {moves:?}"
+                );
+            } else {
+                assert!(
+                    moves[1] <= old_repeat && moves[2] <= old_repeat,
+                    "{name}, over={over}: {moves:?} against v0.2.7's {old_repeat}"
                 );
             }
         }
@@ -909,9 +916,10 @@ fn cuff_below_sleeve(below: f64) -> (CompiledGarment, Vec<DVec3>, DVec3) {
 /// round the sleeve's end: its seam closes to the clearance, it is not crushed, and the solver
 /// accepts the start. v0.2.7 left the gap open by the starting distance. The bring is rigid
 /// and strains nothing; the strain comes from the unchanged projection, which lays the cuff
-/// round a coarse tube at the clearance (8 mm on R = 4.9 cm is 16 % on its own) and reached
-/// 35–42 % in v0.2.7 from these starts. Not crushed: worst edge strain at most 50 %, no
-/// triangle below half its area (round 1 reached 744 % and 0.005).
+/// round a coarse tube at the clearance (8 mm on R = 4.9 cm is 16 % on its own); v0.2.7's
+/// projection from these starts reached 37.3–70.7 % (Over) and 41.5–63.3 % (Under). Not
+/// crushed: worst edge strain at most 50 %, no triangle below half its area (round 1 reached
+/// 744 % and 0.005).
 #[test]
 fn a_tubular_cuff_below_its_sleeve_is_brought_up_to_the_hem() {
     for below in [0.02, 0.03, 0.06, 0.10] {
@@ -994,4 +1002,231 @@ fn a_piece_with_no_sewn_points_is_laid_as_before_and_reported() {
     assert!(
         transfer::superimpose_along_seams(&g, &x, "facing", &none, axis, true, OFFSET).is_none()
     );
+}
+
+/// A piece sewn to two places that need different moves: a 4 × 30 cm strap whose top is sewn
+/// to the middle of a front's top edge, already there at the clearance, and whose bottom is
+/// sewn to the middle of a back's top edge 20 cm behind. One translation cannot close both:
+/// the median of two equal clusters is their middle, which would open the closed front seam
+/// by about 18 cm. The bring is skipped: the strap is laid exactly as v0.2.7 laid it, and the
+/// result does not report it as brought.
+#[test]
+fn a_bring_that_would_open_a_closed_seam_on_another_partner_is_skipped() {
+    let (lo, hi) = (0.16 / 0.36, 0.20 / 0.36);
+    let t = template(
+        vec![
+            panel("front", 0.36, 0.30, DVec3::new(-0.18, 1.30, 0.10), vec![]),
+            panel("back", 0.36, 0.30, DVec3::new(-0.18, 1.30, -0.10), vec![]),
+            panel(
+                "strap",
+                0.04,
+                0.30,
+                DVec3::new(-0.02, 1.30, 0.10 + OFFSET),
+                vec![],
+            ),
+        ],
+        vec![
+            seam(
+                "strap-front",
+                boundary("front", "top", [lo, hi]),
+                boundary("strap", "top", [0., 1.]),
+                false,
+            ),
+            seam(
+                "strap-back",
+                boundary("back", "top", [lo, hi]),
+                boundary("strap", "bottom", [0., 1.]),
+                true,
+            ),
+        ],
+    );
+    let g = t.compile().unwrap();
+    let x = g.initial_state.x.clone();
+    let range = range_of(&g, "strap").clone();
+    let partners = ["front", "back"];
+    let tris = triangles_of(&g, &partners);
+    let axis = DVec3::new(0., 1., 0.);
+    let gap_to = |at: &[DVec3], p: &str| gaps(&sewn(&g, at, "strap", &[p])).1;
+    // The fixture: the front end on its seam at the clearance, the back end far.
+    assert!((gap_to(&x, "front") - OFFSET).abs() < 1e-9, "fixture");
+    assert!(gap_to(&x, "back") > 0.3, "fixture");
+    for over in [true, false] {
+        let old = transfer::superimpose_positions(&x[range.clone()], &x, &tris, axis, over, OFFSET);
+        let (laid, approach) = press(&g, &x, "strap", &partners, axis, over);
+        let (old_front, front) = (
+            gap_to(&with(&x, &range, &old), "front"),
+            gap_to(&with(&x, &range, &laid), "front"),
+        );
+        eprintln!(
+            "strap on front and back, over={over}: {approach:?}; front seam gap v0.2.7 {:.1} mm, now {:.1} mm",
+            old_front * 1e3,
+            front * 1e3
+        );
+        assert!(
+            !matches!(approach, SeamApproach::Brought(_)),
+            "over={over}: {approach:?}"
+        );
+        assert!(
+            bits_equal(&old, &laid),
+            "over={over}: not v0.2.7's placement"
+        );
+        assert!(front <= old_front + 1e-9, "over={over}: front seam opened");
+    }
+}
+
+/// The same with one partner: a 30 × 4 cm band whose left end is sewn to a short vertical
+/// internal line of a flat front, already there at the clearance, and whose right end is
+/// sewn to another such line 30 cm along, the band standing out from the front like an open
+/// door. The bring would swing nothing and open the closed end by about 21 cm; it is skipped.
+#[test]
+fn a_bring_that_would_open_one_of_two_sewn_regions_on_one_partner_is_skipped() {
+    let line = |id: &str, u: f64| InternalLine {
+        id: id.into(),
+        points: vec![DVec2::new(u, 0.10), DVec2::new(u, 0.14)],
+        tangents: vec![DVec2::ZERO; 2],
+        closed: false,
+        group: None,
+    };
+    let t = template(
+        vec![
+            panel(
+                "front",
+                0.40,
+                0.30,
+                DVec3::new(-0.20, 1.30, 0.),
+                vec![line("l1", 0.05), line("l2", 0.35)],
+            ),
+            panel("band", 0.30, 0.04, DVec3::new(1., 1., 1.), vec![]),
+        ],
+        vec![
+            seam(
+                "band-left",
+                boundary("front", "l1", [0., 1.]),
+                boundary("band", "left", [0., 1.]),
+                true,
+            ),
+            seam(
+                "band-right",
+                boundary("front", "l2", [0., 1.]),
+                boundary("band", "right", [0., 1.]),
+                false,
+            ),
+        ],
+    );
+    let g = t.compile().unwrap();
+    let range = range_of(&g, "band").clone();
+    let mut x = g.initial_state.x.clone();
+    // The door: the band's material u runs out from the front along +z at l1.
+    for v in range.clone() {
+        let uv = g.mesh.uv[v];
+        x[v] = DVec3::new(-0.15, 1.20 - uv.y, OFFSET + uv.x);
+    }
+    let left: Vec<_> = sewn(&g, &x, "band", &["front"])
+        .into_iter()
+        .filter(|(_, _, m, _)| m.x < 0.15)
+        .collect();
+    let (_, left_start) = gaps(&left);
+    assert!((left_start - OFFSET).abs() < 1e-9, "fixture: {left_start}");
+    let axis = DVec3::new(0., 1., -0.3);
+    let tris = triangles_of(&g, &["front"]);
+    for over in [true, false] {
+        let old = transfer::superimpose_positions(&x[range.clone()], &x, &tris, axis, over, OFFSET);
+        let (laid, approach) = press(&g, &x, "band", &["front"], axis, over);
+        let left_gap = |at: &[DVec3]| {
+            let pairs: Vec<_> = sewn(&g, &with(&x, &range, at), "band", &["front"])
+                .into_iter()
+                .filter(|(_, _, m, _)| m.x < 0.15)
+                .collect();
+            gaps(&pairs).1
+        };
+        eprintln!(
+            "door band, over={over}: {approach:?}; closed end's seam gap v0.2.7 {:.1} mm, now {:.1} mm",
+            left_gap(&old) * 1e3,
+            left_gap(&laid) * 1e3
+        );
+        assert!(
+            !matches!(approach, SeamApproach::Brought(_)),
+            "over={over}: {approach:?}"
+        );
+        assert!(
+            bits_equal(&old, &laid),
+            "over={over}: not v0.2.7's placement"
+        );
+    }
+}
+
+/// A piece facing the other way from its target at the seam (the target turned 120° or 180°
+/// round the body from the piece's own facing): its seam runs against the partner's, so a
+/// translation would cross the seam's ends and the piece would lie inside out to it. The bring
+/// is skipped: the piece is laid exactly as v0.2.7 laid it and is not reported as brought.
+#[test]
+fn a_piece_turned_away_from_its_seam_is_not_brought() {
+    for theta0 in [2. * std::f64::consts::FRAC_PI_3, std::f64::consts::PI] {
+        let centre = DVec3::new(0.10, 1., -0.05);
+        let (_, g, x) = facing_on_curved_target(centre, theta0, DVec3::new(-0.50, 0.90, 0.40));
+        let range = range_of(&g, "facing").clone();
+        let tris = triangles_of(&g, &["target"]);
+        for over in [true, false] {
+            let old =
+                transfer::superimpose_positions(&x[range.clone()], &x, &tris, centre, over, OFFSET);
+            let (laid, approach) = press(&g, &x, "facing", &["target"], centre, over);
+            eprintln!(
+                "target turned {:.0} degrees, over={over}: {approach:?}",
+                theta0.to_degrees()
+            );
+            assert!(
+                !matches!(approach, SeamApproach::Brought(_)),
+                "{:.0}°, over={over}: {approach:?}",
+                theta0.to_degrees()
+            );
+            assert!(bits_equal(&old, &laid), "not v0.2.7's placement");
+        }
+    }
+}
+
+/// The bring is the geometric median of the steps, not their mean: one partner point dragged
+/// a metre off the seam moves the mean step by centimetres but leaves the bring where the
+/// other sewn points put it.
+#[test]
+fn one_far_off_sewn_pair_does_not_drag_the_bring() {
+    let centre = DVec3::new(0., 1., 0.);
+    let (_, g, x) = facing_on_curved_target(centre, 0., DVec3::new(0.60, 1.25, 0.10));
+    let (_, clean) = press(&g, &x, "facing", &["target"], centre, true);
+    let SeamApproach::Brought(clean) = clean else {
+        panic!("{clean:?}")
+    };
+    // The target vertex nearest the middle of the sewn stretch, a metre outwards.
+    let pairs = sewn(&g, &x, "facing", &["target"]);
+    let middle = pairs[pairs.len() / 2].1;
+    let target = range_of(&g, "target").clone();
+    let far = target
+        .clone()
+        .min_by(|a, b| x[*a].distance(middle).total_cmp(&x[*b].distance(middle)))
+        .unwrap();
+    let mut dragged = x.clone();
+    dragged[far].z += 1.;
+    let moved_pairs: Vec<_> = sewn(&g, &dragged, "facing", &["target"]);
+    let outliers = moved_pairs
+        .iter()
+        .zip(&pairs)
+        .filter(|(a, b)| a.1.distance(b.1) > 0.5)
+        .count();
+    let mean = moved_pairs
+        .iter()
+        .map(|(m, p, _, _)| *p - *m)
+        .sum::<DVec3>()
+        / moved_pairs.len() as f64;
+    let (_, approach) = press(&g, &dragged, "facing", &["target"], centre, true);
+    let SeamApproach::Brought(step) = approach else {
+        panic!("{approach:?}")
+    };
+    eprintln!(
+        "{outliers} of {} pairs dragged 1 m: median step moved {:.3} mm, the mean would move {:.1} mm",
+        pairs.len(),
+        step.distance(clean) * 1e3,
+        mean.distance(clean) * 1e3
+    );
+    assert_eq!(outliers, 1, "fixture: one far-off pair");
+    assert!(mean.distance(clean) > 0.02, "fixture: the mean is dragged");
+    assert!(step.distance(clean) < 0.002, "the bring is dragged");
 }
