@@ -1063,7 +1063,7 @@ fn a_bring_that_would_open_a_closed_seam_on_another_partner_is_skipped() {
             front * 1e3
         );
         assert!(
-            !matches!(approach, SeamApproach::Brought(_)),
+            matches!(approach, SeamApproach::WouldOpenSeam(_)),
             "over={over}: {approach:?}"
         );
         assert!(
@@ -1145,7 +1145,7 @@ fn a_bring_that_would_open_one_of_two_sewn_regions_on_one_partner_is_skipped() {
             left_gap(&laid) * 1e3
         );
         assert!(
-            !matches!(approach, SeamApproach::Brought(_)),
+            matches!(approach, SeamApproach::WouldOpenSeam(_)),
             "over={over}: {approach:?}"
         );
         assert!(
@@ -1175,7 +1175,7 @@ fn a_piece_turned_away_from_its_seam_is_not_brought() {
                 theta0.to_degrees()
             );
             assert!(
-                !matches!(approach, SeamApproach::Brought(_)),
+                matches!(approach, SeamApproach::TurnedAway(_)),
                 "{:.0}°, over={over}: {approach:?}",
                 theta0.to_degrees()
             );

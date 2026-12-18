@@ -165,6 +165,15 @@ pub enum SeamApproach {
     AlreadyOnSeam(DVec3),
     /// No compiled seam joins it to the target pieces: laid where it is, as v0.2.7 did.
     NoSewnPoints,
+    /// Its seam runs against the partner's there (the piece faces the other way, turned more
+    /// than a quarter turn from its target): a translation would cross the seam's ends and
+    /// leave it inside out to its seam, so it is laid where it is, as v0.2.7 did. This is
+    /// the translation it would have taken.
+    TurnedAway(DVec3),
+    /// Its sewn points need different moves (sewn to two places, one already closed): the
+    /// translation would open some sewn pair by more than [`SEAM_REACH`], so it is laid where
+    /// it is, as v0.2.7 did. This is the translation it would have taken.
+    WouldOpenSeam(DVec3),
 }
 
 /// Geometric median of `points` (Weiszfeld iterations from their mean): the point with the
@@ -194,7 +203,10 @@ fn geometric_median(points: &[DVec3]) -> DVec3 {
 /// translation, the geometric median of the steps from each of the piece's sewn points to the
 /// partner point sewn to it, so the piece keeps its shape and side and cannot flip. It is
 /// skipped when that step is within `offset` + [`SEAM_REACH`]: the piece is already on its
-/// seam. Returns the piece's new positions, in vertex order, and how it was brought; `None`
+/// seam; when the piece's seam runs against the partner's ([`SeamApproach::TurnedAway`]);
+/// and when it would open any sewn pair by more than [`SEAM_REACH`]
+/// ([`SeamApproach::WouldOpenSeam`]). A skipped piece is laid exactly as v0.2.7 laid it.
+/// Returns the piece's new positions, in vertex order, and how it was brought; `None`
 /// when the piece is not in the garment or its partners have no triangles to lie on.
 pub fn superimpose_along_seams(
     garment: &super::CompiledGarment,
@@ -223,22 +235,42 @@ pub fn superimpose_along_seams(
         r.contains(&side[0].0) && side.iter().all(|&(v, w)| w == 0. || r.contains(&v))
     };
     let at = |side: &[(usize, f64); 2]| side.iter().map(|&(v, w)| x[v] * w).sum::<DVec3>();
-    let steps: Vec<DVec3> = garment
+    // Sewn pairs seam by seam, in seam order: (the piece's point, the partner's point).
+    let sewn: Vec<Vec<(DVec3, DVec3)>> = garment
         .seams
         .iter()
-        .flat_map(|s| s.pairs.iter())
-        .flat_map(|[a, b]| [(a, b), (b, a)])
-        .filter(|(mine, other)| {
-            inside(mine, range) && theirs.iter().any(|p| inside(other, &p.vertices))
+        .map(|s| {
+            s.pairs
+                .iter()
+                .flat_map(|[a, b]| [(a, b), (b, a)])
+                .filter(|(mine, other)| {
+                    inside(mine, range) && theirs.iter().any(|p| inside(other, &p.vertices))
+                })
+                .map(|(mine, other)| (at(mine), at(other)))
+                .collect()
         })
-        .map(|(mine, other)| at(other) - at(mine))
         .collect();
+    let steps: Vec<DVec3> = sewn.iter().flatten().map(|(m, o)| *o - *m).collect();
     let approach = if steps.is_empty() {
         SeamApproach::NoSewnPoints
     } else {
         let step = geometric_median(&steps);
+        // Along each seam, whether the piece's sewn edge runs with the partner's or against it.
+        let along: f64 = sewn
+            .iter()
+            .flat_map(|s| s.windows(2))
+            .map(|w| (w[1].0 - w[0].0).dot(w[1].1 - w[0].1))
+            .sum();
+        let opens = sewn
+            .iter()
+            .flatten()
+            .any(|(m, o)| (*o - *m - step).length() > (*o - *m).length() + SEAM_REACH);
         if step.length() <= offset + SEAM_REACH {
             SeamApproach::AlreadyOnSeam(step)
+        } else if along < 0. {
+            SeamApproach::TurnedAway(step)
+        } else if opens {
+            SeamApproach::WouldOpenSeam(step)
         } else {
             SeamApproach::Brought(step)
         }
