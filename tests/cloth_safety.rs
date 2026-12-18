@@ -431,7 +431,12 @@ fn cs04_gpu_refused_step_restores_state_fixed_moved_and_invalidates_prepared_cac
         ..Default::default()
     }))
     .unwrap();
-    assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let info = adapter.get_info();
+    println!(
+        "wgpu adapter: name={:?}, backend={:?}, device_type={:?}",
+        info.name, info.backend, info.device_type
+    );
+    assert_ne!(info.device_type, wgpu::DeviceType::Cpu);
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     let gpu = GpuVbd::new(device.clone(), queue.clone());
@@ -1100,6 +1105,360 @@ fn cs12_mid_solve_nonfinite_local_energy_returns_err_and_rolls_back_earlier_subs
         &before,
         "CS12 substep-1 local_step non-finite rollback",
     );
+}
+
+// CS13 (Commit 4 — CPU Naga + Source Audit + Host Decoder, ZERO GPU):
+// Validates `vbd.wgsl` (portable + subgroup) via Naga without a GPU, audits that `vbd.wgsl` uses
+// IEEE-754 `bitcast<u32>` with `0x7f800000` (not fast-math-fragile `x != x`), and tests IEEE-754
+// bit patterns for non-finite and `1e30` sentinel classification.
+#[test]
+fn cs13_wgsl_naga_validation_bitcast_audit_and_ieee754_sentinel_bit_patterns() {
+    let wgsl = include_str!("../src/vbd.wgsl");
+
+    // 1. Portable and subgroup Naga validation without a GPU.
+    let portable = format!(
+        "{wgsl}\n{}",
+        include_str!("../src/gpu_vbd/reduce_portable.wgsl")
+    );
+    let module = naga::front::wgsl::parse_str(&portable).unwrap_or_else(|e| {
+        panic!(
+            "portable vbd.wgsl parse error:\n{}",
+            e.emit_to_string(&portable)
+        )
+    });
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .expect("portable vbd.wgsl must validate in Naga");
+
+    let subgroup_src = format!(
+        "{}\n{}",
+        wgsl.replace(
+            "@builtin(local_invocation_index)",
+            "@builtin(subgroup_invocation_id)",
+        ),
+        include_str!("../src/gpu_vbd/reduce_subgroup.wgsl")
+    );
+    let sub_module = naga::front::wgsl::parse_str(&subgroup_src).unwrap_or_else(|e| {
+        panic!(
+            "subgroup vbd.wgsl parse error:\n{}",
+            e.emit_to_string(&subgroup_src)
+        )
+    });
+    let mut sub_validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::SUBGROUP,
+    );
+    sub_validator.subgroup_stages(naga::valid::ShaderStages::COMPUTE);
+    sub_validator.subgroup_operations(naga::valid::SubgroupOperationSet::all());
+    sub_validator
+        .validate(&sub_module)
+        .expect("subgroup vbd.wgsl must validate in Naga");
+
+    // 2. Source-level Commit 4 contract audit:
+    let normalized = wgsl.to_ascii_lowercase().replace('_', "");
+    assert!(
+        normalized.contains("bitcast<u32>") && normalized.contains("0x7f800000"),
+        "vbd.wgsl must test IEEE-754 u32 exponent bits via bitcast<u32> and 0x7f80_0000u"
+    );
+    for token in wgsl.lines() {
+        let code = token.split("//").next().unwrap_or("");
+        if let Some((lhs, rhs)) = code.split_once("!=") {
+            let l = lhs.split_whitespace().last().unwrap_or("");
+            let r = rhs
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            assert!(
+                l.is_empty() || l != r,
+                "fast-math unsafe float self-comparison `{l} != {r}` in vbd.wgsl: {code}"
+            );
+        }
+    }
+
+    // 3. Exhaustive IEEE-754 u32 mask equivalence across finite, subnormal, +-0, +-Inf, qNaN, sNaN.
+    let is_nonfinite_bits = |bits: u32| (bits & 0x7f80_0000) == 0x7f80_0000;
+    let finite_cases: &[u32] = &[
+        0.0_f32.to_bits(),
+        (-0.0_f32).to_bits(),
+        1.0_f32.to_bits(), // pinned / on_cpu flag in positions[v].w — MUST be finite!
+        0x0000_0001,       // smallest positive subnormal
+        0x8000_0001,       // smallest negative subnormal
+        0x007f_ffff,       // largest subnormal
+        1.0e30_f32.to_bits(),
+        f32::MIN_POSITIVE.to_bits(),
+        f32::MAX.to_bits(),
+        f32::MIN.to_bits(),
+    ];
+    for &bits in finite_cases {
+        assert!(
+            !is_nonfinite_bits(bits) && f32::from_bits(bits).is_finite(),
+            "finite bits {bits:#010x} misclassified"
+        );
+    }
+    let nonfinite_cases: &[u32] = &[
+        0x7f80_0000, // +Inf
+        0xff80_0000, // -Inf
+        0x7fc0_0000, // canonical +qNaN
+        0xffc0_0000, // negative -qNaN
+        0x7f80_0001, // +sNaN (min payload)
+        0xff80_0001, // -sNaN (min payload)
+        0x7fff_ffff, // +NaN (max payload)
+        0xffff_ffff, // -NaN (max payload)
+    ];
+    for &bits in nonfinite_cases {
+        assert!(
+            is_nonfinite_bits(bits) && !f32::from_bits(bits).is_finite(),
+            "non-finite bits {bits:#010x} misclassified"
+        );
+    }
+}
+
+// CS14 (Commit 4 — Opt-in GPU): `GpuVbd::step` reports `positions[v].w` non-finite & `1e30`
+// sentinels (including under `refresh == true`), while `abs(det) <= 1e-20` (`src/vbd.wgsl`)
+// MUST NOT become an error!
+#[cfg(feature = "desktop")]
+#[test]
+#[ignore = "requires an explicitly authorized hardware GPU; run with --ignored"]
+fn cs14_gpu_positions_w_reports_nonfinite_and_1e30_sentinels_but_allows_singular_det() {
+    use eframe::wgpu;
+    use fashioncraft::gpu_vbd::GpuVbd;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .unwrap();
+    let info = adapter.get_info();
+    println!(
+        "wgpu adapter: name={:?}, backend={:?}, device_type={:?}",
+        info.name, info.backend, info.device_type
+    );
+    assert_ne!(info.device_type, wgpu::DeviceType::Cpu);
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let gpu = GpuVbd::new(device, queue);
+
+    // 1. CRITICAL NON-ERROR CHECK: `abs(det) <= 1e-20` in `vbd.wgsl` MUST NOT error!
+    let mut g_sing = (*single_triangle_garment(0.08, 0.08, "singular_det_ok")).clone();
+    g_sing.materials[0].warp = 1e-12;
+    g_sing.materials[0].weft = 1e-12;
+    g_sing.materials[0].shear = 1e-12;
+    g_sing.mesh.masses[2] = 0.0;
+    g_sing.mesh.pins[0] = Some(g_sing.initial_state.x[0]);
+    g_sing.mesh.pins[1] = Some(g_sing.initial_state.x[1]);
+    let g_sing = Arc::new(g_sing);
+    let mut s_sing = g_sing.initial_state.clone();
+    let mut solver_sing = VbdSolver::new(g_sing, Some(&far_obstacle(0.0)), &s_sing).unwrap();
+    let calm = VbdSettings {
+        dt: 1.0 / 60.0,
+        iterations: 8,
+        gravity: DVec3::ZERO,
+        max_substeps: 1,
+        ..Default::default()
+    };
+    gpu.step(&mut solver_sing, &mut s_sing, &calm, None).expect(
+        "singular det (abs(det) <= 1e-20) with finite energy/gradient/Hessian MUST NOT error",
+    );
+
+    // 2. `f32` non-finite overflow inside `vbd.wgsl` (with `refresh == true` active!).
+    // Two `3.0e38` elastic lines on `[0, 2]` are each finite in `f32`, while their assembled
+    // Hessian sum `6.0e38` overflows to `+Inf` in `f32`, hitting `bad_nf` (`positions[v].w = 2.0`)
+    // rather than the `e >= 1e29` (`w = 3.0`) sentinel.
+    let mut g_inf = (*single_triangle_garment(0.08, 0.08, "gpu_nonfinite")).clone();
+    for _ in 0..2 {
+        g_inf.lines.push(CompiledLine {
+            vertices: [0, 2],
+            rest: 0.01,
+            stiffness: 3.0e38,
+        });
+    }
+    g_inf.mesh.pins[0] = Some(g_inf.initial_state.x[0]);
+    g_inf.mesh.pins[1] = Some(g_inf.initial_state.x[1]);
+    let g_inf = Arc::new(g_inf);
+    let mut s_inf = g_inf.initial_state.clone();
+    let before_inf = s_inf.clone();
+    let mut solver_inf = VbdSolver::new(g_inf, Some(&far_obstacle(0.0)), &s_inf).unwrap();
+    solver_inf
+        .set_obstacle(&s_inf.x, &far_obstacle(0.002))
+        .unwrap();
+    let res_inf = gpu.step(&mut solver_inf, &mut s_inf, &calm, None);
+    assert!(
+        res_inf.is_err(),
+        "f32 non-finite energy/gradient/Hessian in vbd.wgsl must report via positions[v].w and return Err"
+    );
+    let err_inf = res_inf.unwrap_err();
+    assert!(
+        err_inf.contains("Non-finite GPU VBD"),
+        "expected w=2.0 non-finite error, got: {err_inf}"
+    );
+    assert_state_bits_eq(&s_inf, &before_inf, "CS14 GPU non-finite rollback");
+
+    // 3. `1e30` hinge sentinel inside `vbd.wgsl` (`min(la, lb) < 1e-12`).
+    // Use two well-shaped, well-separated 4 cm triangles (|cross|^2 >> 1e-24 both before and after
+    // a step, and wide OGC clearances so vertex 2 stays strictly on the GPU path with `on_cpu[2] ==
+    // false`), while hinge `[0, 1, 2, 3]` has unpinned moving vertex `2` collinear with `(0, 1)`.
+    let uv = vec![
+        DVec2::new(0.0, 0.0),
+        DVec2::new(0.04, 0.0),
+        DVec2::new(0.08, 0.0),
+        DVec2::new(0.12, -0.04),
+        DVec2::new(0.02, 0.04),
+        DVec2::new(0.12, 0.04),
+    ];
+    let x0 = vec![
+        DVec3::new(0.0, 0.0, 0.0),
+        DVec3::new(0.04, 0.0, 0.0),
+        DVec3::new(0.08, 0.0, 0.0), // unpinned moving vertex, collinear with (0, 1)
+        DVec3::new(0.12, -0.04, 0.0),
+        DVec3::new(0.02, 0.04, 0.0),
+        DVec3::new(0.12, 0.04, 0.0),
+    ];
+    let make_tri = |verts: [usize; 3]| {
+        let r = verts.map(|i| uv[i]);
+        let dm = DMat2::from_cols(r[1] - r[0], r[2] - r[0]);
+        Triangle {
+            vertices: verts,
+            rest: r,
+            inv_dm: dm.inverse(),
+            area: 0.5 * dm.determinant().abs(),
+            material: 0,
+        }
+    };
+    let t0 = make_tri([0, 1, 4]);
+    let t1 = make_tri([2, 3, 5]);
+    let make_garment = |hinges: Vec<fashioncraft::model::Hinge>| {
+        let mesh = Mesh {
+            uv: uv.clone(),
+            rest_area: vec![
+                t0.area / 3.0,
+                t0.area / 3.0,
+                t1.area / 3.0,
+                t1.area / 3.0,
+                t0.area / 3.0,
+                t1.area / 3.0,
+            ],
+            masses: vec![1e-3; 6],
+            pins: vec![
+                Some(x0[0]),
+                Some(x0[1]),
+                None,
+                Some(x0[3]),
+                Some(x0[4]),
+                Some(x0[5]),
+            ],
+            hinges,
+            triangles: vec![t0.clone(), t1.clone()],
+        };
+        let mut bmap = BTreeMap::new();
+        bmap.insert("outer".into(), vec![0, 1, 4]);
+        Arc::new(CompiledGarment {
+            mesh,
+            initial_state: State {
+                x: x0.clone(),
+                v: vec![
+                    DVec3::ZERO,
+                    DVec3::ZERO,
+                    // Moves vertex 2 along +X (still collinear with axis (0, 1) during predict).
+                    DVec3::new(0.06, 0.0, 0.0),
+                    DVec3::ZERO,
+                    DVec3::ZERO,
+                    DVec3::ZERO,
+                ],
+                time: 0.0,
+            },
+            arrangement_positions: x0.clone(),
+            legacy_pins: vec![None; 6],
+            authored_holds: vec![false; 6],
+            inert: vec![false; 6],
+            layers: vec![],
+            solid: vec![],
+            pressure: vec![],
+            lines: vec![],
+            materials: vec![Material::default()],
+            vertex_material: vec![0; 6],
+            seams: vec![],
+            junction_vertices: BTreeSet::new(),
+            extra_seam_exclusions: vec![],
+            panels: vec![PanelRange {
+                id: "hinge_1e30".into(),
+                vertices: 0..6,
+                triangles: 0..2,
+                material: 0,
+                boundaries: bmap,
+            }],
+            warnings: vec![],
+        })
+    };
+    let g_1e30 = make_garment(vec![fashioncraft::model::Hinge {
+        vertices: [0, 1, 2, 3],
+        weight: 1.0,
+        across: DVec2::Y,
+        material: 0,
+        rest_angle: 0.0,
+    }]);
+    let mut s_1e30 = g_1e30.initial_state.clone();
+    let before_1e30 = s_1e30.clone();
+
+    // Prove precondition 1: vertex 2 has wide isotropic OGC clearance and no directional bounds,
+    // so `on_cpu[2] == false` (`positions[2].w == 0.0`) and vertex 2 enters GPU `order`.
+    {
+        let mut precheck =
+            VbdSolver::new(g_1e30.clone(), Some(&far_obstacle(0.0)), &s_1e30).unwrap();
+        let world_x = precheck.world.positions(&s_1e30.x);
+        let rq = calm.contact.radius * 2.0;
+        let contacts = precheck.world.detect(&world_x, rq, &calm.contact).unwrap();
+        let n = s_1e30.x.len();
+        let origin = s_1e30.x.iter().copied().sum::<DVec3>() / n as f64;
+        let roundoff = 16.0
+            * (f32::EPSILON as f64)
+            * (contacts.centers[2] - origin).abs().max_element().max(1.0);
+        assert!(g_1e30.mesh.pins[2].is_none());
+        assert!(
+            contacts.directional.at(2).is_empty(),
+            "CS14 Sub-check 3 precondition: vertex 2 must have no directional bounds"
+        );
+        assert!(
+            contacts.radii[2] >= 4.0 * roundoff,
+            "CS14 Sub-check 3 precondition: contacts.radii[2] ({:e}) must be >= 4 * roundoff ({:e})",
+            contacts.radii[2],
+            4.0 * roundoff
+        );
+    }
+
+    // Prove precondition 2: an identical control clone without the flat hinge runs 1 live GPU step
+    // with 0 precision/directional vertices and moves vertex 2 on the GPU.
+    {
+        let g_ctrl = make_garment(vec![]);
+        let mut s_ctrl = g_ctrl.initial_state.clone();
+        let mut solver_ctrl =
+            VbdSolver::new(g_ctrl.clone(), Some(&far_obstacle(0.0)), &s_ctrl).unwrap();
+        let ctrl_metrics = gpu
+            .step(&mut solver_ctrl, &mut s_ctrl, &calm, None)
+            .expect("CS14 Sub-check 3 control clone without flat hinge must succeed on GPU");
+        assert_eq!(ctrl_metrics.precision_vertices, 0);
+        assert_eq!(ctrl_metrics.directional_vertices, 0);
+        assert_ne!(
+            s_ctrl.x[2], x0[2],
+            "CS14 Sub-check 3 control clone must update vertex 2 on the GPU"
+        );
+    }
+
+    let mut solver_1e30 = VbdSolver::new(g_1e30, Some(&far_obstacle(0.0)), &s_1e30).unwrap();
+    let res_1e30 = gpu.step(&mut solver_1e30, &mut s_1e30, &calm, None);
+    assert!(
+        res_1e30.is_err(),
+        "1e30 hinge sentinel in vbd.wgsl must report via positions[v].w and refuse step"
+    );
+    let err_1e30 = res_1e30.unwrap_err();
+    assert!(
+        err_1e30.contains("singular contact/bending sentinel"),
+        "expected w=3.0 sentinel error, got: {err_1e30}"
+    );
+    assert_state_bits_eq(&s_1e30, &before_1e30, "CS14 GPU 1e30 sentinel rollback");
 }
 
 // CS15 (Commits 1..4 — CPU): Working garments keep their exact b59771d positions, bit for bit!
