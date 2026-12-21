@@ -1,7 +1,7 @@
 # `.fcraft` project archive and FashionCraft file identifiers
 
-Status: **implemented** for the release after 0.2.8. The owner approved the spec on
-14 December 2026, with the defaults listed under [Decisions](#decisions). It is not released yet.
+Status: **released in 0.2.9.** The owner approved the spec on 14 December 2026, with the
+defaults listed under [Decisions](#decisions).
 
 This page is the reference for two linked changes:
 

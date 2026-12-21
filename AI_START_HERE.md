@@ -21,6 +21,17 @@ The [CPU solver laboratory](docs/solver-lab.md) now has opt-in XPBD and finite-s
 4. Keep editable panel/boundary IDs and material coordinates stable. Rebuild every dependent cache after topology changes. Never derive rest shape from a drape.
 5. Leave a small reproducible example, relevant checks, and a precise handoff. Report failures as well as improvements.
 
+## New in v0.2.9
+
+Garment limits and two topology changes: up to 1024 pieces and 4096 seams, internal lines
+that touch or cross ([crossing lines](docs/handoff.md)), and multi-layer seams with up to 8 layers
+per edge; the `.fcraft` single-file archive and FashionCraft file identifiers
+([fcraft](docs/fcraft.md); projects saved by v0.2.9 don't open in v0.2.8 or ClothCraft); atomic
+rollback of refused cloth steps on CPU and GPU VBD; and community fixes for #42 (Superimpose
+over/under, Side unchanged), #67 (Brazilian Portuguese), #68/#69/#76 (pleats window), #77
+(Windows installer) and #78 (hole edges in 2D). See the [handoff](docs/handoff.md) for each
+front's checks and limits.
+
 ## New in v0.2.8
 
 A fix release with no new tools: Delete for seams and 2D internal lines, per-piece appearance,
