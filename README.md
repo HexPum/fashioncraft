@@ -70,7 +70,7 @@
 - **One-file projects:** "Save As" offers `.fcraft`, a single file with the project, its drape
   and its files (avatar, textures).
 - **Older builds:** projects saved by 0.2.9, as `.json` or `.fcraft`, don't open in 0.2.8 or
-  earlier or in ClothCraft; keep a copy if you need an older build.
+  earlier or in ClothCraft.
 - **Safer simulation:** a step that would break the cloth is refused and undone, with a message,
   instead of leaving a damaged drape.
 - **Reported bugs:** Superimpose over and under bring the piece to its seam first (#42); the
