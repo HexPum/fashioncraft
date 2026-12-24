@@ -247,7 +247,10 @@ fn measurements_are_checked_before_fitting() {
 
 #[test]
 fn a_measured_fabric_file_keeps_its_measurements() {
-    let truth = fabric();
+    let truth = FabricProperties {
+        friction: Some(0.4),
+        ..fabric()
+    };
     let m = Measurements {
         warp: vec![Reading {
             load_g: 1000.,
