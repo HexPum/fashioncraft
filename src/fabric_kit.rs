@@ -386,7 +386,7 @@ impl FabricFile {
         serde_json::to_string_pretty(self).map_err(|e| e.to_string())
     }
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let file: Self =
+        let mut file: Self =
             serde_json::from_str(text).map_err(|e| format!("Not a fabric file: {e}"))?;
         if file.format != FORMAT {
             return Err("Not a FashionCraft fabric file".into());
@@ -394,6 +394,8 @@ impl FabricFile {
         if file.version > VERSION {
             return Err("The fabric file is from a newer FashionCraft".into());
         }
+        // Files written while friction was a scene setting keep it beside the properties.
+        file.properties.friction = file.properties.friction.or(file.friction);
         file.properties.bind(0.).validate()?;
         Ok(file)
     }
@@ -1397,6 +1399,8 @@ pub fn fit(
             simulated_mm: simulated * 1000.,
         });
     }
+    // Friction takes no part in the static tests above: it goes to the fabric as measured.
+    p.friction = m.friction();
     Ok(FitReport {
         properties: p,
         friction: m.friction(),

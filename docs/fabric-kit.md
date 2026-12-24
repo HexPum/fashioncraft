@@ -94,7 +94,7 @@ The standard's bending length is half the overhang, and its flexural rigidity G 
 3. Tilt the board slowly from flat until the block starts to slide. Read the angle with a phone inclinometer or a protractor.
 4. Repeat three times and type the mean as **Slide angle**. The friction coefficient is μ = tan θ.
 
-FashionCraft uses one friction coefficient for every contact in a scene: **Use friction in simulation** puts this one there.
+The fitted fabric keeps it as its **Own friction**, so pieces cut from it rub with it instead of the scene's friction. You can change or switch it off in the Fabric inspector. FashionCraft uses it on the avatar and the floor too, although it was measured fabric on fabric; two different fabrics rub with the mean of theirs.
 
 ## 6. In FashionCraft
 

@@ -459,7 +459,7 @@ the command accepts it. Four commands are not offered, each with its reason (`ed
 | `render_settings` | The photoreal render's settings and the 3D view's style. |
 | `avatar_maker` | Create avatar (MakeHuman · Anny): settings (0–1, not centimetres), local measures and look; `height_cm` finds the height setting for a height in cm, and every answer gives the body's `height_cm`. |
 | `pose_joints` | The pose editor's joints, in degrees. |
-| `measure_fabric` | Measure fabric: fits a fabric's parameters to tests on the real cloth and gives it to pieces (every piece when none is named). A slide angle also sets the simulation's friction, which Undo does not restore: the reply says so and how to put it back. |
+| `measure_fabric` | Measure fabric: fits a fabric's parameters to tests on the real cloth and gives it to pieces (every piece when none is named). A slide angle gives the fabric its own friction; Undo restores the earlier fabric. |
 | `points_of_measure` | Points of measure of the size chart: lists, adds, removes or sets a tolerance. |
 | `measure` | The tape tools: body and garment girth at a height and the ease between them, or the distance between two outline points. |
 

@@ -148,6 +148,7 @@ fn a_synthetic_fabrics_readings_give_back_its_parameters() {
     }
     assert!(report.notes.is_empty(), "{:?}", report.notes);
     assert!((report.friction.unwrap() - 24f64.to_radians().tan()).abs() < 1e-12);
+    assert_eq!(report.properties.friction, report.friction);
     // Every reading is checked, and the fitted fabric reproduces it.
     assert_eq!(report.checks.len(), 3 + 3 + 2 + 2);
     for check in &report.checks {
@@ -348,4 +349,23 @@ fn numbers_for_the_notes() {
     let t = std::time::Instant::now();
     let r = fabric_kit::fit(&m, FitOptions::default(), &mut |_| {}, &cancel).unwrap();
     println!("fit: {} solves in {:?}", r.solves, t.elapsed());
+}
+
+#[test]
+fn a_file_with_friction_beside_the_properties_gives_the_fabric_its_friction() {
+    let mut file = FabricFile {
+        format: "fashioncraft.fabric".into(),
+        version: 1,
+        name: "Older".into(),
+        properties: fabric(),
+        measurements: template(),
+        friction: Some(0.45),
+        checks: vec![],
+        notes: vec![],
+    };
+    let read = |file: &FabricFile| FabricFile::from_json(&file.to_json().unwrap()).unwrap();
+    assert_eq!(read(&file).properties.friction, Some(0.45));
+    // A value already on the properties is the fabric's.
+    file.properties.friction = Some(0.2);
+    assert_eq!(read(&file).properties.friction, Some(0.2));
 }

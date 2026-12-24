@@ -3227,10 +3227,8 @@ pub(super) fn chinese(text: &str) -> Option<&'static str> {
         "Starting…" => "正在启动…",
         "Save to library" => "保存到库",
         "Apply to selected piece" => "应用到所选裁片",
-        "Use friction in simulation" => "在模拟中使用此摩擦",
         "Cotton poplin (example)" => "棉府绸（示例）",
         "Fabric saved to the library:" => "面料已保存到库：",
-        "Simulation friction set to" => "模拟摩擦已设为",
         "Fabric fitted · compare the readings, then save or apply it" => {
             "面料已拟合 · 请比较读数，然后保存或应用它"
         }

@@ -26,6 +26,24 @@ The MIT workbook was downloaded and read, including its README. Values below ave
 
 The MIT beam bending measurements have units **lbf·in²**, not shell rigidity N·m. They have deliberately not been copied into `bend_warp/weft`: a compatible specimen-width/model conversion and validation are required. The source image also differs from the workbook in some entries; use the workbook for this library's mass/thickness. Leather directions represent two local material axes; leather has no woven warp/weft. Its approximation does not model hide-to-hide variation, plasticity or damage.
 
+## Bending check of the presets (24 December 2026)
+
+Each preset was put through the fabric kit's virtual 41.5° cantilever (CPU reference solver, window resolution, 32 cells along the overhang). Overhang in mm, warp / weft:
+
+| Preset | g/m² | Overhang |
+|---|---:|---:|
+| Light woven cotton | 100 | 82 / 73 |
+| Cotton blend jersey | 187 | 53 / 47 |
+| Heavy woven wool | 385 | 95 / 85 |
+| Denim | 297 | 134 / 118 |
+| Heavy nappa leather | 750 | 135 / 127 |
+| Light silk | 67 | 60 / 53 |
+| Linen | 152 | 98 / 86 |
+| Nylon ripstop | 59 | 72 / 69 |
+| Stretch knit / Lycra | 239 | 53 / 49 |
+
+For comparison, the overhang is twice the bending length. A 169 g/m² cotton siro plain weave gave 48–58 / 40–44 mm ([Heliyon 2022, PMC9801104](https://doi.org/10.1016/j.heliyon.2022.e12498), Table 7); stretch denim with a polyester-spandex weft gave 70–76 / 58–70 mm ([Heliyon 2021](https://doi.org/10.1016/j.heliyon.2021.e08532)). **The cotton and denim presets therefore stand out as much stiffer in bending than these fabrics.** The comparison is indicative only: the fabrics differ in construction, two studies are not a calibration, and nothing was found for the other presets. No preset value was changed. Measure your own fabric with the [fabric kit](fabric-kit.md).
+
 ## What “stretch” means here
 
 The control specifies engineering extension under **5 N on a 50 mm strip**, equivalent to nominal traction 100 N/m. It is a convenient, explicit comparison load, not a claim of compliance with a textile test standard. It is neither breaking elongation, a hard extension limit, nor an arbitrary solver multiplier.

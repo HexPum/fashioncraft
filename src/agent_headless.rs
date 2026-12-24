@@ -3134,10 +3134,6 @@ impl HeadlessSession {
                 provenance: Some(FabricProvenance::measured(&m, &report.properties)),
             })?;
         }
-        let friction_before = self.settings.friction;
-        if let Some(mu) = report.friction {
-            self.settings.friction = mu;
-        }
         let p = &report.properties;
         Ok(ToolResult::json(&json!({
             "fabric": name,
@@ -3148,7 +3144,6 @@ impl HeadlessSession {
             "shear_n_per_m": p.shear.round(),
             "bending_warp_n_m": p.bend_warp, "bending_weft_n_m": p.bend_weft,
             "friction": report.friction,
-            "friction_before": friction_before,
             "notes": report.notes.iter().map(|n| n.english()).collect::<Vec<_>>(),
         })))
     }

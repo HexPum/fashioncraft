@@ -1,5 +1,10 @@
 # Repository handoff
 
+## Measured friction belongs to the fabric; preset bending check — 24 December 2026
+
+- **Friction (`fabric_kit::fit`, `FabricFile::from_json`):** the slide angle now sets `FabricProperties.friction` on the fitted fabric, so applying it is one undoable fabric edit. It acts even when the scene's friction is 0, on the avatar and floor too (measured fabric on fabric). "Use friction in simulation" is gone, and `measure_fabric` (app and headless) no longer changes the scene's friction. Older `.fcfabric` files move their recorded friction into the properties when loaded; documents are unchanged.
+- **Open:** the virtual cantilever shows the cotton and denim presets much stiffer in bending than published specimens ([fabrics.md](fabrics.md#bending-check-of-the-presets-24-december-2026)). Preset values are unchanged.
+
 ## v0.2.9 community fixes (`t3/v029-comunidad` from `89979c7`) — 18 December 2026
 
 No physics, solver or file-format change.

@@ -3628,10 +3628,8 @@ pub(super) fn portuguese(text: &str) -> Option<&'static str> {
         "Starting…" => "Iniciando…",
         "Save to library" => "Salvar na biblioteca",
         "Apply to selected piece" => "Aplicar à peça selecionada",
-        "Use friction in simulation" => "Usar atrito na simulação",
         "Cotton poplin (example)" => "Popelina de algodão (exemplo)",
         "Fabric saved to the library:" => "Tecido salvo na biblioteca:",
-        "Simulation friction set to" => "Atrito da simulação definido como",
         "Fabric fitted · compare the readings, then save or apply it" => {
             "Tecido ajustado · compare as leituras e salve ou aplique"
         }

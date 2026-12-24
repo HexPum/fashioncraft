@@ -15,7 +15,7 @@ Design note for `src/fabric_kit.rs` (fit, virtual tests, file format) and `src/a
 | `internal_damping` | not measured | 0, as the library's presets |
 | `collision_distance` | not a fabric measurement | none (the scene's) |
 
-Friction comes from the slide angle (μ = tan θ). The simulation has one friction coefficient per scene (`VbdSettings::friction`), so it is kept with the measurements and the window offers to put it in the scene; it is not a fabric field.
+Friction comes from the slide angle (μ = tan θ) and is stored in `FabricProperties.friction`, the fabric's own coefficient, which the solver uses in place of the scene's (`VbdSettings::friction`). It takes no part in the static virtual tests. The measurement is fabric on fabric; contact with the avatar and the floor uses the same value, which is an approximation. A `.fcfabric` file written before this keeps friction beside the properties; loading it moves the value into them.
 
 ## The virtual tests
 

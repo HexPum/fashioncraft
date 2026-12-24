@@ -4947,10 +4947,8 @@ fn spanish(text: &str) -> Option<&'static str> {
         "Starting…" => "Empezando…",
         "Save to library" => "Guardar en la biblioteca",
         "Apply to selected piece" => "Aplicar a la pieza seleccionada",
-        "Use friction in simulation" => "Usar la fricción en la simulación",
         "Cotton poplin (example)" => "Popelina de algodón (ejemplo)",
         "Fabric saved to the library:" => "Tejido guardado en la biblioteca:",
-        "Simulation friction set to" => "Fricción de la simulación puesta en",
         "Fabric fitted · compare the readings, then save or apply it" => {
             "Tejido ajustado · compara las lecturas y luego guárdalo o aplícalo"
         }

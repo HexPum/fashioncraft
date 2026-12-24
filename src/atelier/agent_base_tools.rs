@@ -1665,25 +1665,6 @@ impl Atelier {
                 return Err(self.status.clone());
             }
         }
-        // The friction is a simulation setting, as in the Measure fabric window: it is not on
-        // the Undo history, so the reply says how to put it back.
-        let friction_before = self.settings.friction;
-        if let Some(mu) = report.friction {
-            self.settings.friction = mu;
-        }
-        let shown = |v: f64| (v * 1000.).round() / 1000.;
-        let undo = match report.friction {
-            Some(mu) if mu != friction_before => format!(
-                "Edit › Undo (command_run edit.undo) gives the pieces their earlier fabric. The \
-                 simulation's friction changed from {} to {}: that is a simulation setting, not \
-                 on the Undo history; simulation_settings with friction {} puts it back.",
-                shown(friction_before),
-                shown(mu),
-                shown(friction_before)
-            ),
-            _ => "Edit › Undo (command_run edit.undo) gives the pieces their earlier fabric."
-                .to_owned(),
-        };
         let p = &report.properties;
         Ok(ToolResult::json(&json!({
             "fabric": name,
@@ -1697,8 +1678,8 @@ impl Atelier {
             "checks": report.checks.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
             "notes": report.notes.iter().map(|n| n.english()).collect::<Vec<_>>(),
             "virtual_tests": report.solves,
-            "undoable": report.friction.is_none_or(|mu| mu == friction_before),
-            "undo": undo,
+            "undoable": true,
+            "undo": "Edit › Undo (command_run edit.undo) gives the pieces their earlier fabric.",
         })))
     }
 

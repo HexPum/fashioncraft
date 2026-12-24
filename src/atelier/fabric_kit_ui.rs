@@ -95,7 +95,6 @@ enum Action {
     Clear,
     Save,
     Apply,
-    UseFriction(f64),
 }
 
 /// A number field with a unit.
@@ -511,11 +510,6 @@ impl Atelier {
                                 {
                                     actions.push(Action::Apply);
                                 }
-                                if let Some(mu) = report.friction
-                                    && ui.small_button(t("Use friction in simulation")).clicked()
-                                {
-                                    actions.push(Action::UseFriction(mu));
-                                }
                             });
                         });
                     }
@@ -617,14 +611,6 @@ impl Atelier {
                     );
                     self.apply_measured_fabric(name, properties, provenance);
                 }
-            }
-            Action::UseFriction(mu) => {
-                self.settings.friction = mu.clamp(0., 1.5);
-                self.status = format!(
-                    "{} {:.2}",
-                    i18n::tr(lang, "Simulation friction set to"),
-                    self.settings.friction
-                );
             }
         }
     }
