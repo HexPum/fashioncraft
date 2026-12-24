@@ -4,6 +4,7 @@
 
 - **Friction (`fabric_kit::fit`, `FabricFile::from_json`):** the slide angle now sets `FabricProperties.friction` on the fitted fabric, so applying it is one undoable fabric edit. It acts even when the scene's friction is 0, on the avatar and floor too (measured fabric on fabric). "Use friction in simulation" is gone, and `measure_fabric` (app and headless) no longer changes the scene's friction. Older `.fcfabric` files move their recorded friction into the properties when loaded; documents are unchanged.
 - **Open:** the virtual cantilever shows the cotton and denim presets much stiffer in bending than published specimens ([fabrics.md](fabrics.md#bending-check-of-the-presets-24-december-2026)). Preset values are unchanged.
+- **Checks:** `cargo build --locked -j 2` passed. `cargo test --locked -j 2 --no-fail-fast -- --test-threads=2` (CPU): `2,777` passed, `2` failed, `37` ignored. One failure was a fit-report fixture without friction in its properties; it was corrected and `--test fabric_kit` then passed (`9` passed, `2` ignored); the whole suite was not rerun. The other is `garment_spec_tailoring::trench_closes_seams_and_holds_collar_on_man_medium`, with the same readings the entries below record for the base. No GPU workloads or native window checks.
 
 ## v0.2.9 community fixes (`t3/v029-comunidad` from `89979c7`) — 18 December 2026
 
